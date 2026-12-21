@@ -32,6 +32,67 @@ pub fn get_all_diagnostics(
     diags
 }
 
+fn has_proof_annotations(text: &str) -> bool {
+    [
+        "@requires",
+        "@ensures",
+        "@verified",
+        "@trusted",
+        "@total",
+        "@never_panics",
+        "@assert",
+        "@assume",
+        "@invariant",
+        "@decreases",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+fn proof_diagnostics_for_file(text: &str) -> Vec<lsproto::Diagnostic> {
+    if !has_proof_annotations(text) {
+        return Vec::new();
+    }
+    let diagnostics = match tsrs_proof::verify::verify_source_diagnostics(
+        "input.ts",
+        text,
+        tsrs_proof::vc::Mode::Gradual,
+    ) {
+        Ok((_, report)) => tsrs_proof::verify::proof_diagnostics(&report),
+        Err(diagnostics) => diagnostics,
+    };
+    diagnostics
+        .into_iter()
+        .map(|diagnostic| {
+            let (line, character) = diagnostic.span.map_or((0, 0), |span| {
+                (span.line.saturating_sub(1), span.column.saturating_sub(1))
+            });
+            let code = match diagnostic.kind {
+                tsrs_proof::verify::DiagnosticKind::Checker => "checker",
+                tsrs_proof::verify::DiagnosticKind::Lowering => "lowering",
+                tsrs_proof::verify::DiagnosticKind::Proof => "proof",
+            };
+            lsproto::Diagnostic {
+                range: lsproto::Range {
+                    start: lsproto::Position { line, character },
+                    end: lsproto::Position { line, character: character.saturating_add(1) },
+                },
+                severity: Some(lsproto::DiagnosticSeverity::ERROR),
+                code: Some(lsproto::IntegerOrString {
+                    integer: None,
+                    string: Some(code.to_owned()),
+                }),
+                source: Some("tsrs-proof".to_owned()),
+                message: lsproto::StringOrMarkupContent {
+                    string: Some(diagnostic.message),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
 impl LanguageService {
     // diagnostics.go:32
     #[expect(
@@ -61,10 +122,12 @@ impl LanguageService {
         }
 
         let diagnostics = get_all_diagnostics(ctx, program, file);
+        let mut items = self.to_lsp_diagnostics(ctx, &[&diagnostics]);
+        items.extend(proof_diagnostics_for_file(file.text()));
 
         Ok(lsproto::RelatedFullDocumentDiagnosticReportOrUnchangedDocumentDiagnosticReport {
             full_document_diagnostic_report: Some(lsproto::RelatedFullDocumentDiagnosticReport {
-                items: self.to_lsp_diagnostics(ctx, &[&diagnostics]),
+                items,
                 ..Default::default()
             }),
             ..Default::default()

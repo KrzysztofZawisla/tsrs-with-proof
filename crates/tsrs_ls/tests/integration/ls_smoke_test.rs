@@ -610,3 +610,20 @@ fn semantic_tokens_property_of_lazily_resolved_interface() {
         r#"{"data":[0,10,1,3,1,0,2,1,5,1,0,6,1,7,1,0,12,1,3,0,0,2,1,5,0,0,4,3,9,1,0,5,1,3,0,0,2,1,5,0,0,4,3,14,1,1,17,6,13,1,0,7,1,5,1,0,3,1,7,1,0,3,1,5,0,0,4,1,3,0,0,2,1,5,0,1,0,6,13,0,0,10,3,9,0,0,4,3,14,0]}"#
     );
 }
+
+#[test]
+fn proof_diagnostics_surface_in_language_service() {
+    let source =
+        "// @verified\n// @ensures result == 2\nfunction f(x: number): number { return 1; }\n";
+    let files = [
+        ("/tsconfig.json", r#"{"compilerOptions":{"strict":true},"files":["index.ts"]}"#),
+        ("/index.ts", source),
+    ];
+    let (ls, ctx) = setup(&files);
+    let uri = lsconv::file_name_to_document_uri("/index.ts");
+    let response = ls.provide_diagnostics(&ctx, &uri).expect("diagnostics");
+    let text = json(&response);
+    assert!(text.contains("\"source\":\"tsrs-proof\""), "{text}");
+    assert!(text.contains("ensures obligation failed"), "{text}");
+    assert!(text.contains("\"code\":\"proof\""), "{text}");
+}

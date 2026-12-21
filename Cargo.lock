@@ -1391,6 +1391,7 @@ dependencies = [
  "tsrs_parser",
  "tsrs_printer",
  "tsrs_projectutil",
+ "tsrs_proof",
  "tsrs_scanner",
  "tsrs_sourcemap",
  "tsrs_spanmap",

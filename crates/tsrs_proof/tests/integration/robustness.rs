@@ -1,11 +1,18 @@
+use tsrs_proof::cache::CertificateCache;
 use tsrs_proof::compiler::ProofCompilerOptions;
-use tsrs_proof::kernel::{Formula, KernelError, Lin, Proof, Rat, check, validate_formula};
+use tsrs_proof::kernel::{
+    Formula, KernelError, Lin, Proof, Rat, check, drop_formula_iteratively, drop_proof_iteratively,
+    validate_formula,
+};
 use tsrs_proof::lower::lower_source;
 use tsrs_proof::vc::{
     FunctionCertificate, MAX_CERTIFICATE_JSON_BYTES, Mode, ProgramCertificate,
-    certificate_for_function, certificates_from_json, replay_certificate,
+    certificate_for_function, certificates_from_json, replay_certificate, verify_program,
 };
-use tsrs_proof::verify::{ProjectFile, verify_project_with_program};
+use tsrs_proof::verify::{
+    ProjectFile, trusted_base_report, verify_project_with_program,
+    verify_source_with_program_with_options_cached,
+};
 
 #[test]
 fn kernel_rejects_invalid_and_overflowing_proofs() {
@@ -233,4 +240,129 @@ fn certificate_replay_rejects_deep_direct_api_formula() {
     let error = replay_certificate(function, &program, Mode::Gradual, &certificate)
         .expect_err("deep certificate formula must be rejected");
     assert!(error.contains("invalid formula"), "{error}");
+}
+
+#[test]
+fn certificate_cache_hits_misses_and_recovers_from_corruption() {
+    let root = std::env::temp_dir().join(format!("tsrs-proof-cache-api-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let cache = CertificateCache::new(&root);
+    let source =
+        "// @verified\n// @ensures result == x\nfunction id(x: number): number { return x; }\n";
+    let options = ProofCompilerOptions::default();
+    let (_, report) = verify_source_with_program_with_options_cached(
+        "main.ts",
+        source,
+        Mode::Gradual,
+        &options,
+        &cache,
+    )
+    .expect("first cached verification");
+    assert_eq!(report.failed_count(), 0);
+    assert!(cache.stats().misses >= 1);
+    let (_, report) = verify_source_with_program_with_options_cached(
+        "main.ts",
+        source,
+        Mode::Gradual,
+        &options,
+        &cache,
+    )
+    .expect("second cached verification");
+    assert_eq!(report.failed_count(), 0);
+    assert!(cache.stats().hits >= 1);
+
+    let changed = format!("{source}// trailing comment\n");
+    let (_, report) = verify_source_with_program_with_options_cached(
+        "main.ts",
+        &changed,
+        Mode::Gradual,
+        &options,
+        &cache,
+    )
+    .expect("changed source verification");
+    assert_eq!(report.failed_count(), 0);
+
+    let entry = std::fs::read_dir(&root)
+        .expect("cache directory")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "json"))
+        .expect("cache entry");
+    std::fs::write(&entry, "{\"broken\":").expect("corrupt cache entry");
+    let (_, report) = verify_source_with_program_with_options_cached(
+        "main.ts",
+        &changed,
+        Mode::Gradual,
+        &options,
+        &cache,
+    )
+    .expect("verification after cache corruption");
+    assert_eq!(report.failed_count(), 0);
+    assert!(cache.stats().stale >= 1);
+    let (_, report) = verify_source_with_program_with_options_cached(
+        "main.ts",
+        &changed,
+        Mode::Gradual,
+        &options,
+        &cache,
+    )
+    .expect("verification after cache repair");
+    assert_eq!(report.failed_count(), 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn trusted_base_report_lists_coverage_and_trusted_assumptions() {
+    let source = "// @verified\n// @ensures result == x\nfunction id(x: number): number { return x; }\n// @trusted\n// @ensures result == x\nfunction assumed(x: number): number { return x; }\n// @verified\n// @ensures result == x\nfunction identity(x: number): number {\n  let y = x;\n  if (x >= 0) { y = x; } else { y = x; }\n  return y;\n}\n";
+    let program = lower_source("base.ts", source).expect("source lowers");
+    let report = verify_program(&program, Mode::Gradual);
+    let base = trusted_base_report(&program, &report);
+    assert!(base.compiler_and_emitter_trusted);
+    assert_eq!(base.notes.len(), 3);
+    let id = base.functions.iter().find(|entry| entry.function == "id").expect("id entry");
+    assert!(id.core_validated, "{:?}", id.assumptions);
+    let assumed =
+        base.functions.iter().find(|entry| entry.function == "assumed").expect("trusted entry");
+    assert!(
+        assumed.assumptions.iter().any(|assumption| assumption.contains("trusted contract")),
+        "{:?}",
+        assumed.assumptions
+    );
+    let identity =
+        base.functions.iter().find(|entry| entry.function == "identity").expect("identity entry");
+    assert!(
+        identity
+            .assumptions
+            .iter()
+            .any(|assumption| assumption.contains("core translation validation")),
+        "{:?}",
+        identity.assumptions
+    );
+}
+
+#[test]
+fn certificate_cache_keys_distinguish_recursive_scc_members() {
+    let source = "// @requires n >= 0\n// @ensures result >= 0\n// @decreases n\nfunction f(n: number): number {\n  if (n < 1) { return 0; }\n  return g(n - 1);\n}\n// @requires n >= 0\n// @ensures result >= 0\n// @decreases n\nfunction g(n: number): number {\n  if (n < 1) { return 0; }\n  return f(n - 1);\n}\n";
+    let program = lower_source("mutual-cache.ts", source).expect("source lowers");
+    let cache = CertificateCache::new(std::env::temp_dir().join("unused-proof-cache-key-test"));
+    let f = program.functions.iter().find(|function| function.name == "f").expect("f");
+    let g = program.functions.iter().find(|function| function.name == "g").expect("g");
+    assert_ne!(
+        cache.key_for(f, &program, Mode::Gradual),
+        cache.key_for(g, &program, Mode::Gradual)
+    );
+}
+
+#[test]
+fn iterative_drop_handles_deep_formulas_and_proofs() {
+    let mut formula = Formula::True;
+    for _ in 0..20_000 {
+        formula = Formula::Not(Box::new(formula));
+    }
+    drop_formula_iteratively(formula);
+    let mut proof = Proof::TrueIntro;
+    for _ in 0..20_000 {
+        proof = Proof::AndElimL(Box::new(proof));
+    }
+    drop_proof_iteratively(proof);
 }

@@ -535,6 +535,8 @@ pub struct Function {
     pub requires_spans: Vec<SourceSpan>,
     pub ensures_spans: Vec<SourceSpan>,
     pub decreases: Option<NumExpr>,
+    #[serde(default)]
+    pub decreases_span: Option<SourceSpan>,
     pub body: Vec<Stmt>,
     pub trusted: bool,
     pub verified: bool,

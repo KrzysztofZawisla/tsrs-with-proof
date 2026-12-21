@@ -6,8 +6,8 @@ use tsrs_proof::lower::lower_source;
 use tsrs_proof::vc::Mode;
 use tsrs_proof::vc::{FunctionStatus, certificate_for_function, replay_certificate};
 use tsrs_proof::verify::{
-    ProjectFile, emit_project_js, verify_project, verify_project_with_program, verify_source,
-    verify_source_with_options,
+    ProjectFile, emit_project_js, verify_project, verify_project_outcome,
+    verify_project_with_program, verify_source, verify_source_with_options,
 };
 
 const BASIC: &str = include_str!("../fixtures/basic.ts");
@@ -447,10 +447,10 @@ fn project_reimport_cycle_and_bad_modules_are_rejected() {
             "import * as ns from \"./a\";\nfunction g(): number { return ns.f(); }\n",
         ),
     ];
-    let error =
+    let report =
         verify_project(&namespace, "entry.ts", Mode::Gradual, &ProofCompilerOptions::default())
-            .expect_err("namespace imports should be rejected");
-    assert!(error.contains("namespace imports are not supported"), "{error}");
+            .expect("namespace imports should compile");
+    assert!(!report.has_failures(), "{}", tsrs_proof::verify::format_report(&report));
 
     let package = [project_file(
         "entry.ts",
@@ -719,4 +719,52 @@ fn project_bundle_avoids_call_capture_by_parameters() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn namespace_imports_and_star_exports_verify_and_emit() {
+    let files = [
+        project_file(
+            "lib.ts",
+            "// @verified\n// @ensures result == x + 1\nexport function inc(x: number): number { return x + 1; }\n",
+        ),
+        project_file("reexport.ts", "export * from \"./lib\";\n"),
+        project_file(
+            "entry.ts",
+            "import * as lib from \"./lib\";\nimport { inc } from \"./reexport\";\n// @verified\n// @ensures result == 3\nexport function main(): number { return lib.inc(1) + inc(1) - 1; }\n",
+        ),
+    ];
+    let report =
+        verify_project(&files, "entry.ts", Mode::Gradual, &ProofCompilerOptions::default())
+            .expect("namespace project should compile");
+    assert!(!report.has_failures(), "{}", tsrs_proof::verify::format_report(&report));
+    let javascript =
+        emit_project_js(&files, "entry.ts", Mode::Gradual, &ProofCompilerOptions::default())
+            .expect("namespace project should emit");
+    assert!(javascript.contains("function main"), "{javascript}");
+    assert!(javascript.contains("function inc"), "{javascript}");
+}
+
+#[test]
+fn star_export_reexports_through_chain_to_entry_export_map() {
+    let files = [
+        project_file(
+            "lib.ts",
+            "// @verified\n// @ensures result == x + 1\nexport function inc(x: number): number { return x + 1; }\n",
+        ),
+        project_file("reexport.ts", "export * from \"./lib\";\n"),
+        project_file(
+            "entry.ts",
+            "export * from \"./reexport\";\n// @verified\n// @ensures result == 2\nexport function main(): number { return 2; }\n",
+        ),
+    ];
+    let outcome =
+        verify_project_outcome(&files, "entry.ts", Mode::Gradual, &ProofCompilerOptions::default())
+            .expect("star export project should compile");
+    assert_eq!(outcome.exports.get("inc"), Some(&"inc".to_owned()));
+    assert_eq!(outcome.exports.get("main"), Some(&"main".to_owned()));
+    let javascript =
+        emit_project_js(&files, "entry.ts", Mode::Gradual, &ProofCompilerOptions::default())
+            .expect("star export project should emit");
+    assert!(javascript.contains("export { inc"), "{javascript}");
 }

@@ -7663,3 +7663,127 @@ fn call_requires_clause_owner_carries_callee_module_and_replays() {
         .expect_err("wrong clause module owner must fail replay");
     assert!(error.contains("clause module path"), "{error}");
 }
+
+#[test]
+fn recursive_function_with_function_decreases_verifies_and_replays() {
+    let source = "// @requires n >= 0\n// @ensures result >= 0\n// @decreases n\nfunction sum(n: number): number {\n  if (n < 1) { return 0; }\n  return n + sum(n - 1);\n}\n";
+    let report = verify_source("recursive.ts", source, Mode::Gradual)
+        .expect("recursive source with decreases should lower");
+    assert_eq!(report.failed_count(), 0, "{}", format_report(&report));
+    let sum = report.functions.iter().find(|function| function.name == "sum").expect("sum");
+    assert_eq!(sum.status, FunctionStatus::Verified, "{:?}", sum.errors);
+    assert!(sum.obligations.iter().any(|obligation| obligation.name == "call-decreases"));
+    assert!(
+        sum.obligations
+            .iter()
+            .filter(|obligation| obligation.name.starts_with("call-decreases"))
+            .all(|obligation| obligation.proved)
+    );
+    let program = lower_source("recursive.ts", source).expect("source lowers");
+    let function = program.functions.iter().find(|function| function.name == "sum").expect("sum");
+    let certificate =
+        certificate_for_function(function, &program, Mode::Gradual).expect("recursive certificate");
+    assert!(certificate.dependencies.is_empty());
+    replay_certificate(function, &program, Mode::Gradual, &certificate)
+        .expect("recursive certificate should replay");
+}
+
+#[test]
+fn recursive_function_without_decreasing_call_fails_termination() {
+    let source = "// @requires n >= 0\n// @ensures result >= 0\n// @decreases n\nfunction bad(n: number): number {\n  if (n < 1) { return 0; }\n  return bad(n);\n}\n";
+    let report = verify_source("recursive.ts", source, Mode::Gradual)
+        .expect("recursive source should lower");
+    assert_eq!(report.failed_count(), 1, "{}", format_report(&report));
+    let bad = report.functions.iter().find(|function| function.name == "bad").expect("bad");
+    assert!(
+        bad.obligations
+            .iter()
+            .any(|obligation| { obligation.name == "call-decreases" && !obligation.proved }),
+        "{:?}",
+        bad.obligations
+    );
+}
+
+#[test]
+fn mutually_recursive_functions_with_measures_verify() {
+    let source = "// @requires n >= 0\n// @ensures result >= 0\n// @decreases n\nfunction f(n: number): number {\n  if (n < 1) { return 0; }\n  return g(n - 1);\n}\n// @requires n >= 0\n// @ensures result >= 0\n// @decreases n\nfunction g(n: number): number {\n  if (n < 1) { return 0; }\n  return f(n - 1);\n}\n";
+    let report = verify_source("mutual.ts", source, Mode::Gradual)
+        .expect("mutual recursive source should lower");
+    assert_eq!(report.failed_count(), 0, "{}", format_report(&report));
+    for function in &report.functions {
+        assert_eq!(
+            function.status,
+            FunctionStatus::Verified,
+            "{}: {:?}",
+            function.name,
+            function.errors
+        );
+    }
+    let program = lower_source("mutual.ts", source).expect("source lowers");
+    let mut certificates = Vec::new();
+    for name in ["f", "g"] {
+        let function =
+            program.functions.iter().find(|function| function.name == name).expect("function");
+        let certificate = certificate_for_function(function, &program, Mode::Gradual)
+            .expect("mutual certificate");
+        assert!(certificate.dependencies.is_empty());
+        assert!(
+            replay_certificate(function, &program, Mode::Gradual, &certificate).is_err(),
+            "nested certificate replay must reject mutual recursion"
+        );
+        certificates.push(certificate);
+    }
+    let flat = ProgramCertificate::from_certificates(certificates.clone());
+    flat.replay_all(&program, Mode::Gradual).expect("mutual program certificate should replay");
+    let mut missing = flat;
+    missing.functions.retain(|certificate| certificate.function == "f");
+    let error = missing.replay_all(&program, Mode::Gradual).expect_err("missing SCC member");
+    assert!(error.contains("recursive dependency"), "{error}");
+}
+
+#[test]
+fn recursive_counterexamples_are_rejected() {
+    let mutated = "// @requires n >= 0\n// @decreases n\nfunction bad(n: number): number {\n  n = n + 1;\n  return bad(n - 1);\n}\n";
+    let report = verify_source("mutated.ts", mutated, Mode::Gradual)
+        .expect("mutated recursive source lowers");
+    let bad = report.functions.iter().find(|function| function.name == "bad").expect("bad");
+    assert_eq!(bad.status, FunctionStatus::Failed);
+    assert!(
+        bad.obligations
+            .iter()
+            .any(|obligation| { obligation.name == "call-decreases" && !obligation.proved }),
+        "{:?}",
+        bad.obligations
+    );
+
+    let fractional = "// @requires n >= 0\n// @decreases n\nfunction bad(n: number): number {\n  if (n <= 0) { return 0; }\n  return bad(n - 1);\n}\n";
+    let report = verify_source("fractional.ts", fractional, Mode::Gradual)
+        .expect("fractional recursive source lowers");
+    let bad = report.functions.iter().find(|function| function.name == "bad").expect("bad");
+    assert_eq!(bad.status, FunctionStatus::Failed);
+    assert!(
+        bad.obligations.iter().any(|obligation| {
+            obligation.name == "call-decreases-nonnegative" && !obligation.proved
+        }),
+        "{:?}",
+        bad.obligations
+    );
+
+    let negative_entry = "// @requires n >= -10\n// @decreases n\nfunction bad(n: number): number {\n  if (n < 1) { return 0; }\n  return bad(n - 1);\n}\n";
+    let report = verify_source("negative.ts", negative_entry, Mode::Gradual)
+        .expect("negative measure source lowers");
+    let bad = report.functions.iter().find(|function| function.name == "bad").expect("bad");
+    assert_eq!(bad.status, FunctionStatus::Failed);
+    assert!(
+        bad.obligations.iter().any(|obligation| {
+            obligation.name == "function-measure-nonnegative" && !obligation.proved
+        }),
+        "{:?}",
+        bad.obligations
+    );
+
+    let async_recursive = "// @verified\n// @decreases n\nasync function bad(n: number): Promise<number> {\n  if (n < 1) { return 0; }\n  return await bad(n - 1);\n}\n";
+    let error = verify_source("async-recursive.ts", async_recursive, Mode::Gradual)
+        .expect_err("async recursive source should be rejected");
+    assert!(error.contains("async recursive function"), "{error}");
+}

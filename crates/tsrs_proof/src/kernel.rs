@@ -375,6 +375,90 @@ pub enum Proof {
     Cut { formula: Formula, proof_of_formula: Box<Proof>, proof_of_goal: Box<Proof> },
 }
 
+/// Destroy a formula without recursive `Drop` calls. Callers constructing
+/// very deep values outside the bounded kernel API should use this helper.
+pub fn drop_formula_iteratively(formula: Formula) {
+    let mut stack = vec![formula];
+    while let Some(current) = stack.pop() {
+        match current {
+            Formula::And(left, right)
+            | Formula::Or(left, right)
+            | Formula::Implies(left, right) => {
+                stack.push(*left);
+                stack.push(*right);
+            }
+            Formula::Not(inner) => stack.push(*inner),
+            Formula::True | Formula::False | Formula::Atom(_) => {}
+        }
+    }
+}
+
+/// Destroy a proof term, including every formula it embeds, without recursive
+/// `Drop` calls. Use this for proofs constructed outside the bounded checker.
+pub fn drop_proof_iteratively(proof: Proof) {
+    let mut proofs = vec![proof];
+    let mut formulas = Vec::new();
+    loop {
+        while let Some(current) = proofs.pop() {
+            match current {
+                Proof::TrueIntro | Proof::Refl(_) => {}
+                Proof::Assume(formula) => formulas.push(formula),
+                Proof::AndIntro(left, right)
+                | Proof::ImpliesElim(left, right)
+                | Proof::NotElim(left, right)
+                | Proof::Trans(left, right)
+                | Proof::EqFromLe(left, right) => {
+                    proofs.push(*left);
+                    proofs.push(*right);
+                }
+                Proof::AndElimL(inner) | Proof::AndElimR(inner) | Proof::Sym(inner) => {
+                    proofs.push(*inner);
+                }
+                Proof::OrIntroL(inner, formula)
+                | Proof::NotIntro(formula, inner)
+                | Proof::OrIntroR(formula, inner)
+                | Proof::ImpliesIntro(formula, inner)
+                | Proof::FalseElim(inner, formula) => {
+                    proofs.push(*inner);
+                    formulas.push(formula);
+                }
+                Proof::OrElim(case_left, case_right, branch) => {
+                    proofs.push(*case_left);
+                    proofs.push(*case_right);
+                    proofs.push(*branch);
+                }
+                Proof::Omega { goal, cert } => {
+                    formulas.push(goal);
+                    drop(cert);
+                }
+                Proof::Cases { cond, when_true, when_false } => {
+                    formulas.push(cond);
+                    proofs.push(*when_true);
+                    proofs.push(*when_false);
+                }
+                Proof::Cut { formula, proof_of_formula, proof_of_goal } => {
+                    formulas.push(formula);
+                    proofs.push(*proof_of_formula);
+                    proofs.push(*proof_of_goal);
+                }
+            }
+        }
+        let Some(formula) = formulas.pop() else {
+            break;
+        };
+        match formula {
+            Formula::And(left, right)
+            | Formula::Or(left, right)
+            | Formula::Implies(left, right) => {
+                formulas.push(*left);
+                formulas.push(*right);
+            }
+            Formula::Not(inner) => formulas.push(*inner),
+            Formula::True | Formula::False | Formula::Atom(_) => {}
+        }
+    }
+}
+
 /// Why a proof term was rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KernelError {
@@ -456,6 +540,14 @@ thread_local! {
     static PROOF_CHECK_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
+struct ProofDepthGuard;
+
+impl Drop for ProofDepthGuard {
+    fn drop(&mut self) {
+        PROOF_CHECK_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
 #[expect(
     clippy::result_large_err,
     reason = "the kernel error carries the rejected formula for diagnostics"
@@ -470,9 +562,8 @@ pub fn check(ctx: &[Formula], proof: &Proof) -> Result<Formula, KernelError> {
             validate_work_limits(ctx, proof)?;
         }
         depth.set(current + 1);
-        let result = check_body(ctx, proof);
-        depth.set(current);
-        result
+        let _guard = ProofDepthGuard;
+        check_body(ctx, proof)
     })
 }
 

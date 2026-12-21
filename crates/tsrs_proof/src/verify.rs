@@ -3,12 +3,18 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+use serde::Serialize;
+
+use crate::cache::CertificateCache;
 use crate::compiler::ProofCompilerOptions;
-use crate::ir::Program;
-use crate::vc::{Mode, ProgramReport, verify_program};
+use crate::ir::{Program, SourceSpan};
+use crate::vc::{
+    FunctionStatus, Mode, ProgramReport, certificate_for_function, verify_program,
+    verify_program_with_cache,
+};
 
 /// Which stage rejected or reported a diagnostic.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum DiagnosticKind {
     Checker,
     Lowering,
@@ -16,10 +22,80 @@ pub enum DiagnosticKind {
 }
 
 /// A categorized diagnostic from one of the three verification stages.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ProofDiagnostic {
     pub kind: DiagnosticKind,
     pub message: String,
+    #[serde(default)]
+    pub span: Option<SourceSpan>,
+}
+
+/// One function's coverage in the explicit trusted-base report.
+#[derive(Clone, Debug, Serialize)]
+pub struct TrustedBaseEntry {
+    pub function: String,
+    pub module_path: Option<String>,
+    pub status: FunctionStatus,
+    pub core_validated: bool,
+    pub assumptions: Vec<String>,
+}
+
+/// What the proof pipeline assumes beyond kernel-checked obligations.
+#[derive(Clone, Debug, Serialize)]
+pub struct TrustedBaseReport {
+    pub compiler_and_emitter_trusted: bool,
+    pub javascript_engine_trusted: bool,
+    pub notes: Vec<String>,
+    pub functions: Vec<TrustedBaseEntry>,
+}
+
+/// Build an explicit description of the trusted base and coverage per function.
+pub fn trusted_base_report(program: &Program, report: &ProgramReport) -> TrustedBaseReport {
+    let mut functions = Vec::new();
+    for function in &program.functions {
+        let status = report
+            .functions
+            .iter()
+            .find(|entry| entry.name == function.name)
+            .map_or(FunctionStatus::Unverified, |entry| entry.status);
+        let core_validated =
+            report.core.iter().any(|entry| entry.function == function.name && entry.verified);
+        let mut assumptions = Vec::new();
+        if function.trusted {
+            assumptions.push("trusted contract is assumed as an axiom".to_owned());
+        } else if core_validated {
+            assumptions.push("core-to-bytecode translation validated".to_owned());
+        } else {
+            match crate::core::from_function(function) {
+                Err(crate::core::CoreError::Unsupported(reason)) => assumptions
+                    .push(format!("not covered by core translation validation: {reason}")),
+                Err(crate::core::CoreError::Failed(reason)) => {
+                    assumptions.push(format!("core translation validation failed: {reason}"));
+                }
+                Ok(_) => assumptions.push(
+                    "core translation validation is not active or did not verify this function"
+                        .to_owned(),
+                ),
+            }
+        }
+        functions.push(TrustedBaseEntry {
+            function: function.name.clone(),
+            module_path: function.module_path.clone(),
+            status,
+            core_validated,
+            assumptions,
+        });
+    }
+    TrustedBaseReport {
+        compiler_and_emitter_trusted: true,
+        javascript_engine_trusted: true,
+        notes: vec![
+            "the normal tsrs checker and emitter are trusted".to_owned(),
+            "the JavaScript engine and runtime are trusted".to_owned(),
+            "core translation validation covers the scalar expression subset; arrays, strings, loops, calls, async and runtime instrumentation rely on the normal checker/emitter or runtime checks".to_owned(),
+        ],
+        functions,
+    }
 }
 
 /// Type-check with the normal `tsrs` checker, then lower and verify.
@@ -68,6 +144,24 @@ pub fn verify_source_with_program_with_options(
     Ok((program, report))
 }
 
+/// Cached variant of [`verify_source_with_program_with_options`]: valid
+/// cached certificates skip proof search, and successful misses are stored.
+pub fn verify_source_with_program_with_options_cached(
+    file_name: &str,
+    source: &str,
+    mode: Mode,
+    options: &ProofCompilerOptions,
+    cache: &CertificateCache,
+) -> Result<(Program, ProgramReport), String> {
+    let program =
+        crate::compiler::with_checked_source_options(file_name, source, options, |file| {
+            crate::lower::lower_source_file(file)
+        })?;
+    let report = verify_program_with_cache(&program, mode, cache);
+    populate_cache(&program, &report, mode, cache);
+    Ok((program, report))
+}
+
 /// Alias for [`verify_source_with_program`].
 pub fn verify_source_checked(
     file_name: &str,
@@ -109,7 +203,7 @@ pub fn verify_source_diagnostics_with_options(
             } else {
                 DiagnosticKind::Lowering
             };
-            vec![ProofDiagnostic { kind, message }]
+            vec![ProofDiagnostic { kind, message, span: None }]
         })?;
     let report = verify_program(&program, mode);
     Ok((program, report))
@@ -145,6 +239,7 @@ pub fn proof_diagnostics(report: &ProgramReport) -> Vec<ProofDiagnostic> {
                             obligation.goal
                         ),
                     },
+                    span: Some(obligation.span),
                 });
             }
         }
@@ -161,6 +256,7 @@ pub fn proof_diagnostics(report: &ProgramReport) -> Vec<ProofDiagnostic> {
                     ),
                     None => format!("{}: {error}", function.name),
                 },
+                span: Some(function.span),
             });
         }
     }
@@ -245,6 +341,39 @@ pub fn verify_project_outcome(
     Ok(VerifiedProject { entry: entry.to_owned(), exports, program, report })
 }
 
+/// Cached variant of [`verify_project_outcome`].
+pub fn verify_project_outcome_with_cache(
+    files: &[ProjectFile],
+    entry: &str,
+    mode: Mode,
+    options: &ProofCompilerOptions,
+    cache: &CertificateCache,
+) -> Result<VerifiedProject, String> {
+    let sources: Vec<(String, String)> =
+        files.iter().map(|file| (file.path.clone(), file.source.clone())).collect();
+    let (program, exports) =
+        crate::compiler::with_checked_project_sources(&sources, entry, options, |sources| {
+            crate::lower::lower_module_project(sources, entry)
+        })?;
+    let report = verify_program_with_cache(&program, mode, cache);
+    populate_cache(&program, &report, mode, cache);
+    Ok(VerifiedProject { entry: entry.to_owned(), exports, program, report })
+}
+
+fn populate_cache(program: &Program, report: &ProgramReport, mode: Mode, cache: &CertificateCache) {
+    for (index, function) in program.functions.iter().enumerate() {
+        if report.functions.get(index).map(|function| function.status)
+            != Some(FunctionStatus::Verified)
+            || cache.has_valid_entry(function, program, mode)
+        {
+            continue;
+        }
+        if let Ok(certificate) = certificate_for_function(function, program, mode) {
+            let _ = cache.store(function, program, mode, &certificate);
+        }
+    }
+}
+
 /// Like [`verify_source_diagnostics`] for a multi-file project.
 pub fn verify_project_diagnostics(
     files: &[ProjectFile],
@@ -258,7 +387,7 @@ pub fn verify_project_diagnostics(
         } else {
             DiagnosticKind::Lowering
         };
-        vec![ProofDiagnostic { kind, message }]
+        vec![ProofDiagnostic { kind, message, span: None }]
     })
 }
 

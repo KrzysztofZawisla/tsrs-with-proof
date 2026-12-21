@@ -40,7 +40,7 @@ impl Mode {
 }
 
 /// The result of verifying one function.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum FunctionStatus {
     Verified,
     Trusted,
@@ -61,7 +61,7 @@ pub struct Obligation {
 }
 
 /// A checked obligation, for reports.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ObligationReport {
     pub name: String,
     pub line: u32,
@@ -107,6 +107,8 @@ struct ObligationTemplate {
 pub struct FunctionCertificate {
     pub function: String,
     pub function_ir: Function,
+    #[serde(default)]
+    pub recursive_dependencies: Vec<String>,
     pub mode: Mode,
     pub obligations: Vec<ObligationCertificate>,
     pub trusted_dependencies: Vec<String>,
@@ -145,6 +147,8 @@ pub fn certificates_from_json(json: &str) -> Result<Vec<FunctionCertificate>, St
 pub struct FlatFunctionCertificate {
     pub function: String,
     pub function_ir: Function,
+    #[serde(default)]
+    pub recursive_dependencies: Vec<String>,
     pub mode: Mode,
     pub obligations: Vec<ObligationCertificate>,
     pub trusted_dependencies: Vec<String>,
@@ -216,6 +220,7 @@ fn flatten_certificate(
     functions.entry(certificate.function.clone()).or_insert(FlatFunctionCertificate {
         function: certificate.function,
         function_ir: certificate.function_ir,
+        recursive_dependencies: certificate.recursive_dependencies,
         mode: certificate.mode,
         obligations: certificate.obligations,
         trusted_dependencies: certificate.trusted_dependencies,
@@ -250,8 +255,14 @@ fn replay_flat_certificate(
         &certificate.obligations,
         &certificate.trusted_dependencies,
         &certificate.trusted_function_irs,
+        &certificate.recursive_dependencies,
         &certificate.dependency_names,
     )?;
+    for dependency in &certificate.recursive_dependencies {
+        if !map.contains_key(dependency.as_str()) {
+            return Err(format!("missing certificate for recursive dependency {dependency}"));
+        }
+    }
     for dependency in dependency_names {
         let nested = map
             .get(dependency.as_str())
@@ -264,7 +275,7 @@ fn replay_flat_certificate(
 }
 
 /// The verification report for one function.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct FunctionReport {
     pub name: String,
     pub module_path: Option<String>,
@@ -279,7 +290,7 @@ pub struct FunctionReport {
 }
 
 /// The verification report for a program.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ProgramReport {
     pub mode: Mode,
     pub functions: Vec<FunctionReport>,
@@ -415,6 +426,7 @@ struct VcContext<'a> {
     old_nums: BTreeMap<String, NumExpr>,
     old_bools: BTreeMap<String, BoolExpr>,
     try_depth: usize,
+    decreases_entry: Option<Lin>,
 }
 
 impl<'a> VcContext<'a> {
@@ -434,6 +446,7 @@ impl<'a> VcContext<'a> {
             old_nums: BTreeMap::new(),
             old_bools: BTreeMap::new(),
             try_depth: 0,
+            decreases_entry: None,
         }
     }
 
@@ -478,8 +491,29 @@ impl<'a> VcContext<'a> {
 
 /// Verify a whole program.
 pub fn verify_program(program: &Program, mode: Mode) -> ProgramReport {
-    let mut reports: Vec<FunctionReport> =
-        program.functions.iter().map(|function| verify_function(function, program, mode)).collect();
+    verify_program_inner(program, mode, None)
+}
+
+/// Verify a program using a content-addressed certificate cache. Functions
+/// with a valid cached certificate skip proof search.
+pub fn verify_program_with_cache(
+    program: &Program,
+    mode: Mode,
+    cache: &crate::cache::CertificateCache,
+) -> ProgramReport {
+    verify_program_inner(program, mode, Some(cache))
+}
+
+fn verify_program_inner(
+    program: &Program,
+    mode: Mode,
+    cache: Option<&crate::cache::CertificateCache>,
+) -> ProgramReport {
+    let mut reports: Vec<FunctionReport> = program
+        .functions
+        .iter()
+        .map(|function| verify_function_inner(function, program, mode, None, None, true, cache))
+        .collect();
     let mut core_reports = Vec::new();
     if mode != Mode::Off {
         for (index, function) in program.functions.iter().enumerate() {
@@ -528,7 +562,7 @@ pub fn verify_program(program: &Program, mode: Mode) -> ProgramReport {
 
 /// Verify one function.
 pub fn verify_function(function: &Function, program: &Program, mode: Mode) -> FunctionReport {
-    verify_function_inner(function, program, mode, None, None, true)
+    verify_function_inner(function, program, mode, None, None, true, None)
 }
 
 fn verify_function_inner(
@@ -538,6 +572,7 @@ fn verify_function_inner(
     certificate_out: Option<&mut Option<FunctionCertificate>>,
     mut template_out: Option<&mut Vec<ObligationTemplate>>,
     prove: bool,
+    cache: Option<&crate::cache::CertificateCache>,
 ) -> FunctionReport {
     if mode == Mode::Off {
         return FunctionReport {
@@ -617,7 +652,7 @@ fn verify_function_inner(
             errors: vec!["ensures on void functions is not supported".to_owned()],
         };
     }
-    if is_recursive(program, function) {
+    if is_recursive(program, function) && function.decreases.is_none() {
         return FunctionReport {
             name: function.name.clone(),
             module_path: function.module_path.clone(),
@@ -628,7 +663,10 @@ fn verify_function_inner(
             obligations: Vec::new(),
             axioms: Vec::new(),
             warnings: Vec::new(),
-            errors: vec![format!("recursive function {} is not supported", function.name)],
+            errors: vec![format!(
+                "recursive function {} is not supported without a function-level @decreases",
+                function.name
+            )],
         };
     }
     let mut ctx = VcContext::new(program, function, mode);
@@ -741,6 +779,32 @@ fn verify_function_inner(
             }
         }
     }
+    if let Some(decreases) = function.decreases.clone() {
+        match eval_num(&decreases, &state, &mut cond, &mut ctx) {
+            Ok(entry) => match entry.to_lin() {
+                Ok(entry_lin) => {
+                    ctx.decreases_entry = Some(entry_lin.clone());
+                    if is_recursive(program, function) {
+                        let clause_span = function.decreases_span;
+                        ctx.add_obligation_with_clause(
+                            "function-measure-nonnegative",
+                            cond.as_slice(),
+                            Formula::le(Lin::zero(), entry_lin),
+                            clause_span.unwrap_or(function.span),
+                            clause_span,
+                            clause_span.and_then(|_| function.module_path.clone()),
+                        );
+                    }
+                }
+                Err(error) => {
+                    ctx.errors.push(format!("invalid function @decreases: {error}"));
+                }
+            },
+            Err(error) => {
+                ctx.errors.push(format!("invalid function @decreases: {error}"));
+            }
+        }
+    }
     let initial =
         vec![Path { state, cond, flow: Flow::Normal, return_value: None, return_span: None }];
     let fallthrough = match process_stmts(&function.body, initial, &mut ctx) {
@@ -764,6 +828,57 @@ fn verify_function_inner(
         {
             ctx.errors.push(error);
         }
+    }
+    if prove
+        && ctx.errors.is_empty()
+        && let Some(cache) = cache
+        && let Ok(Some(certificate)) = cache.load(function, program, mode)
+    {
+        if let Some(out) = template_out.as_mut() {
+            for obligation in &ctx.obligations {
+                out.push(ObligationTemplate {
+                    name: obligation.name.clone(),
+                    line: obligation.span.line,
+                    column: obligation.span.column,
+                    span: obligation.span,
+                    clause_span: obligation.clause_span,
+                    clause_module_path: obligation.clause_module_path.clone(),
+                    context: obligation.context.clone(),
+                    goal: obligation.goal.clone(),
+                });
+            }
+        }
+        if let Some(out) = certificate_out {
+            *out = Some(certificate);
+        }
+        let obligation_reports = ctx
+            .obligations
+            .iter()
+            .map(|obligation| ObligationReport {
+                name: obligation.name.clone(),
+                line: obligation.span.line,
+                column: obligation.span.column,
+                span: obligation.span,
+                clause_span: obligation.clause_span,
+                clause_module_path: obligation.clause_module_path.clone(),
+                goal: obligation.goal.to_string(),
+                context: obligation.context.iter().map(ToString::to_string).collect(),
+                proved: true,
+                error: None,
+            })
+            .collect();
+        return FunctionReport {
+            name: function.name.clone(),
+            module_path: function.module_path.clone(),
+            source_name: function.source_name.clone(),
+            source_hash: function.source_hash.clone(),
+            span: function.span,
+            status: FunctionStatus::Verified,
+            obligations: obligation_reports,
+            axioms: ctx.axioms,
+            warnings: ctx.warnings,
+            errors: ctx.errors,
+        };
     }
     let mut obligation_reports = Vec::new();
     let want_certificate = certificate_out.is_some();
@@ -843,6 +958,7 @@ fn verify_function_inner(
         *out = Some(FunctionCertificate {
             function: function.name.clone(),
             function_ir: function.clone(),
+            recursive_dependencies: Vec::new(),
             mode,
             obligations: certificate_obligations,
             trusted_dependencies: Vec::new(),
@@ -942,7 +1058,8 @@ fn regenerate_obligations(
     mode: Mode,
 ) -> Result<Vec<ObligationTemplate>, String> {
     let mut templates = Vec::new();
-    let report = verify_function_inner(function, program, mode, None, Some(&mut templates), false);
+    let report =
+        verify_function_inner(function, program, mode, None, Some(&mut templates), false, None);
     if report.status != FunctionStatus::Verified {
         return Err(format!(
             "function {} does not regenerate as verified: {}",
@@ -959,7 +1076,8 @@ fn issue_certificate(
     mode: Mode,
 ) -> Result<FunctionCertificate, String> {
     let mut certificate = None;
-    let report = verify_function_inner(function, program, mode, Some(&mut certificate), None, true);
+    let report =
+        verify_function_inner(function, program, mode, Some(&mut certificate), None, true, None);
     if report.status != FunctionStatus::Verified {
         return Err(format!(
             "function {} is not verified: {}",
@@ -971,11 +1089,16 @@ fn issue_certificate(
         certificate.ok_or_else(|| format!("function {} produced no certificate", function.name))?;
     let mut trusted_dependencies = BTreeSet::new();
     let mut trusted_function_irs = Vec::new();
+    let mut recursive_dependencies = Vec::new();
     let mut dependencies = Vec::new();
     for name in collect_calls(&function.body) {
         let Some(dependency) = function_named(program, &name) else {
             continue;
         };
+        if is_recursive_call(program, &function.name, &name) {
+            recursive_dependencies.push(name);
+            continue;
+        }
         if dependency.trusted {
             trusted_dependencies.insert(name);
             trusted_function_irs.push(dependency.clone());
@@ -985,8 +1108,11 @@ fn issue_certificate(
     }
     dependencies.sort_by(|left, right| left.function.cmp(&right.function));
     trusted_function_irs.sort_by(|left, right| left.name.cmp(&right.name));
+    recursive_dependencies.sort();
+    recursive_dependencies.dedup();
     certificate.trusted_dependencies = trusted_dependencies.into_iter().collect();
     certificate.trusted_function_irs = trusted_function_irs;
+    certificate.recursive_dependencies = recursive_dependencies;
     certificate.dependencies = dependencies;
     Ok(certificate)
 }
@@ -1038,8 +1164,17 @@ pub fn replay_certificate(
         &certificate.obligations,
         &certificate.trusted_dependencies,
         &certificate.trusted_function_irs,
+        &certificate.recursive_dependencies,
         &dependency_names,
     )?;
+    for name in &certificate.recursive_dependencies {
+        if name != &function.name {
+            return Err(format!(
+                "mutual recursive dependency {name} for {} requires ProgramCertificate replay",
+                function.name
+            ));
+        }
+    }
     for name in declared_names {
         let dependency = function_named(program, &name)
             .ok_or_else(|| format!("missing dependency {name} in the program"))?;
@@ -1119,6 +1254,7 @@ fn check_certificate_own(
     obligations: &[ObligationCertificate],
     certificate_trusted_dependencies: &[String],
     certificate_trusted_function_irs: &[Function],
+    certificate_recursive_dependencies: &[String],
     dependency_names: &[String],
 ) -> Result<Vec<String>, String> {
     if certificate_function != function.name {
@@ -1147,10 +1283,15 @@ fn check_certificate_own(
     let mut trusted_dependencies = Vec::new();
     let mut trusted_function_irs = Vec::new();
     let mut declared_dependencies = Vec::new();
+    let mut recursive_dependencies = Vec::new();
     for name in collect_calls(&function.body) {
         let Some(dependency) = function_named(program, &name) else {
             continue;
         };
+        if is_recursive_call(program, &function.name, &name) {
+            recursive_dependencies.push(name);
+            continue;
+        }
         if dependency.trusted {
             trusted_dependencies.push(name);
             trusted_function_irs.push(dependency.clone());
@@ -1185,6 +1326,14 @@ fn check_certificate_own(
         ));
     }
     declared_dependencies.sort_by(|left, right| left.name.cmp(&right.name));
+    recursive_dependencies.sort();
+    recursive_dependencies.dedup();
+    if certificate_recursive_dependencies != recursive_dependencies.as_slice() {
+        return Err(format!(
+            "recursive dependency assumptions of certificate for {} do not match the program",
+            function.name
+        ));
+    }
     let expected_names: Vec<&str> =
         declared_dependencies.iter().map(|dependency| dependency.name.as_str()).collect();
     let mut provided_names: Vec<&str> = dependency_names.iter().map(String::as_str).collect();
@@ -1207,7 +1356,7 @@ fn is_declared(function: &Function) -> bool {
             || function.never_panics)
 }
 
-fn is_recursive(program: &Program, function: &Function) -> bool {
+pub(crate) fn is_recursive(program: &Program, function: &Function) -> bool {
     if !is_declared(function) {
         return false;
     }
@@ -1231,14 +1380,81 @@ fn is_recursive(program: &Program, function: &Function) -> bool {
     false
 }
 
+fn is_recursive_call(program: &Program, caller_name: &str, callee_name: &str) -> bool {
+    if caller_name == callee_name {
+        return true;
+    }
+    let Some(callee) = function_named(program, callee_name) else {
+        return false;
+    };
+    if !is_declared(callee) {
+        return false;
+    }
+    let mut stack: Vec<String> = collect_calls(&callee.body).into_iter().collect();
+    let mut visited = BTreeSet::new();
+    while let Some(name) = stack.pop() {
+        if name == caller_name {
+            return true;
+        }
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        let Some(next) = function_named(program, &name) else {
+            continue;
+        };
+        if !is_declared(next) {
+            continue;
+        }
+        stack.extend(collect_calls(&next.body));
+    }
+    false
+}
+
+/// Reject function-level `@decreases` on functions that are not recursive.
+pub(crate) fn validate_recursive_decreases(program: &Program) -> Result<(), String> {
+    for function in &program.functions {
+        if function.is_async && is_recursive(program, function) {
+            return Err(format!("async recursive function {} is not supported", function.name));
+        }
+        if function.decreases.is_some() && !function.trusted && !is_recursive(program, function) {
+            return Err(format!(
+                "function-level @decreases on {} is not supported unless the function is recursive",
+                function.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Check that contracts only name parameters (or `result`/`old(param)` where
 /// allowed) and that postconditions do not use bare reassigned parameters.
 pub fn validate_contracts(function: &Function) -> Result<(), String> {
-    if function.decreases.is_some() {
-        return Err(format!(
-            "function-level @decreases on {} is not supported; put @decreases on a loop",
-            function.name
-        ));
+    if let Some(decreases) = &function.decreases {
+        let mut vars = Vec::new();
+        collect_contract_num_vars(decreases, &mut vars)?;
+        for (name, is_bool) in vars {
+            if is_bool {
+                return Err(format!(
+                    "boolean variable in @decreases of function {}",
+                    function.name
+                ));
+            }
+            let Some(param) = function.params.iter().find(|param| param.name == name) else {
+                return Err(format!(
+                    "unknown variable {name} in @decreases of function {}",
+                    function.name
+                ));
+            };
+            if param.ty != Type::Number {
+                return Err(format!(
+                    "non-numeric variable {name} in @decreases of function {}",
+                    function.name
+                ));
+            }
+        }
+        decreases.to_lin().map_err(|error| {
+            format!("invalid @decreases of function {}: {error}", function.name)
+        })?;
     }
     let assigned = assigned_vars(&function.body);
     for requires in &function.requires {
@@ -3641,6 +3857,49 @@ fn eval_call(
             span,
             clause_span,
             clause_module_path,
+        );
+    }
+    let caller_name = ctx.function.name.clone();
+    if is_recursive_call(ctx.program, &caller_name, &callee.name) {
+        if ctx.function.decreases.is_none() {
+            return Err(format!(
+                "recursive function {caller_name} is not supported without a function-level @decreases"
+            ));
+        }
+        let Some(caller_entry) = ctx.decreases_entry.clone() else {
+            return Err(format!("function @decreases for {caller_name} could not be evaluated"));
+        };
+        let Some(callee_decreases) = callee.decreases.as_ref() else {
+            return Err(format!(
+                "recursive call to {name} requires a function-level @decreases on {name}"
+            ));
+        };
+        let callee_measure = callee_decreases.subst(&nums);
+        let callee_lin = callee_measure.to_lin()?;
+        let nonnegative = Formula::le(Lin::zero(), callee_lin.clone());
+        let nonnegative_span = callee.decreases_span;
+        let nonnegative_module = nonnegative_span.and_then(|_| callee.module_path.clone());
+        ctx.add_obligation_with_clause(
+            "call-decreases-nonnegative",
+            cond.as_slice(),
+            nonnegative,
+            span,
+            nonnegative_span,
+            nonnegative_module,
+        );
+        let callee_next = callee_lin
+            .add(&Lin::constant(Rat::ONE))
+            .ok_or_else(|| "arithmetic overflow while checking recursive decrease".to_owned())?;
+        let decreases = Formula::le(callee_next, caller_entry);
+        let decreases_span = ctx.function.decreases_span;
+        let decreases_module = decreases_span.and_then(|_| ctx.function.module_path.clone());
+        ctx.add_obligation_with_clause(
+            "call-decreases",
+            cond.as_slice(),
+            decreases,
+            span,
+            decreases_span,
+            decreases_module,
         );
     }
     if callee.return_type == Type::Void {

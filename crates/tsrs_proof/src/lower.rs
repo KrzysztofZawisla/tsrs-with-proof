@@ -38,6 +38,7 @@ struct Binding {
 struct Types<'a> {
     functions: &'a BTreeMap<String, Signature>,
     call_aliases: &'a BTreeMap<String, String>,
+    namespaces: &'a BTreeMap<String, BTreeMap<String, String>>,
     file: P<SourceFile>,
     scopes: std::cell::RefCell<Vec<BTreeMap<String, Binding>>>,
     fresh: std::cell::RefCell<NameAllocator>,
@@ -47,6 +48,7 @@ impl<'a> Types<'a> {
     fn new(
         functions: &'a BTreeMap<String, Signature>,
         call_aliases: &'a BTreeMap<String, String>,
+        namespaces: &'a BTreeMap<String, BTreeMap<String, String>>,
         params: &[Param],
         file: P<SourceFile>,
         used: BTreeSet<String>,
@@ -58,6 +60,7 @@ impl<'a> Types<'a> {
         Types {
             functions,
             call_aliases,
+            namespaces,
             file,
             scopes: std::cell::RefCell::new(vec![initial]),
             fresh: std::cell::RefCell::new(NameAllocator::new(used)),
@@ -211,18 +214,27 @@ pub fn lower_source_file(file: P<SourceFile>) -> Result<Program, String> {
     }
     let mut functions = Vec::new();
     let identifiers = collect_identifiers(file);
+    let namespaces = BTreeMap::new();
     for (node, mut function) in declarations {
         let Some(body) = node.as_function_declaration().body() else {
             return Err(format!("function {} has no body", function.name));
         };
-        let types =
-            Types::new(&signatures, &call_aliases, &function.params, file, identifiers.clone());
+        let types = Types::new(
+            &signatures,
+            &call_aliases,
+            &namespaces,
+            &function.params,
+            file,
+            identifiers.clone(),
+        );
         function.body = lower_block(body, &types)?;
         crate::vc::validate_contracts(&function)?;
         validate_restricted_calls(&function.body, &signatures, false)?;
         functions.push(function);
     }
-    Ok(Program { functions })
+    let program = Program { functions };
+    crate::vc::validate_recursive_decreases(&program)?;
+    Ok(program)
 }
 
 struct ModuleFunctionDecl {
@@ -247,9 +259,11 @@ struct ModuleAnalysis {
     file: P<SourceFile>,
     functions: Vec<ModuleFunctionDecl>,
     imports: Vec<PendingImport>,
+    namespace_imports: Vec<(String, String)>,
     direct_exports: Vec<(String, String)>,
     reexports: Vec<(String, String, String)>,
     local_exports: Vec<(String, String)>,
+    star_exports: Vec<String>,
 }
 
 fn module_specifier_text(node: P<Node>, path: &str) -> Result<String, String> {
@@ -313,6 +327,7 @@ fn parse_module_import(
     statement: P<Node>,
     modules: &BTreeSet<String>,
     imports: &mut Vec<PendingImport>,
+    namespace_imports: &mut Vec<(String, String)>,
 ) -> Result<(), String> {
     let declaration = statement.as_import_declaration();
     let specifier = module_specifier_text(declaration.module_specifier, path)?;
@@ -355,7 +370,13 @@ fn parse_module_import(
                 }
             }
             Kind::NamespaceImport => {
-                return Err(format!("namespace imports are not supported in {path}"));
+                let name = bindings.as_namespace_import().name();
+                if name.kind() != Kind::Identifier {
+                    return Err(format!(
+                        "namespace import binding in {path} must be an identifier"
+                    ));
+                }
+                namespace_imports.push((name.as_identifier().text().to_owned(), target_module));
             }
             _ => {
                 return Err(format!("unsupported import clause in {path}"));
@@ -371,13 +392,19 @@ fn parse_module_export(
     modules: &BTreeSet<String>,
     reexports: &mut Vec<(String, String, String)>,
     local_exports: &mut Vec<(String, String)>,
+    star_exports: &mut Vec<String>,
 ) -> Result<(), String> {
     let declaration = statement.as_export_declaration();
     if declaration.is_type_only() {
         return Err(format!("type-only exports are not supported in {path}"));
     }
     let Some(clause_node) = declaration.export_clause else {
-        return Err(format!("export * is not supported in {path}"));
+        let Some(specifier_node) = declaration.module_specifier else {
+            return Err(format!("unsupported export declaration in {path}"));
+        };
+        let specifier = module_specifier_text(specifier_node, path)?;
+        star_exports.push(resolve_module_specifier(path, &specifier, modules)?);
+        return Ok(());
     };
     if clause_node.kind() == Kind::NamespaceExport {
         return Err(format!("namespace exports are not supported in {path}"));
@@ -461,9 +488,11 @@ pub fn lower_module_project(
         let mut function_sources = BTreeSet::new();
         let file_hash = source_hash(file.text());
         let mut imports = Vec::new();
+        let mut namespace_imports = Vec::new();
         let mut direct_exports = Vec::new();
         let mut reexports = Vec::new();
         let mut local_exports = Vec::new();
+        let mut star_exports = Vec::new();
         for statement in file.statements.nodes() {
             match statement.kind() {
                 Kind::FunctionDeclaration => {
@@ -488,7 +517,13 @@ pub fn lower_module_project(
                     });
                 }
                 Kind::ImportDeclaration => {
-                    parse_module_import(path, *statement, &modules, &mut imports)?;
+                    parse_module_import(
+                        path,
+                        *statement,
+                        &modules,
+                        &mut imports,
+                        &mut namespace_imports,
+                    )?;
                 }
                 Kind::ExportDeclaration => {
                     parse_module_export(
@@ -497,6 +532,7 @@ pub fn lower_module_project(
                         &modules,
                         &mut reexports,
                         &mut local_exports,
+                        &mut star_exports,
                     )?;
                 }
                 Kind::EmptyStatement => {}
@@ -513,9 +549,11 @@ pub fn lower_module_project(
             file: *file,
             functions,
             imports,
+            namespace_imports,
             direct_exports,
             reexports,
             local_exports,
+            star_exports,
         });
     }
     let mut exports: BTreeMap<String, BTreeMap<String, PendingExport>> = BTreeMap::new();
@@ -551,6 +589,15 @@ pub fn lower_module_project(
             .map(|function| (function.source_name.clone(), function.function.name.clone()))
             .collect();
         let mut bindings = BTreeMap::new();
+        let mut namespace_names = BTreeSet::new();
+        for (local_name, _) in &analysis.namespace_imports {
+            if local_functions.contains_key(local_name)
+                || analysis.imports.iter().any(|import| import.local_name == *local_name)
+                || !namespace_names.insert(local_name.clone())
+            {
+                return Err(format!("duplicate local binding {local_name} in {}", analysis.path));
+            }
+        }
         for import in &analysis.imports {
             if local_functions.contains_key(&import.local_name)
                 || bindings
@@ -586,6 +633,36 @@ pub fn lower_module_project(
             }
         }
     }
+    loop {
+        let mut changed = false;
+        for analysis in &analyses {
+            let mut target_exports = Vec::new();
+            for target in &analysis.star_exports {
+                if let Some(module_exports) = exports.get(target) {
+                    target_exports.extend(
+                        module_exports
+                            .keys()
+                            .filter(|name| name.as_str() != "default")
+                            .cloned()
+                            .map(|name| (target.clone(), name)),
+                    );
+                }
+            }
+            let module_exports = exports.entry(analysis.path.clone()).or_default();
+            for (target, export_name) in target_exports {
+                if !module_exports.contains_key(&export_name) {
+                    module_exports.insert(
+                        export_name.clone(),
+                        PendingExport::Reexport { module: target, export_name },
+                    );
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     for analysis in &analyses {
         for (export_name, _, _) in &analysis.reexports {
             resolve_module_export(&analysis.path, export_name, &exports, &mut BTreeSet::new())?;
@@ -601,6 +678,8 @@ pub fn lower_module_project(
         }
     }
     let mut call_aliases_by_module: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut namespaces_by_module: BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>> =
+        BTreeMap::new();
     let mut signatures = BTreeMap::new();
     let mut canonical_names = BTreeSet::new();
     for analysis in &analyses {
@@ -626,6 +705,23 @@ pub fn lower_module_project(
             aliases.insert(import.local_name.clone(), canonical);
         }
         call_aliases_by_module.insert(analysis.path.clone(), aliases);
+        let mut module_namespaces = BTreeMap::new();
+        for (local_name, target_module) in &analysis.namespace_imports {
+            let mut members = BTreeMap::new();
+            if let Some(module_exports) = exports.get(target_module) {
+                for export_name in module_exports.keys() {
+                    let canonical = resolve_module_export(
+                        target_module,
+                        export_name,
+                        &exports,
+                        &mut BTreeSet::new(),
+                    )?;
+                    members.insert(export_name.clone(), canonical);
+                }
+            }
+            module_namespaces.insert(local_name.clone(), members);
+        }
+        namespaces_by_module.insert(analysis.path.clone(), module_namespaces);
     }
     for analysis in &analyses {
         let aliases = &call_aliases_by_module[&analysis.path];
@@ -638,6 +734,7 @@ pub fn lower_module_project(
     let mut functions = Vec::new();
     for analysis in analyses {
         let aliases = &call_aliases_by_module[&analysis.path];
+        let namespaces = &namespaces_by_module[&analysis.path];
         for mut declaration in analysis.functions {
             let Some(body) = declaration.node.as_function_declaration().body() else {
                 return Err(format!("function {} has no body", declaration.function.name));
@@ -645,6 +742,7 @@ pub fn lower_module_project(
             let types = Types::new(
                 &signatures,
                 aliases,
+                namespaces,
                 &declaration.function.params,
                 analysis.file,
                 used_identifiers.clone(),
@@ -655,7 +753,9 @@ pub fn lower_module_project(
             functions.push(declaration.function);
         }
     }
-    Ok((Program { functions }, entry_exports))
+    let program = Program { functions };
+    crate::vc::validate_recursive_decreases(&program)?;
+    Ok((program, entry_exports))
 }
 
 // Check the source tree before lowering erases unary plus, unrolls empty
@@ -1139,6 +1239,7 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
     let mut total = false;
     let mut never_panics = false;
     let mut decreases = None;
+    let mut decreases_span = None;
     for annotation in &anns {
         match annotation.kind {
             AnnotationKind::Requires => {
@@ -1167,6 +1268,7 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
                 }
                 decreases =
                     Some(attach_num_formula(parse_num(&annotation.text)?, file, annotation));
+                decreases_span = Some(annotation.span);
             }
             AnnotationKind::Invariant | AnnotationKind::Assert | AnnotationKind::Assume => {}
         }
@@ -1258,6 +1360,7 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
         requires_spans,
         ensures_spans,
         decreases,
+        decreases_span,
         body: Vec::new(),
         trusted,
         verified,
@@ -3199,6 +3302,11 @@ fn lower_call_name(callee: P<Node>, types: &Types<'_>) -> Result<String, String>
         }
         let object_name = object.as_identifier().text();
         let method = property.as_identifier().text();
+        if let Some(exports) = types.namespaces.get(object_name) {
+            return exports.get(method).cloned().ok_or_else(|| {
+                format!("namespace {object_name} has no exported function {method}")
+            });
+        }
         if object_name == "Math" {
             if !matches!(
                 method,

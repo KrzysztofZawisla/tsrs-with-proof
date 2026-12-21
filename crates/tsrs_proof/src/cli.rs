@@ -1,13 +1,22 @@
 //! The `tsrs --proof` command.
 
+use std::fmt::Write as _;
+
+use crate::cache::CertificateCache;
 use crate::compiler;
 use crate::compiler::ProofCompilerOptions;
 use crate::js::emit_ts;
-use crate::vc::{FunctionStatus, Mode, ProgramCertificate, certificate_for_function};
-use crate::verify::{
-    ProjectFile, emit_project_js, format_report, verify_project_outcome,
-    verify_source_with_program_with_options,
+use crate::vc::{
+    FunctionStatus, Mode, ProgramCertificate, ProgramReport, certificate_for_function,
 };
+use crate::verify::{
+    ProjectFile, ProofDiagnostic, TrustedBaseReport, emit_project_js, format_report,
+    proof_diagnostics, trusted_base_report, verify_project_outcome,
+    verify_project_outcome_with_cache, verify_source_with_program_with_options,
+    verify_source_with_program_with_options_cached,
+};
+
+use serde::Serialize;
 
 fn function_label(function: &crate::ir::Function) -> String {
     match (&function.module_path, &function.source_name) {
@@ -30,6 +39,112 @@ fn read_certificate_file(path: &str) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|error| format!("cannot read: {error}"))
 }
 
+fn filter_report(report: &ProgramReport, filter: Option<&str>) -> ProgramReport {
+    let Some(filter) = filter else {
+        return report.clone();
+    };
+    let mut filtered = report.clone();
+    filtered.functions.retain(|function| {
+        function.name.contains(filter)
+            || function.source_name.as_deref().is_some_and(|name| name.contains(filter))
+            || function.module_path.as_deref().is_some_and(|path| path.contains(filter))
+    });
+    filtered.core.retain(|core| core.function.contains(filter));
+    filtered
+}
+
+#[derive(Serialize)]
+struct JsonReport<'a> {
+    report: &'a ProgramReport,
+    diagnostics: Vec<ProofDiagnostic>,
+    trusted_base: TrustedBaseReport,
+    filter: Option<&'a str>,
+}
+
+fn render_report(
+    report: &ProgramReport,
+    program: &crate::ir::Program,
+    json: bool,
+    list_obligations: bool,
+    filter: Option<&str>,
+    trusted_base_output: bool,
+) -> String {
+    let filtered = filter_report(report, filter);
+    if json {
+        return serde_json::to_string_pretty(&JsonReport {
+            report: &filtered,
+            diagnostics: proof_diagnostics(&filtered),
+            trusted_base: trusted_base_report(program, &filtered),
+            filter,
+        })
+        .unwrap_or_else(|_| format_report(&filtered));
+    }
+    if trusted_base_output {
+        let base = trusted_base_report(program, &filtered);
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "trusted base: compiler_and_emitter_trusted={} javascript_engine_trusted={}",
+            base.compiler_and_emitter_trusted, base.javascript_engine_trusted
+        );
+        for note in &base.notes {
+            let _ = writeln!(out, "note: {note}");
+        }
+        for function in &base.functions {
+            let label = function.module_path.as_deref().map_or_else(
+                || function.function.clone(),
+                |path| format!("{path}:{}", function.function),
+            );
+            let _ = writeln!(
+                out,
+                "{label}: status={:?} core_validated={} assumptions={}",
+                function.status,
+                function.core_validated,
+                function.assumptions.join("; ")
+            );
+        }
+        return out;
+    }
+    if list_obligations {
+        let mut out = String::new();
+        for function in &filtered.functions {
+            let label = function
+                .module_path
+                .as_deref()
+                .map_or_else(|| function.name.clone(), |path| format!("{path}:{}", function.name));
+            for obligation in &function.obligations {
+                let status = if obligation.proved { "ok" } else { "FAILED" };
+                let location = function.module_path.as_deref().map_or_else(
+                    || format!("{}:{}", obligation.line, obligation.column),
+                    |path| format!("{path}:{}:{}", obligation.line, obligation.column),
+                );
+                let _ = writeln!(
+                    out,
+                    "{label} {} [{}] {}: {}",
+                    obligation.name, status, location, obligation.goal
+                );
+            }
+        }
+        return out;
+    }
+    format_report(&filtered)
+}
+
+fn print_cache_stats(cache: Option<&CertificateCache>, json: bool) {
+    if let Some(cache) = cache {
+        let stats = cache.stats();
+        let message = format!(
+            "proof certificate cache: {} hit(s), {} miss(es), {} stale",
+            stats.hits, stats.misses, stats.stale
+        );
+        if json {
+            eprintln!("{message}");
+        } else {
+            println!("{message}");
+        }
+    }
+}
+
 const USAGE: &str = "\
 usage: tsrs --proof [--proof-mode gradual|strict|off] [--proof-emit-js <out.js>]
                    [--proof-strict|--proof-no-strict] [--proof-target <target>]
@@ -37,7 +152,10 @@ usage: tsrs --proof [--proof-mode gradual|strict|off] [--proof-emit-js <out.js>]
                    [--proof-file-path <relative.ts>]
                    [--proof-project-root <dir>]
                    [--proof-save-certificates <file.json>]
-                   [--proof-replay-certificates <file.json>] <file.ts>...
+                   [--proof-replay-certificates <file.json>]
+                   [--proof-cache-dir <dir>] [--proof-clean-cache]
+                   [--proof-json] [--proof-list-obligations]
+                   [--proof-filter <text>] [--proof-trusted-base] <file.ts>...
 
 Verifies the annotated TypeScript subset.  Annotations are comments:
   // @requires <formula>
@@ -62,6 +180,12 @@ relative to <dir>, the first input is the entry, and relative named imports,
 re-exports and default exports are supported.
 --proof-save-certificates writes JSON proof certificates for verified functions;
 --proof-replay-certificates checks a saved certificate file without proof search.
+--proof-cache-dir stores and reuses content-addressed certificates across runs;
+--proof-clean-cache clears cache entries owned by the proof cache first.
+--proof-json prints the report and diagnostics as JSON; --proof-list-obligations
+prints one line per obligation; --proof-filter limits displayed functions to
+ones whose canonical name, source name or module path contains <text>;
+--proof-trusted-base prints what the proof pipeline trusts per function.
 ";
 
 /// Run the proof command and return a process exit code.
@@ -74,6 +198,12 @@ pub fn run(args: &[String]) -> i32 {
     let mut compiler_options = ProofCompilerOptions::default();
     let mut file_path_set = false;
     let mut project_root: Option<String> = None;
+    let mut cache_dir: Option<String> = None;
+    let mut clean_cache = false;
+    let mut json_output = false;
+    let mut list_obligations = false;
+    let mut function_filter: Option<String> = None;
+    let mut trusted_base_output = false;
     let mut index = 0;
     while index < args.len() {
         let argument = &args[index];
@@ -233,6 +363,61 @@ pub fn run(args: &[String]) -> i32 {
             index += 1;
             continue;
         }
+        if argument == "--proof-cache-dir" || argument == "--proof-filter" {
+            let Some(value) = args.get(index + 1) else {
+                eprintln!("error: {argument} expects a value");
+                return 1;
+            };
+            if value.is_empty() {
+                eprintln!("error: {argument} expects a non-empty value");
+                return 1;
+            }
+            if argument == "--proof-cache-dir" {
+                cache_dir = Some(value.clone());
+            } else {
+                function_filter = Some(value.clone());
+            }
+            index += 2;
+            continue;
+        }
+        if let Some(value) = argument.strip_prefix("--proof-cache-dir=") {
+            if value.is_empty() {
+                eprintln!("error: --proof-cache-dir expects a directory");
+                return 1;
+            }
+            cache_dir = Some(value.to_owned());
+            index += 1;
+            continue;
+        }
+        if let Some(value) = argument.strip_prefix("--proof-filter=") {
+            if value.is_empty() {
+                eprintln!("error: --proof-filter expects non-empty text");
+                return 1;
+            }
+            function_filter = Some(value.to_owned());
+            index += 1;
+            continue;
+        }
+        if argument == "--proof-clean-cache" {
+            clean_cache = true;
+            index += 1;
+            continue;
+        }
+        if argument == "--proof-json" {
+            json_output = true;
+            index += 1;
+            continue;
+        }
+        if argument == "--proof-list-obligations" {
+            list_obligations = true;
+            index += 1;
+            continue;
+        }
+        if argument == "--proof-trusted-base" {
+            trusted_base_output = true;
+            index += 1;
+            continue;
+        }
         if argument.starts_with('-') {
             eprintln!("error: unknown proof option {argument:?}");
             return 1;
@@ -267,6 +452,18 @@ pub fn run(args: &[String]) -> i32 {
         return 1;
     }
     if let Err(error) = compiler_options.validate() {
+        eprintln!("error: {error}");
+        return 1;
+    }
+    if clean_cache && cache_dir.is_none() {
+        eprintln!("error: --proof-clean-cache requires --proof-cache-dir");
+        return 1;
+    }
+    let cache = cache_dir.as_ref().map(CertificateCache::new);
+    if let Some(cache) = &cache
+        && clean_cache
+        && let Err(error) = cache.clear()
+    {
         eprintln!("error: {error}");
         return 1;
     }
@@ -350,9 +547,30 @@ pub fn run(args: &[String]) -> i32 {
             }
             return 0;
         }
-        match verify_project_outcome(&project_files, &entry, mode, &compiler_options) {
+        let project_result = if let Some(cache) = &cache {
+            verify_project_outcome_with_cache(
+                &project_files,
+                &entry,
+                mode,
+                &compiler_options,
+                cache,
+            )
+        } else {
+            verify_project_outcome(&project_files, &entry, mode, &compiler_options)
+        };
+        match project_result {
             Ok(outcome) => {
-                print!("{}", format_report(&outcome.report));
+                print!(
+                    "{}",
+                    render_report(
+                        &outcome.report,
+                        &outcome.program,
+                        json_output,
+                        list_obligations,
+                        function_filter.as_deref(),
+                        trusted_base_output
+                    )
+                );
                 if outcome.report.has_failures() {
                     if emit_js_path.is_some() {
                         eprintln!("error: not emitting JavaScript because verification failed");
@@ -389,7 +607,14 @@ pub fn run(args: &[String]) -> i32 {
                         if status != Some(FunctionStatus::Verified) {
                             continue;
                         }
-                        match certificate_for_function(function, &outcome.program, mode) {
+                        let issued = if let Some(cache) = &cache {
+                            cache
+                                .certificate_for_function_cached(function, &outcome.program, mode)
+                                .map(|(certificate, _)| certificate)
+                        } else {
+                            certificate_for_function(function, &outcome.program, mode)
+                        };
+                        match issued {
                             Ok(certificate) => certificates.push(certificate),
                             Err(error) => {
                                 eprintln!(
@@ -418,6 +643,7 @@ pub fn run(args: &[String]) -> i32 {
                         }
                     }
                 }
+                print_cache_stats(cache.as_ref(), json_output);
                 return 0;
             }
             Err(error) => {
@@ -497,9 +723,30 @@ pub fn run(args: &[String]) -> i32 {
                 continue;
             }
         };
-        match verify_source_with_program_with_options(file, &source, mode, &compiler_options) {
+        let source_result = if let Some(cache) = &cache {
+            verify_source_with_program_with_options_cached(
+                file,
+                &source,
+                mode,
+                &compiler_options,
+                cache,
+            )
+        } else {
+            verify_source_with_program_with_options(file, &source, mode, &compiler_options)
+        };
+        match source_result {
             Ok((program, report)) => {
-                print!("{}", format_report(&report));
+                print!(
+                    "{}",
+                    render_report(
+                        &report,
+                        &program,
+                        json_output,
+                        list_obligations,
+                        function_filter.as_deref(),
+                        trusted_base_output
+                    )
+                );
                 if report.has_failures() {
                     failed = true;
                     if emit_js_path.is_some() {
@@ -546,7 +793,14 @@ pub fn run(args: &[String]) -> i32 {
                             if status != Some(FunctionStatus::Verified) {
                                 continue;
                             }
-                            match certificate_for_function(function, &program, mode) {
+                            let issued = if let Some(cache) = &cache {
+                                cache
+                                    .certificate_for_function_cached(function, &program, mode)
+                                    .map(|(certificate, _)| certificate)
+                            } else {
+                                certificate_for_function(function, &program, mode)
+                            };
+                            match issued {
                                 Ok(certificate) => certificates.push(certificate),
                                 Err(error) => {
                                     eprintln!(
@@ -592,5 +846,6 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
     }
+    print_cache_stats(cache.as_ref(), json_output);
     i32::from(failed)
 }

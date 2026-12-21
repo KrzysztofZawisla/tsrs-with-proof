@@ -9,6 +9,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use serde::Serialize;
+
 use crate::ir::{BoolExpr, CmpOp, Expr, Function, NumExpr, Stmt, Type};
 use crate::kernel::{Formula, Proof, check, prove};
 
@@ -936,7 +938,7 @@ impl fmt::Display for CoreError {
 }
 
 /// The core-pipeline report for one function.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CoreReport {
     pub function: String,
     pub code_len: usize,

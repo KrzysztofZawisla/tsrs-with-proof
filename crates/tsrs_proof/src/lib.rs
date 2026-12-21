@@ -14,6 +14,7 @@
 //! * [`verify`] ties the pieces together for gradual verification.
 
 mod ast_emit;
+pub mod cache;
 pub mod cli;
 pub mod compiler;
 pub mod contracts;

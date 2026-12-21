@@ -313,3 +313,76 @@ fn proof_cli_project_emits_and_replays_certificates() {
     assert!(stdout.contains("certificate entry.ts:main: replayed"), "{stdout}");
     assert!(stdout.contains("certificate lib.ts:double: replayed"), "{stdout}");
 }
+
+#[test]
+fn proof_cli_cache_json_list_filter_and_clean() {
+    let root = std::env::temp_dir().join(format!("tsrs-proof-cache-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&root).expect("create cache test dir");
+    let file = root.join("main.ts");
+    let cache = root.join("cache");
+    std::fs::write(
+        &file,
+        "// @verified\n// @ensures result == x\nfunction id(x: number): number { return x; }\n// @verified\n// @ensures result == x + x\nfunction double(x: number): number { return x + x; }\n",
+    )
+    .expect("write source");
+    let first = Command::new(env!("CARGO_BIN_EXE_tsrs"))
+        .arg("--proof")
+        .arg("--proof-cache-dir")
+        .arg(&cache)
+        .arg("--proof-json")
+        .arg(&file)
+        .output()
+        .expect("run first cached verification");
+    let first_stdout = String::from_utf8_lossy(&first.stdout);
+    let first_stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(first.status.success(), "stdout: {first_stdout}\nstderr: {first_stderr}");
+    assert!(first_stdout.trim_start().starts_with('{'), "{first_stdout}");
+    assert!(first_stdout.contains("\"status\": \"Verified\""), "{first_stdout}");
+    assert!(first_stderr.contains("miss(es)"), "{first_stderr}");
+    let second = Command::new(env!("CARGO_BIN_EXE_tsrs"))
+        .arg("--proof")
+        .arg("--proof-cache-dir")
+        .arg(&cache)
+        .arg(&file)
+        .output()
+        .expect("run second cached verification");
+    let second_stdout = String::from_utf8_lossy(&second.stdout);
+    assert!(second.status.success(), "{second_stdout}");
+    assert!(second_stdout.contains("2 hit(s)"), "{second_stdout}");
+    let list = Command::new(env!("CARGO_BIN_EXE_tsrs"))
+        .arg("--proof")
+        .arg("--proof-list-obligations")
+        .arg(&file)
+        .output()
+        .expect("run obligation list");
+    let list_stdout = String::from_utf8_lossy(&list.stdout);
+    assert!(list.status.success(), "{list_stdout}");
+    assert!(list_stdout.contains("id ensures [ok]"), "{list_stdout}");
+    assert!(list_stdout.contains("double ensures [ok]"), "{list_stdout}");
+    let filtered = Command::new(env!("CARGO_BIN_EXE_tsrs"))
+        .arg("--proof")
+        .arg("--proof-filter")
+        .arg("double")
+        .arg(&file)
+        .output()
+        .expect("run filtered report");
+    let filtered_stdout = String::from_utf8_lossy(&filtered.stdout);
+    assert!(filtered.status.success(), "{filtered_stdout}");
+    assert!(filtered_stdout.contains("double: Verified"), "{filtered_stdout}");
+    assert!(!filtered_stdout.contains("id: Verified"), "{filtered_stdout}");
+    let cleaned = Command::new(env!("CARGO_BIN_EXE_tsrs"))
+        .arg("--proof")
+        .arg("--proof-cache-dir")
+        .arg(&cache)
+        .arg("--proof-clean-cache")
+        .arg("--proof-json")
+        .arg(&file)
+        .output()
+        .expect("run cleaned cache");
+    let cleaned_stdout = String::from_utf8_lossy(&cleaned.stdout);
+    let cleaned_stderr = String::from_utf8_lossy(&cleaned.stderr);
+    assert!(cleaned.status.success(), "{cleaned_stderr}");
+    assert!(cleaned_stdout.trim_start().starts_with('{'), "{cleaned_stdout}");
+    assert!(cleaned_stderr.contains("miss(es)"), "{cleaned_stderr}");
+    let _ = std::fs::remove_dir_all(&root);
+}

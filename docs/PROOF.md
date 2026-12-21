@@ -21,7 +21,10 @@ tsrs --proof [--proof-mode gradual|strict|off] [--proof-emit-js out.js]
              [--proof-file-path relative.ts]
              [--proof-project-root dir]
              [--proof-save-certificates certs.json]
-             [--proof-replay-certificates certs.json] file.ts...
+             [--proof-replay-certificates certs.json]
+             [--proof-cache-dir dir] [--proof-clean-cache]
+             [--proof-json] [--proof-list-obligations]
+             [--proof-filter text] [--proof-trusted-base] file.ts...
 ```
 
 `--proof-mode`:
@@ -50,15 +53,31 @@ reported as not certified and skipped. Both options expect exactly one input
 file.
 `--proof-project-root dir` verifies all input files as one project. Paths are
 the inputs' paths relative to `dir`, the first input is the entry, and relative
-named imports/exports, aliased imports, default exports/imports and re-export
-chains are resolved to canonical function symbols before verification. Project
-files may import each other cyclically as long as the resulting call graph is
-not recursive; actual recursive calls are still rejected. Namespace imports,
-`export *` and bare package specifiers are rejected. The CLI project mode
+named imports/exports, aliased imports, default exports/imports, namespace
+imports (`import * as ns`), `export *` and re-export chains are resolved to
+canonical function symbols before verification. Project files may import each
+other cyclically as long as the resulting call graph is not recursive; direct
+and mutual recursive calls are supported when every recursive function has a
+function-level `@decreases` measure (async recursion is rejected). Bare package
+specifiers are rejected. The CLI project mode
 supports verification reports, `--proof-emit-js` bundles and certificate
 save/replay flags; a project bundle clears per-file export modifiers, emits
 all flattened functions, and re-exports the entry module's named/default
 exports under their source names.
+
+`--proof-cache-dir dir` enables a content-addressed certificate cache. Cache
+keys cover the verification mode and the function IR plus every reachable
+callee IR (including provenance and source hashes), and entries are replayed
+before use, so warm verification skips proof search for unchanged functions
+while any IR change invalidates the affected keys. Corrupt or stale entries are
+ignored and rebuilt; `--proof-clean-cache` removes only cache entries owned by
+this cache before running. `--proof-json` prints the report, categorized
+diagnostics and the trusted-base summary as one JSON document; cache counters
+go to stderr in JSON mode. `--proof-list-obligations` prints one line per
+obligation, `--proof-filter text` limits displayed functions to names/paths
+containing `text`, and `--proof-trusted-base` prints per-function coverage and
+assumptions. The language service adds proof diagnostics to LSP diagnostics
+for files containing proof annotations, using the current editor snapshot.
 
 The normal checker runs before lowering in the public verification APIs
 (`verify_source`, `verify_file`, `verify_source_with_program` and
@@ -149,7 +168,7 @@ function abs(x: number): number {
 | `@requires <formula>` | function | precondition, assumed in the body and proved at call sites |
 | `@ensures <formula>` | function | postcondition, proved at every `return`; `result` is the return value and `old(x)` is the parameter's entry value |
 | `@invariant <formula>` | before a loop | loop invariant; each annotation is checked separately at its own span and the conjunction is derived from those clauses |
-| `@decreases <num-expr>` | before a loop | termination measure; checked whenever present, and required for `@total` loops. It must decrease by at least 1 each iteration and remain nonnegative |
+| `@decreases <num-expr>` | before a loop or recursive function | termination measure; checked whenever present, and required for `@total` loops and recursive functions. It must decrease by at least 1 per iteration/recursive call and remain nonnegative |
 | `@assert <formula>` | before a statement | proof obligation; the formula is assumed afterwards |
 | `@assume <formula>` | before a statement | adds an assumption and records an axiom |
 | `@trusted` | function | the body is not checked; the contract is an axiom |
@@ -165,8 +184,12 @@ Contract formulas may name only parameters, `result` (in `@ensures`) and
 `@requires`, `old(...)` in `@requires`, and type-mismatched variables are
 rejected at lowering. If a parameter is assigned in the function body, a bare
 reference to it in `@ensures` is rejected; write `old(param)` for its entry
-value. `@decreases` is a loop annotation; a function-level `@decreases` is
-rejected. Boolean equality uses `==`/`!=` (or `<=>`); for example,
+value. A function-level `@decreases` is accepted only on a recursive
+function (direct or mutual); other functions reject it. Its expression may
+name numeric parameters and linear arithmetic, and for recursive functions
+the entry value must be nonnegative and every recursive call must have a
+callee measure at least 1 smaller than the caller's entry measure. Boolean
+equality uses `==`/`!=` (or `<=>`); for example,
 `@ensures result == old(flag)` works for boolean parameters and results.
 
 Annotations belong to the first code statement or declaration on a line.
@@ -384,16 +407,22 @@ It rejects duplicate function names, top-level non-function statements,
 anonymous or duplicate `export default` functions, user identifiers named
 `Error`, `Math` or `this`, invalid contract
 formulas (local or unknown names, wrong types, `result`/`old` in `@requires`,
-bare reassigned parameters in `@ensures`, function-level `@decreases`),
+bare reassigned parameters in `@ensures`, invalid or non-numeric function-level `@decreases`),
 generators (including async generators),
 shorthand async return types, type annotations on `for-of` loop variables,
 zero-argument `split`, default, optional and rest parameters, Promise parameters and
 locals, Promise return types on
 synchronous functions, nested Promises,
 async calls without a direct `await`, and `await` or `for await` outside
-async functions. Verification rejects recursive calls in verified or
-contract-bearing functions (direct and mutual); `@trusted` recursion is
-allowed because its body is unchanged and its contract is an axiom. These
+async functions. Verification supports direct and mutual recursive calls in
+verified or contract-bearing functions when every function in the recursive
+component has a function-level `@decreases`; it checks
+`function-measure-nonnegative`, `call-decreases-nonnegative` and
+`call-decreases` (`M_g(actuals) + 1 <= E_f`, using the entry-frozen measure
+`E_f`) and assumes the callee contract at recursive calls as the induction
+hypothesis. Recursive functions without a measure, invalid decreasing calls,
+and async recursive components are rejected. `@trusted` recursion is allowed
+because its body is unchanged and its contract is an axiom. These
 lowering checks apply even to `@trusted` bodies and in `off` mode. Until
 path-sensitive short-circuit and exceptional-call
 modeling are implemented, calls to user-defined functions in the right
@@ -459,6 +488,9 @@ The `tsrs_proof` crate has a small kernel:
   (deeper/larger terms are rejected with `ProofTooDeep`/`ProofTooLarge`), and
   direct-API formulas are walked iteratively with a depth limit of 64 and a
   node limit of 4,096; omega certificates are limited to 4,096 entries;
+  `drop_formula_iteratively`/`drop_proof_iteratively` let direct-API callers
+  destroy very deep values without recursive `Drop`; the checker's depth
+  guard is RAII;
 * rational values deserialized from JSON must have a positive denominator and
   be in canonical reduced form;
 * `check` is the trusted checker; `prove` is an untrusted search that returns
@@ -498,6 +530,13 @@ Obligation certificates also bind `clause_module_path`; replay accepts a
 missing field for legacy certificates and rejects a supplied value that does
 not match the regenerated clause owner. Replay validates certificate context
 and goal formulas against the kernel work limits before comparing them.
+Recursive certificates record recursive call edges in
+`recursive_dependencies`. Nested `replay_certificate` accepts only a direct
+self edge; mutual recursion is validated atomically through
+`ProgramCertificate::replay_all`, which requires every recursive SCC member
+to be present and checks each member's regenerated obligations and declared
+recursive edges. The proof-checking nesting guard is RAII, so a panic during
+checking cannot leave the thread-local depth counter elevated.
 
 Verification conditions are generated by symbolic execution.  Each path
 carries a list of assumptions. An `if` follows a known constant condition
@@ -608,6 +647,16 @@ The proof is about the IR produced by the front end.  The trusted base is:
   validation;
 * the normal `tsrs` checker and emitter used for the instrumented TypeScript
   and the emitted JavaScript.
+
+`verify::trusted_base_report` (and the CLI `--proof-trusted-base` flag, also
+included in `--proof-json`) makes this trust explicit per function: it lists
+each function's status, whether the core translation-validation pipeline
+covered it, and the assumptions for uncovered functions (for example arrays,
+strings, loops, calls or async code outside the scalar core subset, or a
+`@trusted` contract axiom). The core pipeline validates scalar expressions,
+integer/boolean comparisons, conditionals and local bindings/lets; broader
+statement lowering and richer array/record types remain outside the core
+subset rather than being silently claimed as validated.
 
 The emitted JavaScript, its runtime checks, the JavaScript engine, the
 operating system and the hardware are outside this prototype.  In particular,
