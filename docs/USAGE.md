@@ -155,4 +155,7 @@ records the exact TypeScript commit. Follow
   ([details](../tools/tsgolint/README.md#type-checking-in-the-lint-run)).
 - [JavaScript API](NODE_API.md#javascript-api): TypeScript 7's synchronous and asynchronous APIs.
 - [WebAssembly](../npm/tsrs-wasm/README.md): single-threaded compilation in Node and browsers.
+- [Gradual verification](PROOF.md): `tsrs --proof` checks contracts and a small
+  proof-carrying core subset; `--proof-emit-js` emits JavaScript with runtime
+  contract checks. Experimental, not part of TypeScript conformance.
 - [Build from source](../CONTRIBUTING.md#build): native and WebAssembly builds and the development workflow.

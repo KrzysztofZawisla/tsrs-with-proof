@@ -113,6 +113,7 @@ tsrs_execute = { version = "7.1.0", path = "crates/tsrs_execute" }
 tsrs_cli = { version = "7.1.0", path = "crates/tsrs_cli" }
 tsrs_lint = { version = "7.1.0", path = "crates/tsrs_lint" }
 tsrs_fswatch = { version = "7.1.0", path = "crates/tsrs_fswatch" }
+tsrs_proof = { version = "7.1.0", path = "crates/tsrs_proof" }
 
 [profile.dev]
 debug = false
