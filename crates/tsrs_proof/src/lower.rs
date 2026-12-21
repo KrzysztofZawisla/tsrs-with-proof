@@ -4,7 +4,9 @@
 //! lowering: proofs are about the IR produced here.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
+use sha2::{Digest, Sha256};
 use tsrs_ast::{
     ExternalModuleIndicatorOptions, Kind, ModifierFlags, Node, OuterExpressionKinds, SourceFile,
     SourceFileParseOptions, is_async_function, skip_outer_expressions, skip_type_parentheses,
@@ -167,9 +169,10 @@ pub fn lower_source_file(file: P<SourceFile>) -> Result<Program, String> {
     let mut signatures = BTreeMap::new();
     let mut declarations = Vec::new();
     let mut default_function: Option<String> = None;
+    let file_hash = source_hash(file.text());
     for statement in file.statements.nodes() {
         if statement.kind() == Kind::FunctionDeclaration {
-            let function = lower_header(*statement, file)?;
+            let function = lower_header(*statement, file, &file_hash)?;
             let signature =
                 Signature { is_async: function.is_async, return_type: function.return_type };
             if signatures.insert(function.name.clone(), signature).is_some() {
@@ -456,6 +459,7 @@ pub fn lower_module_project(
     for (path, file) in files {
         let mut functions = Vec::new();
         let mut function_sources = BTreeSet::new();
+        let file_hash = source_hash(file.text());
         let mut imports = Vec::new();
         let mut direct_exports = Vec::new();
         let mut reexports = Vec::new();
@@ -463,13 +467,15 @@ pub fn lower_module_project(
         for statement in file.statements.nodes() {
             match statement.kind() {
                 Kind::FunctionDeclaration => {
-                    let mut header = lower_header(*statement, *file)?;
+                    let mut header = lower_header(*statement, *file, &file_hash)?;
                     let source_name = header.name.clone();
                     if !function_sources.insert(source_name.clone()) {
                         return Err(format!("duplicate function {source_name} in {path}"));
                     }
                     let canonical = function_names.fresh(&source_name);
                     header.name.clone_from(&canonical);
+                    header.module_path = Some(path.clone());
+                    header.source_name = Some(source_name.clone());
                     if header.default {
                         direct_exports.push(("default".to_owned(), canonical));
                     } else if header.exported {
@@ -1103,7 +1109,7 @@ fn ensure_string_initialized(expression: &StringExpr, types: &Types<'_>) -> Resu
     }
 }
 
-fn lower_header(node: P<Node>, file: P<SourceFile>) -> Result<Function, String> {
+fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<Function, String> {
     let source = file.text();
     let declaration = node.as_function_declaration();
     if declaration.asterisk_token().is_some() {
@@ -1240,6 +1246,7 @@ fn lower_header(node: P<Node>, file: P<SourceFile>) -> Result<Function, String> 
         .map(|formula| normalize_boolean_equalities(formula, &resolve))
         .collect();
     Ok(Function {
+        source_name: Some(name.clone()),
         name,
         exported,
         default: is_default,
@@ -1258,6 +1265,8 @@ fn lower_header(node: P<Node>, file: P<SourceFile>) -> Result<Function, String> 
         never_panics,
         line,
         span: source_span(file, node),
+        module_path: None,
+        source_hash: Some(file_hash.to_owned()),
     })
 }
 
@@ -1267,6 +1276,15 @@ fn source_span(file: P<SourceFile>, node: P<Node>) -> SourceSpan {
     let (line, character) =
         tsrs_scanner::get_ecma_line_and_utf16_character_of_position(&*file, start);
     SourceSpan { start, end, line: line as u32 + 1, column: character + 1 }
+}
+
+fn source_hash(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 fn is_promise_type(node: P<Node>) -> bool {

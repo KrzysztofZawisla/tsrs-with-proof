@@ -1,3 +1,4 @@
+use tsrs_proof::compiler::ProofCompilerOptions;
 use tsrs_proof::ir::Stmt;
 use tsrs_proof::kernel::{Formula, Proof};
 use tsrs_proof::lower::lower_source;
@@ -6,7 +7,8 @@ use tsrs_proof::vc::{
     certificates_from_json, certificates_to_json, replay_certificate, verify_program,
 };
 use tsrs_proof::verify::{
-    DiagnosticKind, format_report, proof_diagnostics, verify_source_diagnostics,
+    DiagnosticKind, ProjectFile, format_report, proof_diagnostics, verify_project,
+    verify_project_with_program, verify_source_diagnostics,
 };
 
 /// The proof-front-end tests exercise lowering and verification directly.
@@ -7398,4 +7400,183 @@ fn program_certificate_deduplicates_shared_dependencies() {
     missing.functions.retain(|certificate| certificate.function != "c");
     let error = missing.replay_all(&program, Mode::Gradual).expect_err("missing c must fail");
     assert!(error.contains("missing certificate for dependency c"), "{error}");
+}
+
+#[test]
+fn project_reports_and_diagnostics_carry_module_provenance() {
+    let files = [
+        ProjectFile {
+            path: "lib.ts".to_owned(),
+            source: "// @verified\n// @ensures result == x + x\nexport function double(x: number): number { return x + x; }\n".to_owned(),
+        },
+        ProjectFile {
+            path: "entry.ts".to_owned(),
+            source: "import { double as twice } from \"./lib\";\n// @verified\n// @ensures result == 5\nexport function main(): number { return twice(2); }\n".to_owned(),
+        },
+    ];
+    let report =
+        verify_project(&files, "entry.ts", Mode::Gradual, &ProofCompilerOptions::default())
+            .expect("project should compile");
+    let double =
+        report.functions.iter().find(|function| function.name == "double").expect("double");
+    let main = report.functions.iter().find(|function| function.name == "main").expect("main");
+    assert_eq!(double.module_path.as_deref(), Some("lib.ts"));
+    assert_eq!(double.source_name.as_deref(), Some("double"));
+    assert_eq!(main.module_path.as_deref(), Some("entry.ts"));
+    assert_eq!(main.source_name.as_deref(), Some("main"));
+    assert_eq!(main.span.line, 4);
+    let double_hash = double.source_hash.as_deref().expect("lib hash");
+    let main_hash = main.source_hash.as_deref().expect("entry hash");
+    assert_eq!(double_hash.len(), 64);
+    assert_eq!(main_hash.len(), 64);
+    assert_ne!(double_hash, main_hash);
+    assert!(double_hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(main.status, FunctionStatus::Failed);
+    let report_text = format_report(&report);
+    assert!(report_text.contains("lib.ts:double: Verified"), "{report_text}");
+    assert!(report_text.contains("entry.ts:main: Failed"), "{report_text}");
+    assert!(report_text.contains("entry.ts:4:"), "{report_text}");
+    let diagnostics = proof_diagnostics(&report);
+    assert_ne!(diagnostics.len(), 0);
+    assert!(
+        diagnostics.iter().any(|diagnostic| diagnostic.message.contains("entry.ts:4:")),
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics.iter().all(|diagnostic| diagnostic.kind != DiagnosticKind::Proof
+            || diagnostic.message.starts_with("entry.ts:")),
+        "{diagnostics:?}"
+    );
+}
+
+fn strip_provenance(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.remove("module_path");
+            map.remove("source_name");
+            map.remove("source_hash");
+            for child in map.values_mut() {
+                strip_provenance(child);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for child in items {
+                strip_provenance(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn strip_json_provenance(json: &str) -> String {
+    let mut value: serde_json::Value = serde_json::from_str(json).expect("valid certificate json");
+    strip_provenance(&mut value);
+    serde_json::to_string(&value).expect("re-serialize certificate json")
+}
+
+#[test]
+fn certificates_bind_module_provenance_and_replay_legacy_json() {
+    let files = [
+        ProjectFile {
+            path: "lib.ts".to_owned(),
+            source: "// @trusted\n// @ensures result == x\nexport function id(x: number): number { return x; }\n".to_owned(),
+        },
+        ProjectFile {
+            path: "entry.ts".to_owned(),
+            source: "import { id as identity } from \"./lib\";\n// @verified\n// @ensures result == 1\nexport function main(): number { return identity(1); }\n".to_owned(),
+        },
+    ];
+    let (program, _) = verify_project_with_program(
+        &files,
+        "entry.ts",
+        Mode::Gradual,
+        &ProofCompilerOptions::default(),
+    )
+    .expect("project should verify");
+    let main = program.functions.iter().find(|function| function.name == "main").expect("main");
+    let certificate = certificate_for_function(main, &program, Mode::Gradual).expect("certificate");
+    assert_eq!(certificate.function_ir.module_path.as_deref(), Some("entry.ts"));
+    assert_eq!(certificate.function_ir.source_name.as_deref(), Some("main"));
+    assert_eq!(certificate.function_ir.source_hash, main.source_hash);
+    assert_eq!(certificate.trusted_function_irs.len(), 1);
+    assert_eq!(certificate.trusted_function_irs[0].module_path.as_deref(), Some("lib.ts"));
+    replay_certificate(main, &program, Mode::Gradual, &certificate).expect("certificate replay");
+
+    let legacy_json = strip_json_provenance(&certificate.to_json().expect("serialize certificate"));
+    let legacy = FunctionCertificate::from_json(&legacy_json).expect("legacy certificate parse");
+    assert_eq!(legacy.function_ir.module_path, None);
+    assert_eq!(legacy.function_ir.source_hash, None);
+    replay_certificate(main, &program, Mode::Gradual, &legacy).expect("legacy certificate replay");
+
+    let legacy_list_json = strip_json_provenance(
+        &certificates_to_json(std::slice::from_ref(&certificate)).expect("serialize list"),
+    );
+    let legacy_list = certificates_from_json(&legacy_list_json).expect("legacy list parse");
+    replay_certificate(main, &program, Mode::Gradual, &legacy_list[0])
+        .expect("legacy list certificate replay");
+
+    let flat = ProgramCertificate::from_certificates(vec![certificate.clone()]);
+    let legacy_flat_json = strip_json_provenance(&flat.to_json().expect("serialize flat"));
+    let legacy_flat = ProgramCertificate::from_json(&legacy_flat_json).expect("legacy flat parse");
+    legacy_flat.replay_all(&program, Mode::Gradual).expect("legacy flat replay");
+
+    let mut wrong_module = certificate.clone();
+    wrong_module.function_ir.module_path = Some("elsewhere.ts".to_owned());
+    let error = replay_certificate(main, &program, Mode::Gradual, &wrong_module)
+        .expect_err("wrong module path must fail");
+    assert!(error.contains("module path of certificate"), "{error}");
+    let mut wrong_source = certificate.clone();
+    wrong_source.function_ir.source_name = Some("renamed".to_owned());
+    let error = replay_certificate(main, &program, Mode::Gradual, &wrong_source)
+        .expect_err("wrong source name must fail");
+    assert!(error.contains("source name of certificate"), "{error}");
+    let mut wrong_hash = certificate.clone();
+    wrong_hash.function_ir.source_hash = Some("0".repeat(64));
+    let error = replay_certificate(main, &program, Mode::Gradual, &wrong_hash)
+        .expect_err("wrong source hash must fail");
+    assert!(error.contains("source hash of certificate"), "{error}");
+
+    let changed_entry = [
+        ProjectFile { path: "lib.ts".to_owned(), source: files[0].source.clone() },
+        ProjectFile {
+            path: "entry.ts".to_owned(),
+            source: format!("{}\n// trailing comment\n", files[1].source.trim_end()),
+        },
+    ];
+    let (changed_program, _) = verify_project_with_program(
+        &changed_entry,
+        "entry.ts",
+        Mode::Gradual,
+        &ProofCompilerOptions::default(),
+    )
+    .expect("changed project should verify");
+    let changed_main =
+        changed_program.functions.iter().find(|function| function.name == "main").expect("main");
+    let error = replay_certificate(changed_main, &changed_program, Mode::Gradual, &certificate)
+        .expect_err("changed source hash must fail replay");
+    assert!(error.contains("source hash of certificate"), "{error}");
+
+    let changed_lib = [
+        ProjectFile {
+            path: "lib.ts".to_owned(),
+            source: format!("{}\n// trailing trusted comment\n", files[0].source.trim_end()),
+        },
+        ProjectFile { path: "entry.ts".to_owned(), source: files[1].source.clone() },
+    ];
+    let (changed_lib_program, _) = verify_project_with_program(
+        &changed_lib,
+        "entry.ts",
+        Mode::Gradual,
+        &ProofCompilerOptions::default(),
+    )
+    .expect("changed lib project should verify");
+    let changed_lib_main = changed_lib_program
+        .functions
+        .iter()
+        .find(|function| function.name == "main")
+        .expect("main");
+    let error =
+        replay_certificate(changed_lib_main, &changed_lib_program, Mode::Gradual, &certificate)
+            .expect_err("changed trusted source hash must fail replay");
+    assert!(error.contains("source hash of certificate"), "{error}");
 }

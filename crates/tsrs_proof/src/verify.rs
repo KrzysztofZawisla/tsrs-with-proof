@@ -125,14 +125,24 @@ pub fn proof_diagnostics(report: &ProgramReport) -> Vec<ProofDiagnostic> {
                     obligation.error.as_deref().map_or(String::new(), |error| format!(": {error}"));
                 diagnostics.push(ProofDiagnostic {
                     kind: DiagnosticKind::Proof,
-                    message: format!(
-                        "{}:{}:{}: {} obligation failed: {}{detail}",
-                        function.name,
-                        obligation.line,
-                        obligation.column,
-                        obligation.name,
-                        obligation.goal
-                    ),
+                    message: match &function.module_path {
+                        Some(path) => format!(
+                            "{}:{}:{}: {} obligation failed: {}{detail}",
+                            path,
+                            obligation.line,
+                            obligation.column,
+                            obligation.name,
+                            obligation.goal
+                        ),
+                        None => format!(
+                            "{}:{}:{}: {} obligation failed: {}{detail}",
+                            function.name,
+                            obligation.line,
+                            obligation.column,
+                            obligation.name,
+                            obligation.goal
+                        ),
+                    },
                 });
             }
         }
@@ -142,7 +152,13 @@ pub fn proof_diagnostics(report: &ProgramReport) -> Vec<ProofDiagnostic> {
             }
             diagnostics.push(ProofDiagnostic {
                 kind: DiagnosticKind::Proof,
-                message: format!("{}: {error}", function.name),
+                message: match &function.module_path {
+                    Some(path) => format!(
+                        "{}:{}:{}: {}: {error}",
+                        path, function.span.line, function.span.column, function.name
+                    ),
+                    None => format!("{}: {error}", function.name),
+                },
             });
         }
     }
@@ -287,14 +303,28 @@ pub fn format_report(report: &ProgramReport) -> String {
         report.failed_count()
     );
     for function in &report.functions {
-        let _ = writeln!(out, "{}: {:?}", function.name, function.status);
+        let label = function_report_label(function);
+        let _ = writeln!(out, "{label}: {:?}", function.status);
         for obligation in &function.obligations {
             let status = if obligation.proved { "ok" } else { "FAILED" };
-            let _ = writeln!(
-                out,
-                "  {} [{}] line {}:{}: {}",
-                obligation.name, status, obligation.line, obligation.column, obligation.goal
-            );
+            if let Some(path) = &function.module_path {
+                let _ = writeln!(
+                    out,
+                    "  {} [{}] {}:{}:{}: {}",
+                    obligation.name,
+                    status,
+                    path,
+                    obligation.line,
+                    obligation.column,
+                    obligation.goal
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  {} [{}] line {}:{}: {}",
+                    obligation.name, status, obligation.line, obligation.column, obligation.goal
+                );
+            }
             if let Some(error) = &obligation.error {
                 let _ = writeln!(out, "    error: {error}");
             }
@@ -308,7 +338,15 @@ pub fn format_report(report: &ProgramReport) -> String {
             if is_obligation_error(function, error) {
                 continue;
             }
-            let _ = writeln!(out, "  error: {error}");
+            if let Some(path) = &function.module_path {
+                let _ = writeln!(
+                    out,
+                    "  error: {}:{}:{}: {}: {error}",
+                    path, function.span.line, function.span.column, function.name
+                );
+            } else {
+                let _ = writeln!(out, "  error: {error}");
+            }
         }
         for warning in &function.warnings {
             let _ = writeln!(out, "  warning: {warning}");
@@ -325,6 +363,18 @@ pub fn format_report(report: &ProgramReport) -> String {
         );
     }
     out
+}
+
+fn function_report_label(function: &crate::vc::FunctionReport) -> String {
+    match &function.module_path {
+        Some(path) => match &function.source_name {
+            Some(source) if source != &function.name => {
+                format!("{path}:{source} ({})", function.name)
+            }
+            _ => format!("{path}:{}", function.name),
+        },
+        None => function.name.clone(),
+    }
 }
 
 fn is_obligation_error(function: &crate::vc::FunctionReport, error: &str) -> bool {

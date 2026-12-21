@@ -1519,6 +1519,7 @@ version = "7.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
  "tsrs_ast",
  "tsrs_compiler",
  "tsrs_core",

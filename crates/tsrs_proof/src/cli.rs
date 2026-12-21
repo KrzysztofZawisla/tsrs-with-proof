@@ -9,6 +9,27 @@ use crate::verify::{
     verify_source_with_program_with_options,
 };
 
+fn function_label(function: &crate::ir::Function) -> String {
+    match (&function.module_path, &function.source_name) {
+        (Some(path), Some(source)) if source != &function.name => {
+            format!("{path}:{source} ({})", function.name)
+        }
+        (Some(path), _) => format!("{path}:{}", function.name),
+        _ => function.name.clone(),
+    }
+}
+
+fn read_certificate_file(path: &str) -> Result<String, String> {
+    let metadata = std::fs::metadata(path).map_err(|error| format!("cannot read: {error}"))?;
+    if metadata.len() > crate::vc::MAX_CERTIFICATE_JSON_BYTES as u64 {
+        return Err(format!(
+            "certificate file exceeds {} bytes",
+            crate::vc::MAX_CERTIFICATE_JSON_BYTES
+        ));
+    }
+    std::fs::read_to_string(path).map_err(|error| format!("cannot read: {error}"))
+}
+
 const USAGE: &str = "\
 usage: tsrs --proof [--proof-mode gradual|strict|off] [--proof-emit-js <out.js>]
                    [--proof-strict|--proof-no-strict] [--proof-target <target>]
@@ -297,7 +318,7 @@ pub fn run(args: &[String]) -> i32 {
                     return 1;
                 }
             };
-            let json = match std::fs::read_to_string(certificate_path) {
+            let json = match read_certificate_file(certificate_path) {
                 Ok(json) => json,
                 Err(error) => {
                     eprintln!("error: {certificate_path}: cannot read: {error}");
@@ -316,18 +337,16 @@ pub fn run(args: &[String]) -> i32 {
                 return 1;
             }
             for function in &program.functions {
+                let label = function_label(function);
                 if !certificates.contains(&function.name) {
                     if function.trusted {
-                        println!(
-                            "certificate {}: trusted (no certificate required)",
-                            function.name
-                        );
+                        println!("certificate {label}: trusted (no certificate required)");
                     } else {
-                        println!("certificate {}: not certified", function.name);
+                        println!("certificate {label}: not certified");
                     }
                     continue;
                 }
-                println!("certificate {}: replayed", function.name);
+                println!("certificate {label}: replayed");
             }
             return 0;
         }
@@ -436,7 +455,7 @@ pub fn run(args: &[String]) -> i32 {
                 return 1;
             }
         };
-        let json = match std::fs::read_to_string(certificate_path) {
+        let json = match read_certificate_file(certificate_path) {
             Ok(json) => json,
             Err(error) => {
                 eprintln!("error: {certificate_path}: cannot read: {error}");
@@ -455,15 +474,16 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
         for function in &program.functions {
+            let label = function_label(function);
             if !certificates.contains(&function.name) {
                 if function.trusted {
-                    println!("certificate {}: trusted (no certificate required)", function.name);
+                    println!("certificate {label}: trusted (no certificate required)");
                 } else {
-                    println!("certificate {}: not certified", function.name);
+                    println!("certificate {label}: not certified");
                 }
                 continue;
             }
-            println!("certificate {}: replayed", function.name);
+            println!("certificate {label}: replayed");
         }
         return 0;
     }

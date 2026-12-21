@@ -246,8 +246,8 @@ fn proof_cli_verifies_a_multi_file_project() {
     let _ = std::fs::remove_dir(&root);
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("main: Verified"), "{stdout}");
-    assert!(stdout.contains("double: Verified"), "{stdout}");
+    assert!(stdout.contains("entry.ts:main: Verified"), "{stdout}");
+    assert!(stdout.contains("lib.ts:double: Verified"), "{stdout}");
 }
 
 #[test]
@@ -310,6 +310,6 @@ fn proof_cli_project_emits_and_replays_certificates() {
     let _ = std::fs::remove_file(&certs);
     let _ = std::fs::remove_dir(&root);
     assert!(replay.status.success(), "stdout: {stdout}\nstderr: {stderr}");
-    assert!(stdout.contains("certificate main: replayed"), "{stdout}");
-    assert!(stdout.contains("certificate double: replayed"), "{stdout}");
+    assert!(stdout.contains("certificate entry.ts:main: replayed"), "{stdout}");
+    assert!(stdout.contains("certificate lib.ts:double: replayed"), "{stdout}");
 }

@@ -8,6 +8,18 @@ use crate::core::{CoreError, CoreReport, verify_function_core};
 use crate::ir::{BoolExpr, Expr, Function, NumExpr, Program, SourceSpan, Stmt, StringExpr, Type};
 use crate::kernel::{Formula, Lin, Proof, Rat, prove_checked_term};
 
+/// Upper bound for certificate JSON accepted from disk or untrusted input.
+pub const MAX_CERTIFICATE_JSON_BYTES: usize = 8 * 1024 * 1024;
+
+fn check_certificate_json_size(json: &str, kind: &str) -> Result<(), String> {
+    if json.len() > MAX_CERTIFICATE_JSON_BYTES {
+        return Err(format!(
+            "cannot parse {kind}: input exceeds {MAX_CERTIFICATE_JSON_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
 /// How much of a program is verified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
@@ -106,6 +118,7 @@ impl FunctionCertificate {
 
     /// Parse a persisted JSON certificate. Replay validation is still required.
     pub fn from_json(json: &str) -> Result<FunctionCertificate, String> {
+        check_certificate_json_size(json, "certificate")?;
         serde_json::from_str(json).map_err(|error| format!("cannot parse certificate: {error}"))
     }
 }
@@ -118,6 +131,7 @@ pub fn certificates_to_json(certificates: &[FunctionCertificate]) -> Result<Stri
 
 /// Parse a persisted list of certificates. Replay validation is still required.
 pub fn certificates_from_json(json: &str) -> Result<Vec<FunctionCertificate>, String> {
+    check_certificate_json_size(json, "certificates")?;
     serde_json::from_str(json).map_err(|error| format!("cannot parse certificates: {error}"))
 }
 
@@ -160,6 +174,7 @@ impl ProgramCertificate {
     }
 
     pub fn from_json(json: &str) -> Result<ProgramCertificate, String> {
+        check_certificate_json_size(json, "program certificate")?;
         serde_json::from_str(json)
             .map_err(|error| format!("cannot parse program certificate: {error}"))
     }
@@ -247,6 +262,10 @@ fn replay_flat_certificate(
 #[derive(Clone, Debug)]
 pub struct FunctionReport {
     pub name: String,
+    pub module_path: Option<String>,
+    pub source_name: Option<String>,
+    pub source_hash: Option<String>,
+    pub span: SourceSpan,
     pub status: FunctionStatus,
     pub obligations: Vec<ObligationReport>,
     pub axioms: Vec<String>,
@@ -516,6 +535,10 @@ fn verify_function_inner(
     if mode == Mode::Off {
         return FunctionReport {
             name: function.name.clone(),
+            module_path: function.module_path.clone(),
+            source_name: function.source_name.clone(),
+            source_hash: function.source_hash.clone(),
+            span: function.span,
             status: FunctionStatus::Unverified,
             obligations: Vec::new(),
             axioms: Vec::new(),
@@ -533,6 +556,10 @@ fn verify_function_inner(
         }
         return FunctionReport {
             name: function.name.clone(),
+            module_path: function.module_path.clone(),
+            source_name: function.source_name.clone(),
+            source_hash: function.source_hash.clone(),
+            span: function.span,
             status: FunctionStatus::Trusted,
             obligations: Vec::new(),
             axioms,
@@ -545,6 +572,10 @@ fn verify_function_inner(
         if mode == Mode::Strict {
             return FunctionReport {
                 name: function.name.clone(),
+                module_path: function.module_path.clone(),
+                source_name: function.source_name.clone(),
+                source_hash: function.source_hash.clone(),
+                span: function.span,
                 status: FunctionStatus::Failed,
                 obligations: Vec::new(),
                 axioms: Vec::new(),
@@ -554,6 +585,10 @@ fn verify_function_inner(
         }
         return FunctionReport {
             name: function.name.clone(),
+            module_path: function.module_path.clone(),
+            source_name: function.source_name.clone(),
+            source_hash: function.source_hash.clone(),
+            span: function.span,
             status: FunctionStatus::Unverified,
             obligations: Vec::new(),
             axioms: Vec::new(),
@@ -564,6 +599,10 @@ fn verify_function_inner(
     if function.return_type == Type::Void && !function.ensures.is_empty() {
         return FunctionReport {
             name: function.name.clone(),
+            module_path: function.module_path.clone(),
+            source_name: function.source_name.clone(),
+            source_hash: function.source_hash.clone(),
+            span: function.span,
             status: FunctionStatus::Unsupported,
             obligations: Vec::new(),
             axioms: Vec::new(),
@@ -574,6 +613,10 @@ fn verify_function_inner(
     if is_recursive(program, function) {
         return FunctionReport {
             name: function.name.clone(),
+            module_path: function.module_path.clone(),
+            source_name: function.source_name.clone(),
+            source_hash: function.source_hash.clone(),
+            span: function.span,
             status: FunctionStatus::Failed,
             obligations: Vec::new(),
             axioms: Vec::new(),
@@ -598,6 +641,10 @@ fn verify_function_inner(
             Type::Void => {
                 return FunctionReport {
                     name: function.name.clone(),
+                    module_path: function.module_path.clone(),
+                    source_name: function.source_name.clone(),
+                    source_hash: function.source_hash.clone(),
+                    span: function.span,
                     status: FunctionStatus::Unsupported,
                     obligations: Vec::new(),
                     axioms: Vec::new(),
@@ -608,6 +655,10 @@ fn verify_function_inner(
             Type::NumberArray => {
                 return FunctionReport {
                     name: function.name.clone(),
+                    module_path: function.module_path.clone(),
+                    source_name: function.source_name.clone(),
+                    source_hash: function.source_hash.clone(),
+                    span: function.span,
                     status: FunctionStatus::Unsupported,
                     obligations: Vec::new(),
                     axioms: Vec::new(),
@@ -618,6 +669,10 @@ fn verify_function_inner(
             Type::StringArray => {
                 return FunctionReport {
                     name: function.name.clone(),
+                    module_path: function.module_path.clone(),
+                    source_name: function.source_name.clone(),
+                    source_hash: function.source_hash.clone(),
+                    span: function.span,
                     status: FunctionStatus::Unsupported,
                     obligations: Vec::new(),
                     axioms: Vec::new(),
@@ -666,6 +721,10 @@ fn verify_function_inner(
             Err(error) => {
                 return FunctionReport {
                     name: function.name.clone(),
+                    module_path: function.module_path.clone(),
+                    source_name: function.source_name.clone(),
+                    source_hash: function.source_hash.clone(),
+                    span: function.span,
                     status: FunctionStatus::Failed,
                     obligations: Vec::new(),
                     axioms: Vec::new(),
@@ -782,6 +841,10 @@ fn verify_function_inner(
     }
     FunctionReport {
         name: function.name.clone(),
+        module_path: function.module_path.clone(),
+        source_name: function.source_name.clone(),
+        source_hash: function.source_hash.clone(),
+        span: function.span,
         status,
         obligations: obligation_reports,
         axioms: ctx.axioms,
@@ -957,6 +1020,61 @@ pub fn replay_certificate(
     Ok(())
 }
 
+fn clear_function_provenance(function: &mut Function) {
+    function.module_path = None;
+    function.source_name = None;
+    function.source_hash = None;
+}
+
+fn function_fields_match(certificate: &Function, current: &Function) -> bool {
+    let mut certificate = certificate.clone();
+    let mut current = current.clone();
+    clear_function_provenance(&mut certificate);
+    clear_function_provenance(&mut current);
+    certificate == current
+}
+
+fn check_certificate_provenance(certificate: &Function, current: &Function) -> Result<(), String> {
+    if let Some(module_path) = &certificate.module_path
+        && Some(module_path) != current.module_path.as_ref()
+    {
+        return Err(format!(
+            "module path of certificate for {} does not match the program",
+            current.name
+        ));
+    }
+    if let Some(source_name) = &certificate.source_name
+        && Some(source_name) != current.source_name.as_ref()
+    {
+        return Err(format!(
+            "source name of certificate for {} does not match the function",
+            current.name
+        ));
+    }
+    if let Some(source_hash) = &certificate.source_hash
+        && Some(source_hash) != current.source_hash.as_ref()
+    {
+        return Err(format!(
+            "source hash of certificate for {} does not match the current source",
+            current.name
+        ));
+    }
+    Ok(())
+}
+
+fn trusted_irs_match(certificate: &[Function], current: &[Function]) -> Result<bool, String> {
+    if certificate.len() != current.len() {
+        return Ok(false);
+    }
+    for (certificate, current) in certificate.iter().zip(current) {
+        check_certificate_provenance(certificate, current)?;
+        if !function_fields_match(certificate, current) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[expect(clippy::too_many_arguments, reason = "shared by nested and flat certificate replay")]
 fn check_certificate_own(
     function: &Function,
@@ -976,7 +1094,8 @@ fn check_certificate_own(
             certificate_function, function.name
         ));
     }
-    if *certificate_ir != *function {
+    check_certificate_provenance(certificate_ir, function)?;
+    if !function_fields_match(certificate_ir, function) {
         return Err(format!("certificate for {} has stale function IR", function.name));
     }
     let program_function = function_named(program, &function.name)
@@ -1014,7 +1133,19 @@ fn check_certificate_own(
             function.name
         ));
     }
-    if certificate_trusted_function_irs != trusted_function_irs {
+    let trusted_irs_ok = match trusted_irs_match(
+        certificate_trusted_function_irs,
+        &trusted_function_irs,
+    ) {
+        Ok(matches) => matches,
+        Err(error) => {
+            return Err(format!(
+                "trusted dependency contracts of certificate for {} do not match the program: {error}",
+                function.name
+            ));
+        }
+    };
+    if !trusted_irs_ok {
         return Err(format!(
             "trusted dependency contracts of certificate for {} do not match the program",
             function.name

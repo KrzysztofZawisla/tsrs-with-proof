@@ -542,6 +542,12 @@ pub struct Function {
     pub never_panics: bool,
     pub line: u32,
     pub span: SourceSpan,
+    #[serde(default)]
+    pub module_path: Option<String>,
+    #[serde(default)]
+    pub source_name: Option<String>,
+    #[serde(default)]
+    pub source_hash: Option<String>,
 }
 
 impl Function {

@@ -4,16 +4,41 @@
 //! this module is untrusted.  A proof term is accepted only if [`check`]
 //! returns the formula it proves.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 /// A rational number with a positive denominator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Rat {
     num: i128,
     den: i128,
+}
+
+impl<'de> Deserialize<'de> for Rat {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawRat {
+            num: i128,
+            den: i128,
+        }
+
+        let raw = RawRat::deserialize(deserializer)?;
+        if raw.den <= 0 {
+            return Err(serde::de::Error::custom("rational denominator must be positive"));
+        }
+        let rat = Rat::new(raw.num, raw.den)
+            .ok_or_else(|| serde::de::Error::custom("invalid rational number"))?;
+        if rat.num != raw.num || rat.den != raw.den {
+            return Err(serde::de::Error::custom("rational number must be in canonical form"));
+        }
+        Ok(rat)
+    }
 }
 
 impl Rat {
@@ -368,6 +393,7 @@ pub enum KernelError {
     OmegaNotContradiction,
     Overflow,
     NoProof(Formula),
+    ProofTooDeep,
 }
 
 impl fmt::Display for KernelError {
@@ -408,16 +434,40 @@ impl fmt::Display for KernelError {
             }
             KernelError::Overflow => write!(f, "arithmetic overflow while checking a proof"),
             KernelError::NoProof(formula) => write!(f, "no proof found for {formula:?}"),
+            KernelError::ProofTooDeep => write!(f, "proof term exceeds the nesting limit"),
         }
     }
 }
 
 /// Check a proof term against a context and return the formula it proves.
+const MAX_PROOF_DEPTH: usize = 32;
+
+thread_local! {
+    static PROOF_CHECK_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
 #[expect(
     clippy::result_large_err,
     reason = "the kernel error carries the rejected formula for diagnostics"
 )]
 pub fn check(ctx: &[Formula], proof: &Proof) -> Result<Formula, KernelError> {
+    PROOF_CHECK_DEPTH.with(|depth| {
+        let current = depth.get();
+        if current >= MAX_PROOF_DEPTH {
+            return Err(KernelError::ProofTooDeep);
+        }
+        depth.set(current + 1);
+        let result = check_body(ctx, proof);
+        depth.set(current);
+        result
+    })
+}
+
+#[expect(
+    clippy::result_large_err,
+    reason = "the kernel error carries the rejected formula for diagnostics"
+)]
+fn check_body(ctx: &[Formula], proof: &Proof) -> Result<Formula, KernelError> {
     match proof {
         Proof::Assume(formula) => {
             if ctx.iter().any(|f| f == formula) {
@@ -709,6 +759,9 @@ fn combine_certs(a: &[Rat], ca: Rat, b: &[Rat], cb: Rat) -> Option<Vec<Rat>> {
 fn omega_proof(ctx: &[Formula], goal: &Formula) -> Option<Proof> {
     let mut ineqs = flatten_context(ctx)?;
     let context_len = ineqs.len();
+    if context_len > 512 {
+        return None;
+    }
     match goal {
         Formula::Atom(Atom::Le(a, b)) => {
             ineqs.push((b.sub(a)?, true));
