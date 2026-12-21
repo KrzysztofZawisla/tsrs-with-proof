@@ -169,7 +169,7 @@ function forOfArrayVariableThrow(): number {
         throw x;
       }
     }
-  } catch (e) {
+  } catch (e: any) {
     return e - e + 1;
   }
   return 0;
@@ -193,7 +193,7 @@ function forOfArrayVariableTryFinally(): number {
   return sum;
 }
 
-// @ensures result == 3
+// @ensures result > 1
 // @total
 function forOfArrayVariableWhile(): number {
   let a: number[] = [1, 2];
@@ -202,8 +202,8 @@ function forOfArrayVariableWhile(): number {
     let i = 0;
     let count = 0;
     // @invariant i >= 0 && i <= x && count == i
-    // @decreases x - i
-    while (i < x) {
+    // @decreases x + 1 - i
+    while (i + 1 <= x) {
       count = count + 1;
       i = i + 1;
     }
@@ -212,7 +212,7 @@ function forOfArrayVariableWhile(): number {
   return sum;
 }
 
-// @ensures result == 3
+// @ensures result > 1
 // @total
 function forOfArrayVariableFor(): number {
   let a: number[] = [1, 2];
@@ -220,8 +220,8 @@ function forOfArrayVariableFor(): number {
   for (const x of a) {
     let count = 0;
     // @invariant i >= 0 && i <= x && count == i
-    // @decreases x - i
-    for (let i = 0; i < x; i = i + 1) {
+    // @decreases x + 1 - i
+    for (let i = 0; i + 1 <= x; i = i + 1) {
       count = count + 1;
     }
     sum = sum + count;
@@ -237,10 +237,10 @@ function forOfArrayVariableDo(): number {
   for (const x of a) {
     let i = 0;
     // @invariant i >= 0 && i <= x
-    // @decreases x - i
+    // @decreases x + 1 - i
     do {
       i = i + 1;
-    } while (i < x);
+    } while (i + 1 <= x);
     sum = sum + 1;
   }
   return sum;

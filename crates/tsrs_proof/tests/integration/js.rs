@@ -643,7 +643,7 @@ fn emit_basic_javascript() {
     assert!(javascript.contains("s.split(\"\")"));
     assert!(javascript.contains("s.split(\",\", 2)"));
     assert!(javascript.contains("s.split(\",\", 0)"));
-    assert!(javascript.contains("s.split()"));
+    assert!(javascript.contains("s.split(\"z\")"));
     assert!(javascript.contains("s.split(sep)"));
     assert!(javascript.contains("parts.length"));
     assert!(javascript.contains("parts[0]"));
@@ -677,7 +677,7 @@ fn emit_basic_javascript() {
     assert!(javascript.contains("\"a,b\".split(\",\")"));
     assert!(javascript.contains("\"a,b,c\".split(\",\", 2)"));
     assert!(javascript.contains("\"abc\".split(\"\")"));
-    assert!(javascript.contains("\"abc\".split()"));
+    assert!(javascript.contains("\"abc\".split(\"z\")"));
     assert!(javascript.contains("\"a,b,c\".split(\",\", 0)"));
     assert!(javascript.contains("\"\".split(\",\")"));
     assert!(javascript.contains("\"\".split(\"\")"));
@@ -974,10 +974,10 @@ fn emit_forof_javascript() {
     let program = lower_source("forof.ts", FOROF).expect("forof fixture should lower");
     let javascript = emit_js(&program).expect("forof fixture should emit");
     assert!(javascript.contains("function forOfArrayVariableSum()"));
-    assert!(javascript.contains("for (const x of a)"));
-    assert!(javascript.contains("for (const c of s)"));
-    assert!(javascript.contains("for (const x of parts)"));
-    assert!(javascript.contains("for (const y of b)"));
+    assert!(javascript.contains("for (let x of a)"));
+    assert!(javascript.contains("for (let c of s)"));
+    assert!(javascript.contains("for (let x of parts)"));
+    assert!(javascript.contains("for (let y of b)"));
     assert!(javascript.contains("if (__tsrs_forof_done_"));
     assert!(javascript.contains("__tsrs_forof_skip_"));
     assert!(javascript.contains("__tsrs_forof_skip_"));
@@ -1005,13 +1005,14 @@ fn emit_async_javascript() {
     let program = lower_source("async.ts", ASYNC).expect("async fixture should lower");
     let javascript = emit_js(&program).expect("async fixture should emit");
     for expected in [
+        "export async function increment(x) {",
         "async function increment(x) {",
         "precondition failed in increment",
-        "const __result = ((await x) + 1);",
+        "return ((await x) + 1);",
         "__result === (__old_x + 1)",
         "postcondition failed in increment",
         "(await pause());",
-        "const __result = (await (await increment((await identity(n)))));",
+        "return (await (await increment((await identity(n)))));",
         "Math.abs(((await increment(x)) - (await 2)))",
         "((await positive(x)) && (!(await false)))",
         "(await text).split((await \",\"), (await 2))",
@@ -1020,13 +1021,13 @@ fn emit_async_javascript() {
         "throw (await 1);",
         "while ((await (i < 2)))",
         "let items = [(await increment(0)), (await increment(1))];",
-        "for await (const item of items)",
+        "for await (let item of items)",
         "(await numbers)[(await 0)] = (await 3);",
         "((await numbers).length + (await numbers)[(await 0)])",
-        "for await (const label of (await labels))",
+        "for await (let label of (await labels))",
         "(await [(await 1), (await 1)])",
-        "for await (const word of words)",
-        "for await (const c of chars)",
+        "for await (let word of words)",
+        "for await (let c of chars)",
         "assertion failed in snapshot",
         "// assume:",
     ] {
@@ -1038,8 +1039,446 @@ fn emit_async_javascript() {
 
 #[test]
 fn emit_rejects_unknown_calls_beneath_await() {
-    let source = "async function caller(): number { return (await missing()) + 1; }";
+    let source = "async function caller(): Promise<number> { return (await missing()) + 1; }";
     let program = lower_source("unknown.ts", source).expect("source should lower");
     let error = emit_js(&program).expect_err("unknown awaited call should be rejected");
     assert!(error.contains("unknown function missing"), "{error}");
+}
+
+#[test]
+fn loop_continue_and_break_run_runtime_checks() {
+    let source = "// @verified\nfunction loopContinue(): number {\n  let i = 0;\n  // @invariant i >= 0\n  while (i < 1) { i = i + 1; continue; }\n  return 0;\n}\n// @verified\nfunction loopBreak(): number {\n  let i = 0;\n  // @invariant i >= 0\n  while (i < 1) { i = i + 1; break; }\n  return 0;\n}\n";
+    let program = lower_source("loops.ts", source).expect("loop source should lower");
+    let javascript = emit_js(&program).expect("loop source should emit");
+    assert!(javascript.contains("__tsrs_loop_"), "{javascript}");
+    assert!(javascript.contains("__tsrs_continue_"), "{javascript}");
+    assert!(
+        javascript.contains("loop invariant failed after iteration in loopContinue"),
+        "{javascript}"
+    );
+    assert!(javascript.contains("loop invariant failed at exit in loopBreak"), "{javascript}");
+    assert!(javascript.contains("break __tsrs_loop_"), "{javascript}");
+    assert!(javascript.contains("break __tsrs_continue_"), "{javascript}");
+}
+
+#[test]
+fn postcondition_check_runs_after_finally() {
+    let source = "// @ensures result == 1\nfunction resultAfterFinally(): number {\n  try {\n    return 1;\n  } finally {\n    return 1;\n  }\n}\n";
+    let program = lower_source("finally.ts", source).expect("finally source should lower");
+    let javascript = emit_js(&program).expect("finally source should emit");
+    assert!(javascript.contains("function __tsrs_impl_resultAfterFinally()"), "{javascript}");
+    let call_index = javascript
+        .find("const __result = __tsrs_impl_resultAfterFinally();")
+        .expect("wrapper call");
+    let check_index =
+        javascript.find("postcondition failed in resultAfterFinally").expect("postcondition check");
+    assert!(check_index > call_index, "{javascript}");
+    let inner_start = javascript.find("function __tsrs_impl_resultAfterFinally()").unwrap();
+    let wrapper_start = javascript.find("function resultAfterFinally()").unwrap();
+    let inner = &javascript[inner_start..wrapper_start];
+    assert!(!inner.contains("postcondition failed"), "{inner}");
+}
+
+#[test]
+fn break_in_try_finally_checks_invariant_after_finally() {
+    let source = "// @verified\nfunction breakFinally(): number {\n  let i = 0;\n  // @invariant i == 0\n  while (true) {\n    try { i = 1; break; } finally { i = 0; }\n  }\n  return i;\n}\n";
+    let program = lower_source("finally-break.ts", source).expect("source should lower");
+    let javascript = emit_js(&program).expect("source should emit");
+    let finally_index = javascript.find("finally {").expect("finally block");
+    let check_index = javascript
+        .find("loop invariant failed at exit in breakFinally")
+        .expect("exit invariant check");
+    assert!(check_index > finally_index, "{javascript}");
+    assert!(!javascript.contains("loop invariant failed on break"), "{javascript}");
+}
+
+#[test]
+fn emitted_javascript_runtime_checks_execute() {
+    let source = "// @verified\n// @ensures result == 1\nfunction resultAfterFinally(): number {\n  try { return 1; } finally { return 1; }\n}\n// @verified\nfunction loopContinue(): number {\n  let i = 0;\n  // @invariant i >= 0\n  while (i < 1) { i = i + 1; continue; }\n  return i;\n}\n// @verified\nfunction breakFinally(): number {\n  let i = 0;\n  // @invariant i == 0\n  while (true) {\n    try { i = 1; break; } finally { i = 0; }\n  }\n  return i;\n}\n// @verified\nfunction forOfLet(): number {\n  let xs = [1];\n  let n = 0;\n  for (let x of xs) { x = x + 1; n = n + x; }\n  return n;\n}\n// @verified\n// @ensures result == 2\nfunction forOfOverriddenBreak(): number {\n  let xs = [1, 2];\n  let n = 0;\n  for (const x of xs) {\n    try {\n      try { break; } finally { throw 1; }\n    } catch {}\n    n = n + 1;\n  }\n  return n;\n}\n// @verified\n// @ensures result == 1\nfunction surrogateLength(): number { return \"\\uD800\".length; }\n// @verified\n// @ensures result == 2\nfunction surrogatePairLength(): number { let a = \"\\uD83D\"; let b = \"\\uDE00\"; let s = a + b; return s.length; }\n// @verified\n// @ensures result == 1\nfunction surrogatePairEqual(): number { let a = \"\\uD83D\"; let b = \"\\uDE00\"; if ((a + b) == \"😀\") { return 1; } return 0; }\n// @total\nfunction hugeCountdown(n: number): number {\n  // @decreases n\n  while (n > 0) { n = n - 1; }\n  return 0;\n}\n// @ensures result == 1\nfunction badFinally(): number {\n  try { return 1; } finally { return 0; }\n}\n// @verified\nfunction badContinue(): number {\n  let i = 0;\n  // @invariant i == 0\n  while (i < 1) { i = i + 1; continue; }\n  return i;\n}\nfunction negativeMeasure(): number {\n  // @decreases -1\n  do { break; } while (false);\n  return 0;\n}\n";
+    let program = lower_source("runtime.ts", source).expect("runtime source should lower");
+    let javascript = emit_js(&program).expect("runtime source should emit");
+    let Ok(version) = std::process::Command::new("node").arg("--version").output() else {
+        return;
+    };
+    if !version.status.success() {
+        return;
+    }
+    let harness = format!(
+        "{javascript}\nconst assert = require(\"assert\");\nassert.strictEqual(resultAfterFinally(), 1);\nassert.strictEqual(loopContinue(), 1);\nassert.strictEqual(breakFinally(), 0);\nassert.strictEqual(forOfLet(), 2);\nassert.strictEqual(forOfOverriddenBreak(), 2);\nassert.strictEqual(surrogateLength(), 1);\nassert.strictEqual(surrogatePairLength(), 2);\nassert.strictEqual(surrogatePairEqual(), 1);\nassert.throws(() => hugeCountdown(18014398509481984), /loop measure did not strictly decrease in hugeCountdown/);\nassert.throws(() => badFinally(), /postcondition failed in badFinally/);\nassert.throws(() => badContinue(), /loop invariant failed after iteration in badContinue/);\nassert.throws(() => negativeMeasure(), /loop measure was negative at entry in negativeMeasure/);\n"
+    );
+    let path = std::env::temp_dir().join(format!("tsrs-proof-runtime-{}.js", std::process::id()));
+    std::fs::write(&path, harness).expect("write runtime test script");
+    let output = std::process::Command::new("node").arg(&path).output().expect("run node");
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn default_export_esm_runtime_checks() {
+    let Ok(version) = std::process::Command::new("node").arg("--version").output() else {
+        return;
+    };
+    if !version.status.success() {
+        return;
+    }
+    let valid_source = "// @verified\n// @ensures result == 1\nexport default async function f(): Promise<number> {\n  try { return 1; } finally { return 1; }\n}\n";
+    let invalid_source = "// @ensures result == 0\nexport default async function bad(): Promise<number> { return 1; }\n";
+    let valid_program = lower_source("valid.ts", valid_source).expect("valid source should lower");
+    let invalid_program =
+        lower_source("invalid.ts", invalid_source).expect("invalid source should lower");
+    let valid_js = emit_js(&valid_program).expect("valid ESM should emit");
+    let invalid_js = emit_js(&invalid_program).expect("invalid ESM should emit");
+    let dir = std::env::temp_dir().join(format!("tsrs-proof-esm-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create ESM temp dir");
+    let valid_path = dir.join("valid.mjs");
+    let invalid_path = dir.join("invalid.mjs");
+    let harness_path = dir.join("harness.mjs");
+    std::fs::write(&valid_path, valid_js).expect("write valid ESM");
+    std::fs::write(&invalid_path, invalid_js).expect("write invalid ESM");
+    let harness = r#"
+import valid, * as validModule from "./valid.mjs";
+import bad, * as badModule from "./invalid.mjs";
+const keys = (module) => Object.keys(module).sort().join(",");
+if (keys(validModule) !== "default") throw new Error(`unexpected valid exports: ${keys(validModule)}`);
+if (keys(badModule) !== "default") throw new Error(`unexpected invalid exports: ${keys(badModule)}`);
+if ((await valid()) !== 1) throw new Error("valid default export returned the wrong value");
+let rejected = false;
+try {
+  await bad();
+} catch (error) {
+  rejected = String(error && error.message).includes("postcondition failed in bad");
+}
+if (!rejected) throw new Error("async default postcondition violation was not rejected");
+"#;
+    std::fs::write(&harness_path, harness).expect("write ESM harness");
+    let output =
+        std::process::Command::new("node").arg(&harness_path).output().expect("run ESM harness");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn generated_names_are_hygienic_and_double_underscore_identifiers_work() {
+    let source = r"
+// @verified
+// @ensures result == x + 1
+export function __div(x: number): number { return x + 1; }
+// @verified
+export function __tsrs_impl_g(): number { return 1; }
+// @verified
+// @ensures result == __result
+export function identity(__result: number): number { return __result; }
+// @verified
+// @ensures result == 3
+export function g(): number {
+  let __result = 3;
+  let q = 4 / 2;
+  return __div(1) + q - 1;
+}
+// @verified
+// @ensures result == 1
+export function loopHygiene(): number {
+  let __tsrs_measure_1 = 0;
+  let __tsrs_loop_1 = 0;
+  let __tsrs_continue_1 = 0;
+  let i = 0;
+  // @invariant i >= 0
+  // @decreases 1 - i
+  while (i < 1) { i = i + 1; }
+  return 1 + __tsrs_measure_1 + __tsrs_loop_1 + __tsrs_continue_1;
+}
+";
+    let program = lower_source("hygiene.ts", source).expect("hygiene fixture should lower");
+    let javascript = emit_js(&program).expect("hygiene fixture should emit");
+    assert!(javascript.contains("function __div_0("), "{javascript}");
+    assert!(javascript.contains("__div_0(4, 2)"), "{javascript}");
+    assert!(javascript.contains("function __tsrs_impl_g_0("), "{javascript}");
+    assert!(javascript.contains("__tsrs_impl_g_0()"), "{javascript}");
+    assert!(javascript.contains("const __result_0 = __tsrs_impl_identity("), "{javascript}");
+    assert!(javascript.contains("let __tsrs_measure_1_0"), "{javascript}");
+    assert!(javascript.contains("__tsrs_loop_1_0: while"), "{javascript}");
+    let Ok(version) = std::process::Command::new("node").arg("--version").output() else {
+        return;
+    };
+    if !version.status.success() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("tsrs-proof-hygiene-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create hygiene temp dir");
+    let module_path = dir.join("hygiene.mjs");
+    let harness_path = dir.join("harness.mjs");
+    std::fs::write(&module_path, javascript).expect("write hygiene module");
+    let harness = r#"
+import * as m from "./hygiene.mjs";
+const expectedKeys = "__div,__tsrs_impl_g,g,identity,loopHygiene";
+if (Object.keys(m).sort().join(",") !== expectedKeys) {
+  throw new Error(`unexpected exports: ${Object.keys(m).sort().join(",")}`);
+}
+const checks = [
+  ["__div", m.__div(1), 2],
+  ["__tsrs_impl_g", m.__tsrs_impl_g(), 1],
+  ["identity", m.identity(7), 7],
+  ["g", m.g(), 3],
+  ["loopHygiene", m.loopHygiene(), 1],
+];
+for (const [name, actual, expected] of checks) {
+  if (actual !== expected) throw new Error(`${name} returned ${actual}, expected ${expected}`);
+}
+"#;
+    std::fs::write(&harness_path, harness).expect("write hygiene harness");
+    let output = std::process::Command::new("node")
+        .arg(&harness_path)
+        .output()
+        .expect("run hygiene harness");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn differential_javascript_matches_source_semantics() {
+    let source = r#"
+// @verified
+// @ensures result == 1
+function resultAfterFinally(): number { try { return 1; } finally { return 1; } }
+// @verified
+function loopContinue(): number {
+  let i = 0;
+  // @invariant i >= 0
+  while (i < 1) { i = i + 1; continue; }
+  return i;
+}
+// @verified
+function breakFinally(): number {
+  let i = 0;
+  // @invariant i == 0
+  while (true) {
+    try { i = 1; break; } finally { i = 0; }
+  }
+  return i;
+}
+// @verified
+function forOfLet(): number {
+  let xs = [1];
+  let n = 0;
+  for (let x of xs) { x = x + 1; n = n + x; }
+  return n;
+}
+// @verified
+// @ensures result == 2
+function forOfOverriddenBreak(): number {
+  let xs = [1, 2];
+  let n = 0;
+  for (const x of xs) {
+    try {
+      try { break; } finally { throw 1; }
+    } catch {}
+    n = n + 1;
+  }
+  return n;
+}
+// @verified
+// @ensures result == 1
+function surrogateLength(): number { return "\uD800".length; }
+// @verified
+// @ensures result == 2
+function surrogatePairLength(): number { let a = "\uD83D"; let b = "\uDE00"; let s = a + b; return s.length; }
+// @verified
+// @ensures result == 1
+function surrogatePairEqual(): number { let a = "\uD83D"; let b = "\uDE00"; if ((a + b) == "😀") { return 1; } return 0; }
+// @verified
+// @ensures result == 1
+function surrogatePairIterate(): number { let a = "\uD83D"; let b = "\uDE00"; let s = a + b; let n = 0; for (const c of s) { n = n + 1; } return n; }
+// @verified
+// @total
+// @requires a >= 0 && b >= 0
+// @ensures result == a + b
+function add(a: number, b: number): number { return a + b; }
+// @verified
+// @ensures result == 3
+async function asyncAdd(): Promise<number> { return await add(1, 2); }
+// @verified
+// @ensures result == 2
+async function asyncForAwait(): Promise<number> {
+  let xs = [1, 2];
+  let n = 0;
+  for await (const x of xs) {
+    try {
+      try { break; } finally { throw 1; }
+    } catch {}
+    n = n + 1;
+  }
+  return n;
+}
+// @verified
+function passString(s: string): string { return s; }
+// @verified
+// @ensures result == 1
+function countString(s: string): number { return 1; }
+// @verified
+async function asyncPassString(s: string): Promise<string> { return s; }
+"#;
+    let (program, report) = tsrs_proof::verify::verify_source_with_program(
+        "differential.ts",
+        source,
+        tsrs_proof::vc::Mode::Strict,
+    )
+    .expect("differential source should check and verify");
+    assert!(!report.has_failures(), "{}", tsrs_proof::verify::format_report(&report));
+    let plain_js =
+        tsrs_proof::compiler::emit_js("differential.ts", source).expect("plain source should emit");
+    let checked_js = emit_js(&program).expect("checked source should emit");
+    let names = [
+        "resultAfterFinally",
+        "loopContinue",
+        "breakFinally",
+        "forOfLet",
+        "forOfOverriddenBreak",
+        "surrogateLength",
+        "surrogatePairLength",
+        "surrogatePairEqual",
+        "surrogatePairIterate",
+        "add",
+        "asyncAdd",
+        "asyncForAwait",
+        "passString",
+        "countString",
+        "asyncPassString",
+    ];
+    let exports = format!("export {{ {} }};", names.join(", "));
+    let Ok(version) = std::process::Command::new("node").arg("--version").output() else {
+        return;
+    };
+    if !version.status.success() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("tsrs-proof-diff-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create differential temp dir");
+    let plain_path = dir.join("plain.mjs");
+    let checked_path = dir.join("checked.mjs");
+    let harness_path = dir.join("harness.mjs");
+    std::fs::write(&plain_path, format!("{plain_js}\n{exports}\n")).expect("write plain module");
+    std::fs::write(&checked_path, format!("{checked_js}\n{exports}\n"))
+        .expect("write checked module");
+    let harness = r#"
+import * as plain from "./plain.mjs";
+import * as checked from "./checked.mjs";
+const calls = [
+  ["resultAfterFinally", []],
+  ["loopContinue", []],
+  ["breakFinally", []],
+  ["forOfLet", []],
+  ["forOfOverriddenBreak", []],
+  ["surrogateLength", []],
+  ["surrogatePairLength", []],
+  ["surrogatePairEqual", []],
+  ["surrogatePairIterate", []],
+  ["add", [2, 3]],
+  ["asyncAdd", []],
+  ["asyncForAwait", []],
+  ["passString", ["hello"]],
+  ["countString", ["hello"]],
+  ["asyncPassString", ["hello"]],
+];
+const run = async (module, name, args) => {
+  try {
+    return { ok: true, value: await module[name](...args) };
+  } catch (error) {
+    return { ok: false, error: String(error && error.message) };
+  }
+};
+const mismatches = [];
+for (const [name, args] of calls) {
+  const left = await run(plain, name, args);
+  const right = await run(checked, name, args);
+  if (JSON.stringify(left) !== JSON.stringify(right)) {
+    mismatches.push({ name, left, right });
+  }
+}
+if (mismatches.length) {
+  console.error(JSON.stringify(mismatches, null, 2));
+  process.exit(1);
+}
+"#;
+    std::fs::write(&harness_path, harness).expect("write differential harness");
+    let output = std::process::Command::new("node")
+        .arg(&harness_path)
+        .output()
+        .expect("run differential harness");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn module_callee_is_not_shadowed_by_contract_snapshot() {
+    let source = "// @verified\nfunction __old_x(): number { return 1; }\n// @verified\nfunction f(x: number): number { return __old_x(); }\n";
+    let program = lower_source("shadow.ts", source).expect("source should lower");
+    let javascript = emit_js(&program).expect("generated snapshot must not shadow module callee");
+    assert!(javascript.contains("const __old_x_0 = x;"), "{javascript}");
+    assert!(javascript.contains("return __old_x();"), "{javascript}");
+}
+
+#[test]
+fn arithmetic_grouping_is_preserved_by_ast_emission() {
+    let source = "// @verified\n// @ensures result == (a + b) * c\nfunction left(a: number, b: number, c: number): number { return (a + b) * c; }\n// @verified\n// @ensures result == a * (b + c)\nfunction right(a: number, b: number, c: number): number { return a * (b + c); }\n// @verified\n// @ensures result == a - (b - c)\nfunction nested(a: number, b: number, c: number): number { return a - (b - c); }\n";
+    let program = lower_source("grouping.ts", source).expect("source should lower");
+    let javascript = emit_js(&program).expect("source should emit");
+    let Ok(version) = std::process::Command::new("node").arg("--version").output() else {
+        return;
+    };
+    if !version.status.success() {
+        return;
+    }
+    let directory =
+        std::env::temp_dir().join(format!("tsrs-proof-grouping-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("create grouping dir");
+    let module = directory.join("grouping.mjs");
+    let harness = directory.join("harness.mjs");
+    let exports = format!(
+        "export {{ {} }};",
+        program
+            .functions
+            .iter()
+            .map(|function| function.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let mut module_source = javascript;
+    module_source.push('\n');
+    module_source.push_str(&exports);
+    module_source.push('\n');
+    std::fs::write(&module, module_source).expect("write grouping module");
+    std::fs::write(
+        &harness,
+        "import { left, right, nested } from \"./grouping.mjs\";\nif (left(2, 3, 4) !== 20) process.exit(1);\nif (right(2, 3, 4) !== 14) process.exit(2);\nif (nested(10, 3, 2) !== 9) process.exit(3);\n",
+    )
+    .expect("write grouping harness");
+    let output =
+        std::process::Command::new("node").arg(&harness).output().expect("run grouping harness");
+    let _ = std::fs::remove_dir_all(&directory);
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

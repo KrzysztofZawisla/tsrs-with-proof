@@ -7,8 +7,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 /// A rational number with a positive denominator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rat {
     num: i128,
     den: i128,
@@ -149,7 +151,7 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 
 /// A linear expression: a sum of variables with rational coefficients plus a
 /// constant.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Lin {
     pub coeffs: BTreeMap<String, Rat>,
     pub constant: Rat,
@@ -221,7 +223,7 @@ impl Lin {
 }
 
 /// An atomic proposition.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Atom {
     Eq(Lin, Lin),
     Le(Lin, Lin),
@@ -230,7 +232,7 @@ pub enum Atom {
 }
 
 /// A propositional formula with linear arithmetic atoms.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Formula {
     True,
     False,
@@ -324,7 +326,7 @@ struct WorkingIneq {
 pub type Certificate = Vec<(usize, Rat)>;
 
 /// A proof term.  The kernel checks each constructor.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Proof {
     Assume(Formula),
     TrueIntro,
@@ -428,7 +430,7 @@ pub fn check(ctx: &[Formula], proof: &Proof) -> Result<Formula, KernelError> {
         Proof::AndIntro(left, right) => {
             let a = check(ctx, left)?;
             let b = check(ctx, right)?;
-            Ok(Formula::and(a, b))
+            Ok(Formula::And(Box::new(a), Box::new(b)))
         }
         Proof::AndElimL(proof) => match check(ctx, proof)? {
             Formula::And(a, _) => Ok(*a),
@@ -440,11 +442,11 @@ pub fn check(ctx: &[Formula], proof: &Proof) -> Result<Formula, KernelError> {
         },
         Proof::OrIntroL(proof, right) => {
             let left = check(ctx, proof)?;
-            Ok(Formula::or(left, right.clone()))
+            Ok(Formula::Or(Box::new(left), Box::new(right.clone())))
         }
         Proof::OrIntroR(left, proof) => {
             let right = check(ctx, proof)?;
-            Ok(Formula::or(left.clone(), right))
+            Ok(Formula::Or(Box::new(left.clone()), Box::new(right)))
         }
         Proof::OrElim(disjunction, when_left, when_right) => {
             let disjunction_formula = check(ctx, disjunction)?;
@@ -475,7 +477,7 @@ pub fn check(ctx: &[Formula], proof: &Proof) -> Result<Formula, KernelError> {
             let mut inner_ctx = ctx.to_vec();
             inner_ctx.push(assumption.clone());
             let conclusion = check(&inner_ctx, proof)?;
-            Ok(Formula::implies(assumption.clone(), conclusion))
+            Ok(Formula::Implies(Box::new(assumption.clone()), Box::new(conclusion)))
         }
         Proof::ImpliesElim(implication, argument) => {
             let implication_formula = check(ctx, implication)?;
@@ -494,7 +496,7 @@ pub fn check(ctx: &[Formula], proof: &Proof) -> Result<Formula, KernelError> {
             inner_ctx.push(assumption.clone());
             let conclusion = check(&inner_ctx, proof)?;
             if conclusion == Formula::False {
-                Ok(Formula::not(assumption.clone()))
+                Ok(Formula::Not(Box::new(assumption.clone())))
             } else {
                 Err(KernelError::ExpectedFalse(conclusion))
             }
@@ -790,8 +792,24 @@ pub fn prove(ctx: &[Formula], goal: &Formula) -> Option<Proof> {
     reason = "the kernel error carries the rejected formula for diagnostics"
 )]
 pub fn prove_checked(ctx: &[Formula], goal: &Formula) -> Result<Formula, KernelError> {
+    prove_checked_term(ctx, goal).map(|(formula, _)| formula)
+}
+
+/// Search for a proof, check it, and return both the conclusion and the proof term.
+#[expect(
+    clippy::result_large_err,
+    reason = "the kernel error carries the rejected formula for diagnostics"
+)]
+pub fn prove_checked_term(
+    ctx: &[Formula],
+    goal: &Formula,
+) -> Result<(Formula, Proof), KernelError> {
     let proof = prove(ctx, goal).ok_or_else(|| KernelError::NoProof(goal.clone()))?;
-    check(ctx, &proof)
+    let conclusion = check(ctx, &proof)?;
+    if conclusion != *goal {
+        return Err(KernelError::GoalMismatch { expected: goal.clone(), found: conclusion });
+    }
+    Ok((conclusion, proof))
 }
 
 fn prove_with_depth(ctx: &[Formula], goal: &Formula, depth: usize) -> Option<Proof> {

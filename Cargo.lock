@@ -1517,9 +1517,16 @@ dependencies = [
 name = "tsrs_proof"
 version = "7.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "tsrs_ast",
+ "tsrs_compiler",
  "tsrs_core",
  "tsrs_parser",
+ "tsrs_printer",
+ "tsrs_scanner",
+ "tsrs_tsoptions",
+ "tsrs_vfs",
 ]
 
 [[package]]

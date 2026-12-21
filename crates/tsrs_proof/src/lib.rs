@@ -13,12 +13,16 @@
 //!   translation-validation proof for that compiler.
 //! * [`verify`] ties the pieces together for gradual verification.
 
+mod ast_emit;
 pub mod cli;
+pub mod compiler;
 pub mod contracts;
 pub mod core;
 pub mod ir;
 pub mod js;
+mod js_string;
 pub mod kernel;
 pub mod lower;
+mod names;
 pub mod vc;
 pub mod verify;

@@ -3,31 +3,139 @@
 //! The lowering is a trusted front end, just like Rattle's source-to-MIR
 //! lowering: proofs are about the IR produced here.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tsrs_ast::{
-    ExternalModuleIndicatorOptions, Kind, Node, OuterExpressionKinds, SourceFileParseOptions,
-    is_async_function, skip_outer_expressions, skip_type_parentheses,
+    ExternalModuleIndicatorOptions, Kind, ModifierFlags, Node, OuterExpressionKinds, SourceFile,
+    SourceFileParseOptions, is_async_function, skip_outer_expressions, skip_type_parentheses,
 };
 use tsrs_core::tspath::Path;
 use tsrs_core::{P, ScriptKind};
 use tsrs_parser::parse_source_file;
 
 use crate::contracts::{
-    Annotation, AnnotationKind, annotations_before, parse_annotations, parse_formula, parse_num,
+    Annotation, AnnotationKind, annotations_for_node, line_number_at, parse_formula, parse_num,
 };
 use crate::ir::{
-    BoolExpr, CmpOp, Expr, Function, NumExpr, Param, Program, StaticOperand, Stmt, StringExpr, Type,
+    BoolExpr, CmpOp, Expr, Function, NumExpr, Param, Program, SourceSpan, StaticOperand, Stmt,
+    StringExpr, Type,
 };
+use crate::names::NameAllocator;
 
 struct Signature {
     is_async: bool,
     return_type: Type,
 }
 
+#[derive(Clone, Copy)]
+struct Binding {
+    ty: Option<Type>,
+    initialized: bool,
+}
+
 struct Types<'a> {
     functions: &'a BTreeMap<String, Signature>,
-    locals: BTreeMap<String, Type>,
+    call_aliases: &'a BTreeMap<String, String>,
+    file: P<SourceFile>,
+    scopes: std::cell::RefCell<Vec<BTreeMap<String, Binding>>>,
+    fresh: std::cell::RefCell<NameAllocator>,
+}
+
+impl<'a> Types<'a> {
+    fn new(
+        functions: &'a BTreeMap<String, Signature>,
+        call_aliases: &'a BTreeMap<String, String>,
+        params: &[Param],
+        file: P<SourceFile>,
+        used: BTreeSet<String>,
+    ) -> Types<'a> {
+        let mut initial = BTreeMap::new();
+        for param in params {
+            initial.insert(param.name.clone(), Binding { ty: Some(param.ty), initialized: true });
+        }
+        Types {
+            functions,
+            call_aliases,
+            file,
+            scopes: std::cell::RefCell::new(vec![initial]),
+            fresh: std::cell::RefCell::new(NameAllocator::new(used)),
+        }
+    }
+
+    fn annotations(&self, node: P<Node>) -> Vec<Annotation> {
+        annotations_for_node(self.file, node)
+    }
+
+    fn first_code_offset(&self, node: P<Node>) -> u32 {
+        tsrs_scanner::get_token_pos_of_node(node, self.file, false)
+    }
+
+    fn span(&self, node: P<Node>) -> SourceSpan {
+        source_span(self.file, node)
+    }
+
+    fn fresh(&self, base: &str) -> String {
+        self.fresh.borrow_mut().fresh(base)
+    }
+
+    fn resolve_call_name(&self, name: &str) -> String {
+        self.call_aliases.get(name).cloned().unwrap_or_else(|| name.to_owned())
+    }
+
+    fn lookup(&self, name: &str) -> Option<Type> {
+        let scopes = self.scopes.borrow();
+        for scope in scopes.iter().rev() {
+            if let Some(binding) = scope.get(name) {
+                return binding.initialized.then_some(binding.ty).flatten();
+            }
+        }
+        None
+    }
+
+    fn is_bound(&self, name: &str) -> bool {
+        self.scopes.borrow().iter().rev().any(|scope| scope.contains_key(name))
+    }
+
+    fn predeclare(&self, name: &str) -> Result<(), String> {
+        if let Some(scope) = self.scopes.borrow_mut().last_mut() {
+            if scope.contains_key(name) {
+                return Err(format!("duplicate declaration of {name}"));
+            }
+            scope.insert(name.to_owned(), Binding { ty: None, initialized: false });
+        }
+        Ok(())
+    }
+
+    fn is_uninitialized(&self, name: &str) -> bool {
+        let scopes = self.scopes.borrow();
+        for scope in scopes.iter().rev() {
+            if let Some(binding) = scope.get(name) {
+                return !binding.initialized;
+            }
+        }
+        false
+    }
+
+    fn ensure_initialized(&self, name: &str) -> Result<(), String> {
+        if self.is_uninitialized(name) {
+            return Err(format!("variable {name} is used before its declaration"));
+        }
+        Ok(())
+    }
+
+    fn declare(&self, name: &str, ty: Type) {
+        if let Some(scope) = self.scopes.borrow_mut().last_mut() {
+            scope.insert(name.to_owned(), Binding { ty: Some(ty), initialized: true });
+        }
+    }
+
+    fn push_scope(&self) {
+        self.scopes.borrow_mut().push(BTreeMap::new());
+    }
+
+    fn pop_scope(&self) {
+        self.scopes.borrow_mut().pop();
+    }
 }
 
 /// Parse and lower a TypeScript source file.
@@ -47,38 +155,501 @@ pub fn lower_source(file_name: &str, source: &str) -> Result<Program, String> {
     };
     let kind = tsrs_core::ensure_script_kind_from_file_name(&file_name);
     let kind = if kind == ScriptKind::Unknown { ScriptKind::TS } else { kind };
+    let source = source.strip_prefix('\u{FEFF}').unwrap_or(source);
     let file = parse_source_file(options, source, kind);
-    let annotations = parse_annotations(source);
+    lower_source_file(file)
+}
+
+/// Lower a source file that the normal `tsrs` parser has already produced.
+pub fn lower_source_file(file: P<SourceFile>) -> Result<Program, String> {
     // Collect signatures first so forward calls obey the same await and typing
     // rules as calls to earlier declarations.
     let mut signatures = BTreeMap::new();
     let mut declarations = Vec::new();
+    let mut default_function: Option<String> = None;
     for statement in file.statements.nodes() {
         if statement.kind() == Kind::FunctionDeclaration {
-            let function = lower_header(*statement, source, &annotations)?;
+            let function = lower_header(*statement, file)?;
             let signature =
                 Signature { is_async: function.is_async, return_type: function.return_type };
             if signatures.insert(function.name.clone(), signature).is_some() {
                 return Err(format!("duplicate function {}", function.name));
             }
+            if function.default {
+                if let Some(existing) = &default_function {
+                    return Err(format!(
+                        "multiple default exports: {existing} and {}",
+                        function.name
+                    ));
+                }
+                default_function = Some(function.name.clone());
+            }
             declarations.push((*statement, function));
         }
     }
+    let call_aliases = BTreeMap::new();
     for statement in file.statements.nodes() {
-        validate_await(*statement, &signatures, is_async_function(*statement), false)?;
+        validate_await(
+            *statement,
+            &signatures,
+            &call_aliases,
+            is_async_function(*statement),
+            false,
+        )?;
+    }
+    for statement in file.statements.nodes() {
+        if statement.kind() != Kind::FunctionDeclaration && statement.kind() != Kind::EmptyStatement
+        {
+            return Err(format!(
+                "unsupported top-level statement {:?}; only function declarations are supported",
+                statement.kind()
+            ));
+        }
     }
     let mut functions = Vec::new();
+    let identifiers = collect_identifiers(file);
     for (node, mut function) in declarations {
         let Some(body) = node.as_function_declaration().body() else {
             return Err(format!("function {} has no body", function.name));
         };
-        let locals = function.params.iter().map(|p| (p.name.clone(), p.ty)).collect();
-        let mut types = Types { functions: &signatures, locals };
-        collect_variable_types(body, &mut types);
-        function.body = lower_block(body, source, &annotations, &types)?;
+        let types =
+            Types::new(&signatures, &call_aliases, &function.params, file, identifiers.clone());
+        function.body = lower_block(body, &types)?;
+        crate::vc::validate_contracts(&function)?;
+        validate_restricted_calls(&function.body, &signatures, false)?;
         functions.push(function);
     }
     Ok(Program { functions })
+}
+
+struct ModuleFunctionDecl {
+    source_name: String,
+    function: Function,
+    node: P<Node>,
+}
+
+struct PendingImport {
+    local_name: String,
+    target_module: String,
+    export_name: String,
+}
+
+enum PendingExport {
+    Function(String),
+    Reexport { module: String, export_name: String },
+}
+
+struct ModuleAnalysis {
+    path: String,
+    file: P<SourceFile>,
+    functions: Vec<ModuleFunctionDecl>,
+    imports: Vec<PendingImport>,
+    direct_exports: Vec<(String, String)>,
+    reexports: Vec<(String, String, String)>,
+    local_exports: Vec<(String, String)>,
+}
+
+fn module_specifier_text(node: P<Node>, path: &str) -> Result<String, String> {
+    if node.kind() != Kind::StringLiteral {
+        return Err(format!("module specifier in {path} must be a string literal"));
+    }
+    string_literal_value(node).ok_or_else(|| format!("invalid module specifier in {path}"))
+}
+
+fn resolve_module_specifier(
+    importer: &str,
+    specifier: &str,
+    modules: &BTreeSet<String>,
+) -> Result<String, String> {
+    if !(specifier.starts_with("./") || specifier.starts_with("../")) {
+        return Err(format!(
+            "unsupported module specifier {specifier:?} in {importer}; only relative module specifiers are supported"
+        ));
+    }
+    let base_directory = importer.rsplit_once('/').map_or("", |(directory, _)| directory);
+    let mut parts: Vec<&str> =
+        if base_directory.is_empty() { Vec::new() } else { base_directory.split('/').collect() };
+    for part in specifier.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(format!(
+                        "module specifier {specifier:?} escapes the project root from {importer}"
+                    ));
+                }
+            }
+            part => parts.push(part),
+        }
+    }
+    let base = parts.join("/");
+    let mut candidates = Vec::new();
+    let extension = base.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("ts") => candidates.push(base),
+        Some("js") => {
+            let stem = base.rsplit_once('.').map_or(base.as_str(), |(stem, _)| stem);
+            candidates.push(format!("{stem}.ts"));
+        }
+        _ => {
+            candidates.push(base.clone());
+            candidates.push(format!("{base}.ts"));
+            candidates.push(format!("{base}/index.ts"));
+        }
+    }
+    for candidate in candidates {
+        if modules.contains(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(format!("cannot resolve module {specifier:?} imported from {importer}"))
+}
+
+fn parse_module_import(
+    path: &str,
+    statement: P<Node>,
+    modules: &BTreeSet<String>,
+    imports: &mut Vec<PendingImport>,
+) -> Result<(), String> {
+    let declaration = statement.as_import_declaration();
+    let specifier = module_specifier_text(declaration.module_specifier, path)?;
+    let target_module = resolve_module_specifier(path, &specifier, modules)?;
+    let Some(clause_node) = declaration.import_clause else {
+        return Ok(());
+    };
+    if clause_node.is_type_only() {
+        return Err(format!("type-only imports are not supported in {path}"));
+    }
+    let clause = clause_node.as_import_clause();
+    if let Some(default_name) = clause.name() {
+        if default_name.kind() != Kind::Identifier {
+            return Err(format!("default import binding in {path} must be an identifier"));
+        }
+        imports.push(PendingImport {
+            local_name: default_name.as_identifier().text().to_owned(),
+            target_module: target_module.clone(),
+            export_name: "default".to_owned(),
+        });
+    }
+    if let Some(bindings) = clause.named_bindings {
+        match bindings.kind() {
+            Kind::NamedImports => {
+                for element in bindings.as_named_imports().elements().nodes() {
+                    let spec = element.as_import_specifier();
+                    if spec.is_type_only() {
+                        return Err(format!("type-only imports are not supported in {path}"));
+                    }
+                    let imported = spec.property_name().unwrap_or_else(|| spec.name());
+                    let local = spec.name();
+                    if imported.kind() != Kind::Identifier || local.kind() != Kind::Identifier {
+                        return Err(format!("named import bindings in {path} must be identifiers"));
+                    }
+                    imports.push(PendingImport {
+                        local_name: local.as_identifier().text().to_owned(),
+                        target_module: target_module.clone(),
+                        export_name: imported.as_identifier().text().to_owned(),
+                    });
+                }
+            }
+            Kind::NamespaceImport => {
+                return Err(format!("namespace imports are not supported in {path}"));
+            }
+            _ => {
+                return Err(format!("unsupported import clause in {path}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_module_export(
+    path: &str,
+    statement: P<Node>,
+    modules: &BTreeSet<String>,
+    reexports: &mut Vec<(String, String, String)>,
+    local_exports: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    let declaration = statement.as_export_declaration();
+    if declaration.is_type_only() {
+        return Err(format!("type-only exports are not supported in {path}"));
+    }
+    let Some(clause_node) = declaration.export_clause else {
+        return Err(format!("export * is not supported in {path}"));
+    };
+    if clause_node.kind() == Kind::NamespaceExport {
+        return Err(format!("namespace exports are not supported in {path}"));
+    }
+    if clause_node.kind() != Kind::NamedExports {
+        return Err(format!("unsupported export declaration in {path}"));
+    }
+    let target_module = match declaration.module_specifier {
+        Some(specifier_node) => {
+            let specifier = module_specifier_text(specifier_node, path)?;
+            Some(resolve_module_specifier(path, &specifier, modules)?)
+        }
+        None => None,
+    };
+    for element in clause_node.as_named_exports().elements().nodes() {
+        let spec = element.as_export_specifier();
+        if spec.is_type_only() {
+            return Err(format!("type-only exports are not supported in {path}"));
+        }
+        let source = spec.property_name().unwrap_or_else(|| spec.name());
+        let exported = spec.name();
+        if source.kind() != Kind::Identifier || exported.kind() != Kind::Identifier {
+            return Err(format!("export bindings in {path} must be identifiers"));
+        }
+        let source_name = source.as_identifier().text().to_owned();
+        let export_name = exported.as_identifier().text().to_owned();
+        if let Some(target_module) = &target_module {
+            reexports.push((export_name, target_module.clone(), source_name));
+        } else {
+            local_exports.push((export_name, source_name));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_module_export(
+    module: &str,
+    export_name: &str,
+    exports: &BTreeMap<String, BTreeMap<String, PendingExport>>,
+    visiting: &mut BTreeSet<(String, String)>,
+) -> Result<String, String> {
+    let key = (module.to_owned(), export_name.to_owned());
+    if !visiting.insert(key.clone()) {
+        return Err(format!("cyclic re-export while resolving {module}:{export_name}"));
+    }
+    let result = match exports.get(module).and_then(|module| module.get(export_name)) {
+        Some(PendingExport::Function(canonical)) => Ok(canonical.clone()),
+        Some(PendingExport::Reexport { module, export_name }) => {
+            resolve_module_export(module, export_name, exports, visiting)
+        }
+        None => Err(format!("module {module} has no exported function {export_name}")),
+    };
+    visiting.remove(&key);
+    result
+}
+
+/// Lower a checked multi-file project with relative named imports and exports.
+pub fn lower_module_source_files(
+    files: &BTreeMap<String, P<SourceFile>>,
+    entry: &str,
+) -> Result<Program, String> {
+    lower_module_project(files, entry).map(|(program, _)| program)
+}
+
+pub fn lower_module_project(
+    files: &BTreeMap<String, P<SourceFile>>,
+    entry: &str,
+) -> Result<(Program, BTreeMap<String, String>), String> {
+    if !files.contains_key(entry) {
+        return Err(format!("project entry {entry:?} is not one of the project files"));
+    }
+    let modules: BTreeSet<String> = files.keys().cloned().collect();
+    let mut all_identifiers = BTreeSet::new();
+    for file in files.values() {
+        all_identifiers.extend(collect_identifiers(*file));
+    }
+    let mut function_names = NameAllocator::new(BTreeSet::new());
+    let mut analyses = Vec::new();
+    for (path, file) in files {
+        let mut functions = Vec::new();
+        let mut function_sources = BTreeSet::new();
+        let mut imports = Vec::new();
+        let mut direct_exports = Vec::new();
+        let mut reexports = Vec::new();
+        let mut local_exports = Vec::new();
+        for statement in file.statements.nodes() {
+            match statement.kind() {
+                Kind::FunctionDeclaration => {
+                    let mut header = lower_header(*statement, *file)?;
+                    let source_name = header.name.clone();
+                    if !function_sources.insert(source_name.clone()) {
+                        return Err(format!("duplicate function {source_name} in {path}"));
+                    }
+                    let canonical = function_names.fresh(&source_name);
+                    header.name.clone_from(&canonical);
+                    if header.default {
+                        direct_exports.push(("default".to_owned(), canonical));
+                    } else if header.exported {
+                        direct_exports.push((source_name.clone(), canonical));
+                    }
+                    functions.push(ModuleFunctionDecl {
+                        source_name,
+                        function: header,
+                        node: *statement,
+                    });
+                }
+                Kind::ImportDeclaration => {
+                    parse_module_import(path, *statement, &modules, &mut imports)?;
+                }
+                Kind::ExportDeclaration => {
+                    parse_module_export(
+                        path,
+                        *statement,
+                        &modules,
+                        &mut reexports,
+                        &mut local_exports,
+                    )?;
+                }
+                Kind::EmptyStatement => {}
+                _ => {
+                    return Err(format!(
+                        "unsupported top-level statement {:?} in {path}; only functions, imports and exports are supported",
+                        statement.kind()
+                    ));
+                }
+            }
+        }
+        analyses.push(ModuleAnalysis {
+            path: path.clone(),
+            file: *file,
+            functions,
+            imports,
+            direct_exports,
+            reexports,
+            local_exports,
+        });
+    }
+    let mut exports: BTreeMap<String, BTreeMap<String, PendingExport>> = BTreeMap::new();
+    for analysis in &analyses {
+        let module_exports = exports.entry(analysis.path.clone()).or_default();
+        for (export_name, canonical) in &analysis.direct_exports {
+            if module_exports
+                .insert(export_name.clone(), PendingExport::Function(canonical.clone()))
+                .is_some()
+            {
+                return Err(format!("duplicate export {export_name} in {}", analysis.path));
+            }
+        }
+        for (export_name, target_module, source_export) in &analysis.reexports {
+            if module_exports
+                .insert(
+                    export_name.clone(),
+                    PendingExport::Reexport {
+                        module: target_module.clone(),
+                        export_name: source_export.clone(),
+                    },
+                )
+                .is_some()
+            {
+                return Err(format!("duplicate export {export_name} in {}", analysis.path));
+            }
+        }
+    }
+    for analysis in &analyses {
+        let local_functions: BTreeMap<String, String> = analysis
+            .functions
+            .iter()
+            .map(|function| (function.source_name.clone(), function.function.name.clone()))
+            .collect();
+        let mut bindings = BTreeMap::new();
+        for import in &analysis.imports {
+            if local_functions.contains_key(&import.local_name)
+                || bindings
+                    .insert(
+                        import.local_name.clone(),
+                        (import.target_module.clone(), import.export_name.clone()),
+                    )
+                    .is_some()
+            {
+                return Err(format!(
+                    "duplicate local binding {} in {}",
+                    import.local_name, analysis.path
+                ));
+            }
+        }
+        let module_exports = exports.entry(analysis.path.clone()).or_default();
+        for (export_name, local_name) in &analysis.local_exports {
+            let pending = if let Some(canonical) = local_functions.get(local_name) {
+                PendingExport::Function(canonical.clone())
+            } else if let Some((target_module, target_export)) = bindings.get(local_name) {
+                PendingExport::Reexport {
+                    module: target_module.clone(),
+                    export_name: target_export.clone(),
+                }
+            } else {
+                return Err(format!(
+                    "export {local_name} in {} does not name a local function or import",
+                    analysis.path
+                ));
+            };
+            if module_exports.insert(export_name.clone(), pending).is_some() {
+                return Err(format!("duplicate export {export_name} in {}", analysis.path));
+            }
+        }
+    }
+    for analysis in &analyses {
+        for (export_name, _, _) in &analysis.reexports {
+            resolve_module_export(&analysis.path, export_name, &exports, &mut BTreeSet::new())?;
+        }
+    }
+    let mut entry_exports = BTreeMap::new();
+    if let Some(module_exports) = exports.get(entry) {
+        let export_names: Vec<String> = module_exports.keys().cloned().collect();
+        for export_name in export_names {
+            let canonical =
+                resolve_module_export(entry, &export_name, &exports, &mut BTreeSet::new())?;
+            entry_exports.insert(export_name, canonical);
+        }
+    }
+    let mut call_aliases_by_module: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut signatures = BTreeMap::new();
+    let mut canonical_names = BTreeSet::new();
+    for analysis in &analyses {
+        let mut aliases = BTreeMap::new();
+        for function in &analysis.functions {
+            aliases.insert(function.source_name.clone(), function.function.name.clone());
+            canonical_names.insert(function.function.name.clone());
+            signatures.insert(
+                function.function.name.clone(),
+                Signature {
+                    is_async: function.function.is_async,
+                    return_type: function.function.return_type,
+                },
+            );
+        }
+        for import in &analysis.imports {
+            let canonical = resolve_module_export(
+                &import.target_module,
+                &import.export_name,
+                &exports,
+                &mut BTreeSet::new(),
+            )?;
+            aliases.insert(import.local_name.clone(), canonical);
+        }
+        call_aliases_by_module.insert(analysis.path.clone(), aliases);
+    }
+    for analysis in &analyses {
+        let aliases = &call_aliases_by_module[&analysis.path];
+        for statement in analysis.file.statements.nodes() {
+            validate_await(*statement, &signatures, aliases, is_async_function(*statement), false)?;
+        }
+    }
+    let mut used_identifiers = all_identifiers;
+    used_identifiers.extend(canonical_names);
+    let mut functions = Vec::new();
+    for analysis in analyses {
+        let aliases = &call_aliases_by_module[&analysis.path];
+        for mut declaration in analysis.functions {
+            let Some(body) = declaration.node.as_function_declaration().body() else {
+                return Err(format!("function {} has no body", declaration.function.name));
+            };
+            let types = Types::new(
+                &signatures,
+                aliases,
+                &declaration.function.params,
+                analysis.file,
+                used_identifiers.clone(),
+            );
+            declaration.function.body = lower_block(body, &types)?;
+            crate::vc::validate_contracts(&declaration.function)?;
+            validate_restricted_calls(&declaration.function.body, &signatures, false)?;
+            functions.push(declaration.function);
+        }
+    }
+    Ok((Program { functions }, entry_exports))
 }
 
 // Check the source tree before lowering erases unary plus, unrolls empty
@@ -86,6 +657,7 @@ pub fn lower_source(file_name: &str, source: &str) -> Result<Program, String> {
 fn validate_await(
     node: P<Node>,
     functions: &BTreeMap<String, Signature>,
+    call_aliases: &BTreeMap<String, String>,
     is_async: bool,
     directly_awaited: bool,
 ) -> Result<(), String> {
@@ -98,7 +670,7 @@ fn validate_await(
                 node.as_await_expression().expression(),
                 OuterExpressionKinds::Parentheses | OuterExpressionKinds::Assertions,
             );
-            return validate_await(operand, functions, true, true);
+            return validate_await(operand, functions, call_aliases, true, true);
         }
         Kind::ForOfStatement
             if !is_async && node.as_for_in_or_of_statement().await_modifier().is_some() =>
@@ -117,7 +689,8 @@ fn validate_await(
             let callee = node.as_call_expression().expression();
             if callee.kind() == Kind::Identifier {
                 let name = callee.as_identifier().text();
-                if functions.get(name).is_some_and(|signature| signature.is_async) {
+                let resolved = call_aliases.get(name).map_or(name, String::as_str);
+                if functions.get(resolved).is_some_and(|signature| signature.is_async) {
                     return Err(format!("call to async function {name} must be awaited"));
                 }
             }
@@ -126,30 +699,435 @@ fn validate_await(
     }
     let mut result = Ok(());
     node.for_each_child(&mut |child| {
-        result = validate_await(child, functions, is_async, false);
+        result = validate_await(child, functions, call_aliases, is_async, false);
         result.is_err()
     });
     result
 }
 
-fn lower_header(
-    node: P<Node>,
-    source: &str,
-    annotations: &[Annotation],
-) -> Result<Function, String> {
+fn validate_user_identifier(name: &str) -> Result<(), String> {
+    if matches!(name, "Error" | "Math" | "this") {
+        return Err(format!("identifier {name} is reserved"));
+    }
+    Ok(())
+}
+
+fn collect_identifiers(file: P<SourceFile>) -> BTreeSet<String> {
+    fn visit(node: P<Node>, identifiers: &mut BTreeSet<String>) {
+        if node.kind() == Kind::Identifier {
+            identifiers.insert(node.as_identifier().text().to_owned());
+        }
+        node.for_each_child(&mut |child| {
+            visit(child, identifiers);
+            false
+        });
+    }
+    let mut identifiers = BTreeSet::new();
+    for statement in file.statements.nodes() {
+        visit(*statement, &mut identifiers);
+    }
+    identifiers
+}
+
+fn normalize_boolean_equalities<F>(formula: BoolExpr, resolve: &F) -> BoolExpr
+where
+    F: Fn(&str) -> Option<Type>,
+{
+    match formula {
+        BoolExpr::Compare(op @ (CmpOp::Eq | CmpOp::Ne), left, right) => {
+            if let (NumExpr::Var(left_name), NumExpr::Var(right_name)) = (&*left, &*right)
+                && resolve(left_name) == Some(Type::Boolean)
+                && resolve(right_name) == Some(Type::Boolean)
+            {
+                let equality = BoolExpr::iff(
+                    BoolExpr::Var(left_name.clone()),
+                    BoolExpr::Var(right_name.clone()),
+                );
+                return if op == CmpOp::Eq { equality } else { BoolExpr::not(equality) };
+            }
+            BoolExpr::Compare(op, left, right)
+        }
+        BoolExpr::Await(value) => {
+            BoolExpr::Await(Box::new(normalize_boolean_equalities(*value, resolve)))
+        }
+        BoolExpr::Not(value) => {
+            BoolExpr::Not(Box::new(normalize_boolean_equalities(*value, resolve)))
+        }
+        BoolExpr::And(left, right) => BoolExpr::And(
+            Box::new(normalize_boolean_equalities(*left, resolve)),
+            Box::new(normalize_boolean_equalities(*right, resolve)),
+        ),
+        BoolExpr::Or(left, right) => BoolExpr::Or(
+            Box::new(normalize_boolean_equalities(*left, resolve)),
+            Box::new(normalize_boolean_equalities(*right, resolve)),
+        ),
+        BoolExpr::Implies(left, right) => BoolExpr::Implies(
+            Box::new(normalize_boolean_equalities(*left, resolve)),
+            Box::new(normalize_boolean_equalities(*right, resolve)),
+        ),
+        BoolExpr::Iff(left, right) => BoolExpr::Iff(
+            Box::new(normalize_boolean_equalities(*left, resolve)),
+            Box::new(normalize_boolean_equalities(*right, resolve)),
+        ),
+        other => other,
+    }
+}
+
+struct DivisionSpans<'a> {
+    file: P<SourceFile>,
+    text: &'a str,
+    start: u32,
+    next: usize,
+    fallback: SourceSpan,
+}
+
+impl DivisionSpans<'_> {
+    fn next_span(&mut self) -> SourceSpan {
+        let Some(offset) = self.text[self.next..].find('/') else {
+            return self.fallback;
+        };
+        let absolute = self.start + (self.next + offset) as u32;
+        self.next += offset + 1;
+        offset_span(self.file, absolute, absolute + 1)
+    }
+}
+
+fn attach_bool_formula(
+    expression: BoolExpr,
+    file: P<SourceFile>,
+    annotation: &Annotation,
+) -> BoolExpr {
+    let mut spans = DivisionSpans {
+        file,
+        text: &annotation.text,
+        start: annotation.text_start,
+        next: 0,
+        fallback: annotation.span,
+    };
+    attach_bool_span(expression, &mut spans)
+}
+
+fn attach_num_formula(
+    expression: NumExpr,
+    file: P<SourceFile>,
+    annotation: &Annotation,
+) -> NumExpr {
+    let mut spans = DivisionSpans {
+        file,
+        text: &annotation.text,
+        start: annotation.text_start,
+        next: 0,
+        fallback: annotation.span,
+    };
+    attach_num_span(expression, &mut spans)
+}
+
+fn attach_bool_span(expression: BoolExpr, spans: &mut DivisionSpans<'_>) -> BoolExpr {
+    match expression {
+        BoolExpr::Await(value) => BoolExpr::Await(Box::new(attach_bool_span(*value, spans))),
+        BoolExpr::True | BoolExpr::False | BoolExpr::Var(_) => expression,
+        BoolExpr::Not(value) => BoolExpr::Not(Box::new(attach_bool_span(*value, spans))),
+        BoolExpr::And(left, right) => BoolExpr::And(
+            Box::new(attach_bool_span(*left, spans)),
+            Box::new(attach_bool_span(*right, spans)),
+        ),
+        BoolExpr::Or(left, right) => BoolExpr::Or(
+            Box::new(attach_bool_span(*left, spans)),
+            Box::new(attach_bool_span(*right, spans)),
+        ),
+        BoolExpr::Implies(left, right) => BoolExpr::Implies(
+            Box::new(attach_bool_span(*left, spans)),
+            Box::new(attach_bool_span(*right, spans)),
+        ),
+        BoolExpr::Iff(left, right) => BoolExpr::Iff(
+            Box::new(attach_bool_span(*left, spans)),
+            Box::new(attach_bool_span(*right, spans)),
+        ),
+        BoolExpr::Compare(op, left, right) => BoolExpr::Compare(
+            op,
+            Box::new(attach_num_span(*left, spans)),
+            Box::new(attach_num_span(*right, spans)),
+        ),
+        BoolExpr::StringEq { left, right } => BoolExpr::StringEq {
+            left: attach_string_span(left, spans),
+            right: attach_string_span(right, spans),
+        },
+        BoolExpr::StringMethod { object, method, args } => BoolExpr::StringMethod {
+            object: Box::new(attach_string_span(*object, spans)),
+            method,
+            args: args.into_iter().map(|arg| attach_expr_span(arg, spans)).collect(),
+        },
+        BoolExpr::Call { name, args, span: call_span } => BoolExpr::Call {
+            name,
+            args: args.into_iter().map(|arg| attach_expr_span(arg, spans)).collect(),
+            span: if call_span == SourceSpan::default() { spans.fallback } else { call_span },
+        },
+    }
+}
+
+fn attach_num_span(expression: NumExpr, spans: &mut DivisionSpans<'_>) -> NumExpr {
+    match expression {
+        NumExpr::Await(value) => NumExpr::Await(Box::new(attach_num_span(*value, spans))),
+        NumExpr::Const(_) | NumExpr::Var(_) => expression,
+        NumExpr::Add(left, right) => {
+            NumExpr::add(attach_num_span(*left, spans), attach_num_span(*right, spans))
+        }
+        NumExpr::Sub(left, right) => {
+            NumExpr::sub(attach_num_span(*left, spans), attach_num_span(*right, spans))
+        }
+        NumExpr::Mul(left, right) => {
+            NumExpr::mul(attach_num_span(*left, spans), attach_num_span(*right, spans))
+        }
+        NumExpr::Div { left, right, .. } => {
+            let left = attach_num_span(*left, spans);
+            let span = spans.next_span();
+            let right = attach_num_span(*right, spans);
+            NumExpr::div_at(left, right, span)
+        }
+        NumExpr::Neg(value) => NumExpr::neg(attach_num_span(*value, spans)),
+        NumExpr::Call { name, args, span: call_span } => NumExpr::Call {
+            name,
+            args: args.into_iter().map(|arg| attach_expr_span(arg, spans)).collect(),
+            span: if call_span == SourceSpan::default() { spans.fallback } else { call_span },
+        },
+        NumExpr::Index { name, index } => NumExpr::Index { name, index },
+        NumExpr::Length { name } => NumExpr::Length { name },
+        NumExpr::StringLength(value) => {
+            NumExpr::StringLength(Box::new(attach_string_span(*value, spans)))
+        }
+        NumExpr::StringMethod { object, method, args } => NumExpr::StringMethod {
+            object: Box::new(attach_string_span(*object, spans)),
+            method,
+            args: args.into_iter().map(|arg| attach_expr_span(arg, spans)).collect(),
+        },
+    }
+}
+
+fn attach_expr_span(expression: Expr, spans: &mut DivisionSpans<'_>) -> Expr {
+    match expression {
+        Expr::Await(value) => Expr::Await(Box::new(attach_expr_span(*value, spans))),
+        Expr::Var(_) | Expr::Error(_) | Expr::String(_) => expression,
+        Expr::Num(value) => Expr::Num(attach_num_span(value, spans)),
+        Expr::Bool(value) => Expr::Bool(attach_bool_span(value, spans)),
+        Expr::Call { name, args, span: call_span } => Expr::Call {
+            name,
+            args: args.into_iter().map(|arg| attach_expr_span(arg, spans)).collect(),
+            span: if call_span == SourceSpan::default() { spans.fallback } else { call_span },
+        },
+        Expr::Array(elements) => Expr::Array(
+            elements.into_iter().map(|element| attach_expr_span(element, spans)).collect(),
+        ),
+        Expr::StringArray(elements) => Expr::StringArray(
+            elements.into_iter().map(|element| attach_string_span(element, spans)).collect(),
+        ),
+        Expr::StringConcat { left, right } => Expr::StringConcat {
+            left: attach_string_span(left, spans),
+            right: attach_string_span(right, spans),
+        },
+        Expr::StringSplit { object, separator, limit } => Expr::StringSplit {
+            object: Box::new(attach_string_span(*object, spans)),
+            separator: attach_string_span(separator, spans),
+            limit: limit.map(|limit| attach_num_span(limit, spans)),
+        },
+        Expr::StringArrayIndex { array, index } => {
+            Expr::StringArrayIndex { array: Box::new(attach_expr_span(*array, spans)), index }
+        }
+        Expr::Index { name, index } => Expr::Index { name, index },
+        Expr::StringValue(value) => Expr::StringValue(Box::new(attach_string_span(*value, spans))),
+        Expr::DynamicError(value) => {
+            Expr::DynamicError(Box::new(attach_string_span(*value, spans)))
+        }
+    }
+}
+
+fn attach_string_span(expression: StringExpr, spans: &mut DivisionSpans<'_>) -> StringExpr {
+    match expression {
+        StringExpr::Await(value) => StringExpr::Await(Box::new(attach_string_span(*value, spans))),
+        StringExpr::Const(_) | StringExpr::Var(_) => expression,
+        StringExpr::Concat(left, right) => StringExpr::Concat(
+            Box::new(attach_string_span(*left, spans)),
+            Box::new(attach_string_span(*right, spans)),
+        ),
+        StringExpr::Index { name, index } => StringExpr::Index { name, index },
+        StringExpr::ArrayIndex { array, index } => {
+            StringExpr::ArrayIndex { array: Box::new(attach_string_span(*array, spans)), index }
+        }
+        StringExpr::Method { object, method, args } => StringExpr::Method {
+            object: Box::new(attach_string_span(*object, spans)),
+            method,
+            args: args.into_iter().map(|arg| attach_expr_span(arg, spans)).collect(),
+        },
+    }
+}
+
+fn offset_span(file: P<SourceFile>, start: u32, end: u32) -> SourceSpan {
+    let (line, character) =
+        tsrs_scanner::get_ecma_line_and_utf16_character_of_position(&*file, start);
+    SourceSpan { start, end, line: line as u32 + 1, column: character + 1 }
+}
+
+fn ensure_num_initialized(expression: &NumExpr, types: &Types<'_>) -> Result<(), String> {
+    match expression {
+        NumExpr::Await(value) | NumExpr::Neg(value) => ensure_num_initialized(value, types),
+        NumExpr::Const(_) => Ok(()),
+        NumExpr::Var(name) => {
+            if name != "result" && !name.starts_with("old(") {
+                types.ensure_initialized(name)?;
+            }
+            Ok(())
+        }
+        NumExpr::Add(left, right)
+        | NumExpr::Sub(left, right)
+        | NumExpr::Mul(left, right)
+        | NumExpr::Div { left, right, .. } => {
+            ensure_num_initialized(left, types)?;
+            ensure_num_initialized(right, types)
+        }
+        NumExpr::Call { args, .. } | NumExpr::StringMethod { args, .. } => {
+            for argument in args {
+                ensure_expr_initialized(argument, types)?;
+            }
+            Ok(())
+        }
+        NumExpr::Index { name, .. } | NumExpr::Length { name } => {
+            types.ensure_initialized(&name.value)
+        }
+        NumExpr::StringLength(value) => ensure_string_initialized(value, types),
+    }
+}
+
+fn ensure_bool_initialized(expression: &BoolExpr, types: &Types<'_>) -> Result<(), String> {
+    match expression {
+        BoolExpr::Await(value) | BoolExpr::Not(value) => ensure_bool_initialized(value, types),
+        BoolExpr::True | BoolExpr::False => Ok(()),
+        BoolExpr::Var(name) => {
+            if name != "result" && !name.starts_with("old(") {
+                types.ensure_initialized(name)?;
+            }
+            Ok(())
+        }
+        BoolExpr::And(left, right)
+        | BoolExpr::Or(left, right)
+        | BoolExpr::Implies(left, right)
+        | BoolExpr::Iff(left, right) => {
+            ensure_bool_initialized(left, types)?;
+            ensure_bool_initialized(right, types)
+        }
+        BoolExpr::Compare(_, left, right) => {
+            ensure_num_initialized(left, types)?;
+            ensure_num_initialized(right, types)
+        }
+        BoolExpr::StringEq { left, right } => {
+            ensure_string_initialized(left, types)?;
+            ensure_string_initialized(right, types)
+        }
+        BoolExpr::StringMethod { object, args, .. } => {
+            ensure_string_initialized(object, types)?;
+            for argument in args {
+                ensure_expr_initialized(argument, types)?;
+            }
+            Ok(())
+        }
+        BoolExpr::Call { args, .. } => {
+            for argument in args {
+                ensure_expr_initialized(argument, types)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn ensure_expr_initialized(expression: &Expr, types: &Types<'_>) -> Result<(), String> {
+    match expression {
+        Expr::Await(value) => ensure_expr_initialized(value, types),
+        Expr::Var(name) => types.ensure_initialized(name),
+        Expr::Error(_) | Expr::String(_) => Ok(()),
+        Expr::Num(value) => ensure_num_initialized(value, types),
+        Expr::Bool(value) => ensure_bool_initialized(value, types),
+        Expr::Call { args, .. } => {
+            for argument in args {
+                ensure_expr_initialized(argument, types)?;
+            }
+            Ok(())
+        }
+        Expr::Array(elements) => {
+            for element in elements {
+                ensure_expr_initialized(element, types)?;
+            }
+            Ok(())
+        }
+        Expr::StringArray(elements) => {
+            for element in elements {
+                ensure_string_initialized(element, types)?;
+            }
+            Ok(())
+        }
+        Expr::StringConcat { left, right } => {
+            ensure_string_initialized(left, types)?;
+            ensure_string_initialized(right, types)
+        }
+        Expr::StringSplit { object, separator, limit } => {
+            ensure_string_initialized(object, types)?;
+            ensure_string_initialized(separator, types)?;
+            if let Some(limit) = limit {
+                ensure_num_initialized(limit, types)?;
+            }
+            Ok(())
+        }
+        Expr::StringArrayIndex { array, .. } => ensure_expr_initialized(array, types),
+        Expr::Index { name, .. } => types.ensure_initialized(&name.value),
+        Expr::StringValue(value) | Expr::DynamicError(value) => {
+            ensure_string_initialized(value, types)
+        }
+    }
+}
+
+fn ensure_string_initialized(expression: &StringExpr, types: &Types<'_>) -> Result<(), String> {
+    match expression {
+        StringExpr::Await(value) => ensure_string_initialized(value, types),
+        StringExpr::Const(_) => Ok(()),
+        StringExpr::Var(name) => types.ensure_initialized(name),
+        StringExpr::Concat(left, right) => {
+            ensure_string_initialized(left, types)?;
+            ensure_string_initialized(right, types)
+        }
+        StringExpr::Index { name, .. } => types.ensure_initialized(&name.value),
+        StringExpr::ArrayIndex { array, .. } => ensure_string_initialized(array, types),
+        StringExpr::Method { object, args, .. } => {
+            ensure_string_initialized(object, types)?;
+            for argument in args {
+                ensure_expr_initialized(argument, types)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn lower_header(node: P<Node>, file: P<SourceFile>) -> Result<Function, String> {
+    let source = file.text();
     let declaration = node.as_function_declaration();
     if declaration.asterisk_token().is_some() {
         return Err("generators are not supported".to_owned());
     }
     let is_async = is_async_function(node);
+    let modifiers = node.modifier_flags();
+    let exported = modifiers.contains(ModifierFlags::Export);
+    let is_default = modifiers.contains(ModifierFlags::Default);
+    if is_default && !exported {
+        return Err("default export requires export".to_owned());
+    }
     let name = declaration
         .name()
         .map(|name| name.as_identifier().text().to_owned())
         .ok_or_else(|| "anonymous functions are not supported".to_owned())?;
-    let line = line_of(source, first_code_offset(source, node));
-    let anns = annotations_before(source, annotations, line);
+    validate_user_identifier(&name)?;
+    let offset = tsrs_scanner::get_token_pos_of_node(node, file, false);
+    let line = line_number_at(source, offset);
+    let anns = annotations_for_node(file, node);
     let mut requires = Vec::new();
     let mut ensures = Vec::new();
+    let mut requires_spans = Vec::new();
+    let mut ensures_spans = Vec::new();
     let mut trusted = false;
     let mut verified = false;
     let mut total = false;
@@ -157,8 +1135,22 @@ fn lower_header(
     let mut decreases = None;
     for annotation in &anns {
         match annotation.kind {
-            AnnotationKind::Requires => requires.push(parse_formula(&annotation.text)?),
-            AnnotationKind::Ensures => ensures.push(parse_formula(&annotation.text)?),
+            AnnotationKind::Requires => {
+                requires.push(attach_bool_formula(
+                    parse_formula(&annotation.text)?,
+                    file,
+                    annotation,
+                ));
+                requires_spans.push(annotation.span);
+            }
+            AnnotationKind::Ensures => {
+                ensures.push(attach_bool_formula(
+                    parse_formula(&annotation.text)?,
+                    file,
+                    annotation,
+                ));
+                ensures_spans.push(annotation.span);
+            }
             AnnotationKind::Trusted => trusted = true,
             AnnotationKind::Verified => verified = true,
             AnnotationKind::Total => total = true,
@@ -167,7 +1159,8 @@ fn lower_header(
                 if decreases.is_some() {
                     return Err(format!("multiple @decreases annotations on {name}"));
                 }
-                decreases = Some(parse_num(&annotation.text)?);
+                decreases =
+                    Some(attach_num_formula(parse_num(&annotation.text)?, file, annotation));
             }
             AnnotationKind::Invariant | AnnotationKind::Assert | AnnotationKind::Assume => {}
         }
@@ -180,12 +1173,22 @@ fn lower_header(
         if parameter.kind() != Kind::Parameter {
             return Err(format!("unsupported parameter in {name}"));
         }
+        if parameter.initializer().is_some() {
+            return Err(format!("default parameter values are not supported in {name}"));
+        }
+        if parameter.question_token().is_some() {
+            return Err(format!("optional parameters are not supported in {name}"));
+        }
         let parameter = parameter.as_parameter_declaration();
+        if parameter.dot_dot_dot_token().is_some() {
+            return Err(format!("rest parameters are not supported in {name}"));
+        }
         let parameter_name = parameter.name();
         if parameter_name.kind() != Kind::Identifier {
             return Err(format!("parameter in {name} must be an identifier"));
         }
         let parameter_name = parameter_name.as_identifier().text().to_owned();
+        validate_user_identifier(&parameter_name)?;
         let Some(type_node) = parameter.type_() else {
             return Err(format!("parameter {parameter_name} needs a type annotation"));
         };
@@ -206,6 +1209,9 @@ fn lower_header(
         };
         lower_type(*argument)?
     } else {
+        if is_async {
+            return Err(format!("async function {name} must return Promise<T>"));
+        }
         lower_type(type_node)?
     };
     if params.iter().any(|param| matches!(param.ty, Type::NumberArray | Type::StringArray)) {
@@ -214,19 +1220,36 @@ fn lower_header(
     if matches!(return_type, Type::NumberArray | Type::StringArray) {
         return Err(format!("array return types are not supported in {name}"));
     }
-    if params.iter().any(|param| param.ty == Type::String) {
-        return Err(format!("string parameters are not supported in {name}"));
-    }
-    if return_type == Type::String {
-        return Err(format!("string return types are not supported in {name}"));
-    }
+    let resolve = |identifier: &str| -> Option<Type> {
+        if identifier == "result" {
+            return Some(return_type);
+        }
+        if let Some(parameter) =
+            identifier.strip_prefix("old(").and_then(|rest| rest.strip_suffix(')'))
+        {
+            return params.iter().find(|param| param.name == parameter).map(|param| param.ty);
+        }
+        params.iter().find(|param| param.name == identifier).map(|param| param.ty)
+    };
+    requires = requires
+        .into_iter()
+        .map(|formula| normalize_boolean_equalities(formula, &resolve))
+        .collect();
+    ensures = ensures
+        .into_iter()
+        .map(|formula| normalize_boolean_equalities(formula, &resolve))
+        .collect();
     Ok(Function {
         name,
+        exported,
+        default: is_default,
         is_async,
         params,
         return_type,
         requires,
         ensures,
+        requires_spans,
+        ensures_spans,
         decreases,
         body: Vec::new(),
         trusted,
@@ -234,7 +1257,16 @@ fn lower_header(
         total,
         never_panics,
         line,
+        span: source_span(file, node),
     })
+}
+
+fn source_span(file: P<SourceFile>, node: P<Node>) -> SourceSpan {
+    let start = tsrs_scanner::get_token_pos_of_node(node, file, false);
+    let end = node.end().source_offset().unwrap_or(start).max(start);
+    let (line, character) =
+        tsrs_scanner::get_ecma_line_and_utf16_character_of_position(&*file, start);
+    SourceSpan { start, end, line: line as u32 + 1, column: character + 1 }
 }
 
 fn is_promise_type(node: P<Node>) -> bool {
@@ -280,7 +1312,7 @@ fn infer_expr_type(node: P<Node>, types: &Types<'_>) -> Option<Type> {
             if target.kind() == Kind::StringLiteral {
                 Some(Type::String)
             } else if target.kind() == Kind::Identifier {
-                match types.locals.get(target.as_identifier().text()) {
+                match types.lookup(target.as_identifier().text()) {
                     Some(Type::StringArray | Type::String) => Some(Type::String),
                     _ => Some(Type::Number),
                 }
@@ -396,49 +1428,64 @@ fn infer_expr_type(node: P<Node>, types: &Types<'_>) -> Option<Type> {
     }
 }
 
-fn lower_block(
-    node: P<Node>,
-    source: &str,
-    annotations: &[Annotation],
-    types: &Types<'_>,
-) -> Result<Vec<Stmt>, String> {
+fn lower_block(node: P<Node>, types: &Types<'_>) -> Result<Vec<Stmt>, String> {
     if node.kind() != Kind::Block {
         return Err("expected a block".to_owned());
     }
     let block = node.as_block();
-    let mut statements = Vec::new();
-    for statement in block.statements().nodes() {
-        statements.extend(lower_stmt(*statement, source, annotations, types)?);
-    }
-    Ok(statements)
+    types.push_scope();
+    let result = (|| -> Result<Vec<Stmt>, String> {
+        for statement in block.statements().nodes() {
+            if statement.kind() == Kind::VariableStatement {
+                let declaration_list = statement
+                    .as_variable_statement()
+                    .declaration_list()
+                    .as_variable_declaration_list();
+                for declaration in declaration_list.declarations().nodes() {
+                    let name_node = declaration.as_variable_declaration().name();
+                    if name_node.kind() == Kind::Identifier {
+                        types.predeclare(name_node.as_identifier().text())?;
+                    }
+                }
+            }
+        }
+        let mut statements = Vec::new();
+        for statement in block.statements().nodes() {
+            statements.extend(lower_stmt(*statement, types)?);
+        }
+        Ok(statements)
+    })();
+    types.pop_scope();
+    result
 }
 
-fn lower_branch(
-    node: P<Node>,
-    source: &str,
-    annotations: &[Annotation],
-    types: &Types<'_>,
-) -> Result<Vec<Stmt>, String> {
-    if node.kind() == Kind::Block {
-        lower_block(node, source, annotations, types)
-    } else {
-        lower_stmt(node, source, annotations, types)
-    }
+fn lower_branch(node: P<Node>, types: &Types<'_>) -> Result<Vec<Stmt>, String> {
+    lower_stmt(node, types)
 }
 
-fn lower_stmt(
-    node: P<Node>,
-    source: &str,
-    annotations: &[Annotation],
-    types: &Types<'_>,
-) -> Result<Vec<Stmt>, String> {
-    let line = line_of(source, first_code_offset(source, node));
-    let anns = annotations_before(source, annotations, line);
+fn lower_stmt(node: P<Node>, types: &Types<'_>) -> Result<Vec<Stmt>, String> {
+    let anns = types.annotations(node);
     let mut prefix = Vec::new();
     for annotation in &anns {
         match annotation.kind {
-            AnnotationKind::Assert => prefix.push(Stmt::Assert(parse_formula(&annotation.text)?)),
-            AnnotationKind::Assume => prefix.push(Stmt::Assume(parse_formula(&annotation.text)?)),
+            AnnotationKind::Assert => {
+                let formula =
+                    attach_bool_formula(parse_formula(&annotation.text)?, types.file, annotation);
+                ensure_bool_initialized(&formula, types)?;
+                prefix.push(Stmt::Assert(
+                    normalize_boolean_equalities(formula, &|name| types.lookup(name)),
+                    annotation.span,
+                ));
+            }
+            AnnotationKind::Assume => {
+                let formula =
+                    attach_bool_formula(parse_formula(&annotation.text)?, types.file, annotation);
+                ensure_bool_initialized(&formula, types)?;
+                prefix.push(Stmt::Assume(
+                    normalize_boolean_equalities(formula, &|name| types.lookup(name)),
+                    annotation.span,
+                ));
+            }
             _ => {}
         }
     }
@@ -448,9 +1495,9 @@ fn lower_stmt(
         Kind::IfStatement => {
             let statement = node.as_if_statement();
             let cond = lower_bool_expr(statement.expression(), types)?;
-            let then_branch = lower_branch(statement.then_statement(), source, annotations, types)?;
+            let then_branch = lower_branch(statement.then_statement(), types)?;
             let else_branch = match statement.else_statement() {
-                Some(else_statement) => lower_branch(else_statement, source, annotations, types)?,
+                Some(else_statement) => lower_branch(else_statement, types)?,
                 None => Vec::new(),
             };
             vec![Stmt::If { cond, then_branch, else_branch }]
@@ -458,18 +1505,27 @@ fn lower_stmt(
         Kind::WhileStatement => {
             let statement = node.as_while_statement();
             let cond = lower_bool_expr(statement.expression(), types)?;
-            let body = lower_branch(statement.statement(), source, annotations, types)?;
-            let (invariant, decreases) = lower_loop_annotations(&anns)?;
-            vec![Stmt::While { cond, invariant, decreases, body }]
+            let body = lower_branch(statement.statement(), types)?;
+            let annotations = lower_loop_annotations(&anns, types)?;
+            vec![Stmt::While {
+                cond,
+                decreases: annotations.decreases.map(Box::new),
+                span: types.span(node),
+                invariant_spans: annotations.invariant_spans,
+                invariant_clauses: annotations.invariant_clauses,
+                decreases_span: annotations.decreases_span,
+                first_var: None,
+                body,
+            }]
         }
-        Kind::ForStatement => lower_for_statement(node, source, annotations, &anns, types)?,
-        Kind::DoStatement => lower_do_statement(node, source, annotations, &anns, line, types)?,
-        Kind::SwitchStatement => lower_switch_statement(node, source, annotations, types)?,
+        Kind::ForStatement => lower_for_statement(node, &anns, types)?,
+        Kind::DoStatement => lower_do_statement(node, &anns, types)?,
+        Kind::SwitchStatement => lower_switch_statement(node, types)?,
         Kind::ReturnStatement => vec![match node.as_return_statement().expression() {
-            Some(expression) => {
-                lower_value_statement(expression, types, |value| Stmt::Return(Some(value)))?
-            }
-            None => Stmt::Return(None),
+            Some(expression) => lower_value_statement(expression, types, |value| {
+                Stmt::Return(Some(value), types.span(node))
+            })?,
+            None => Stmt::Return(None, types.span(node)),
         }],
         Kind::ThrowStatement => {
             let statement = node.as_throw_statement();
@@ -478,7 +1534,8 @@ fn lower_stmt(
         }
         Kind::TryStatement => {
             let statement = node.as_try_statement();
-            let try_block = lower_block(statement.try_block(), source, annotations, types)?;
+            let try_block = lower_branch(statement.try_block(), types)?;
+            let mut catch_param_type = None;
             let (catch_param, catch_block) = match statement.catch_clause() {
                 Some(catch_clause) => {
                     let catch_clause = catch_clause.as_catch_clause();
@@ -492,28 +1549,53 @@ fn lower_stmt(
                                     "Promise<T> is not supported in catch bindings".to_owned()
                                 );
                             }
-                            Some(declaration.name().as_identifier().text().to_owned())
+                            let name_node = declaration.name();
+                            if name_node.kind() != Kind::Identifier {
+                                return Err("catch parameter must be an identifier".to_owned());
+                            }
+                            let name = name_node.as_identifier().text().to_owned();
+                            validate_user_identifier(&name)?;
+                            if let Some(type_node) = declaration.type_() {
+                                catch_param_type = lower_type(type_node).ok();
+                            }
+                            Some(name)
                         }
                         None => None,
                     };
-                    let catch_block =
-                        lower_block(catch_clause.block(), source, annotations, types)?;
+                    if let Some(name) = &catch_param
+                        && types.is_bound(name)
+                    {
+                        return Err(format!("catch parameter {name} shadows an existing variable"));
+                    }
+                    types.push_scope();
+                    if let Some(name) = &catch_param
+                        && let Some(ty) = catch_param_type
+                    {
+                        types.declare(name, ty);
+                    }
+                    let catch_block = lower_branch(catch_clause.block(), types);
+                    types.pop_scope();
+                    let catch_block = catch_block?;
                     (catch_param, Some(catch_block))
                 }
                 None => (None, None),
             };
             let finally_block = match statement.finally_block() {
-                Some(block) => lower_block(block, source, annotations, types)?,
-                None => Vec::new(),
+                Some(block)
+                    if block.end().source_offset().unwrap_or(0)
+                        > block.pos().source_offset().unwrap_or(0) =>
+                {
+                    lower_branch(block, types)?
+                }
+                _ => Vec::new(),
             };
             if catch_block.is_none() && finally_block.is_empty() {
                 return Err("try without catch or finally is not supported".to_owned());
             }
             vec![Stmt::Try { try_block, catch_param, catch_block, finally_block }]
         }
-        Kind::Block => vec![Stmt::Block(lower_block(node, source, annotations, types)?)],
+        Kind::Block => vec![Stmt::Block(lower_block(node, types)?)],
         Kind::EmptyStatement
-        | Kind::MissingDeclaration
         | Kind::DebuggerStatement
         | Kind::NotEmittedStatement
         | Kind::TypeAliasDeclaration
@@ -525,7 +1607,7 @@ fn lower_stmt(
         Kind::ForInStatement => {
             return Err("for-in loops are not supported; use for or while".to_owned());
         }
-        Kind::ForOfStatement => lower_for_of_statement(node, source, annotations, &anns, types)?,
+        Kind::ForOfStatement => lower_for_of_statement(node, &anns, types)?,
         Kind::BreakStatement => vec![Stmt::Break],
         Kind::ContinueStatement => vec![Stmt::Continue],
         Kind::WithStatement | Kind::LabeledStatement => {
@@ -558,6 +1640,7 @@ fn lower_variable_declaration_list(node: P<Node>, types: &Types<'_>) -> Result<V
             return Err("destructuring declarations are not supported".to_owned());
         }
         let name = name_node.as_identifier().text().to_owned();
+        validate_user_identifier(&name)?;
         let Some(initializer) = declaration.initializer() else {
             return Err(format!("variable {name} needs an initializer"));
         };
@@ -595,6 +1678,7 @@ fn lower_variable_declaration_list(node: P<Node>, types: &Types<'_>) -> Result<V
                 name: name.clone(),
                 value,
             })?);
+            types.declare(&name, ty);
             continue;
         }
         if ty == Some(Type::NumberArray) && initializer_kind != Kind::ArrayLiteralExpression {
@@ -607,7 +1691,11 @@ fn lower_variable_declaration_list(node: P<Node>, types: &Types<'_>) -> Result<V
                 "string array initializer for {name} must be an array literal or split call"
             ));
         }
+        let inferred = ty.or_else(|| infer_expr_type(initializer, types));
         let value = lower_expr(initializer, types)?;
+        if let Some(inferred) = inferred.or_else(|| expr_type(&value, types)) {
+            types.declare(&name, inferred);
+        }
         statements.push(Stmt::Let { name, ty, value });
     }
     Ok(statements)
@@ -657,6 +1745,7 @@ fn lower_expression_node(expression: P<Node>, types: &Types<'_>) -> Result<Vec<S
             let left = binary.left();
             if left.kind() == Kind::Identifier {
                 let name = left.as_identifier().text().to_owned();
+                types.ensure_initialized(&name)?;
                 return Ok(vec![lower_value_statement(binary.right(), types, |value| {
                     Stmt::Assign { name: name.clone(), value }
                 })?]);
@@ -666,6 +1755,7 @@ fn lower_expression_node(expression: P<Node>, types: &Types<'_>) -> Result<Vec<S
                 let Some(name) = local_operand(access.expression()) else {
                     return Err("array assignment target must be an identifier".to_owned());
                 };
+                types.ensure_initialized(&name.value)?;
                 let index = array_index(access.argument_expression())?;
                 return Ok(vec![lower_value_statement(binary.right(), types, |value| {
                     Stmt::AssignIndex { name: name.clone(), index, value }
@@ -685,13 +1775,14 @@ fn lower_expression_node(expression: P<Node>, types: &Types<'_>) -> Result<Vec<S
                 return Err("compound assignment target must be an identifier".to_owned());
             }
             let name = left.as_identifier().text().to_owned();
+            types.ensure_initialized(&name)?;
             let right = lower_num_expr(binary.right(), types)?;
             let current = NumExpr::Var(name.clone());
             let value = match operator {
                 Kind::PlusEqualsToken => NumExpr::add(current, right),
                 Kind::MinusEqualsToken => NumExpr::sub(current, right),
                 Kind::AsteriskEqualsToken => NumExpr::mul(current, right),
-                Kind::SlashEqualsToken => NumExpr::div(current, right),
+                Kind::SlashEqualsToken => NumExpr::div_at(current, right, types.span(expression)),
                 _ => return Err("unsupported compound assignment".to_owned()),
             };
             return Ok(vec![Stmt::Assign { name, value: Expr::Num(value) }]);
@@ -705,6 +1796,7 @@ fn lower_expression_node(expression: P<Node>, types: &Types<'_>) -> Result<Vec<S
                 return Err("increment/decrement target must be an identifier".to_owned());
             }
             let name = operand.as_identifier().text().to_owned();
+            types.ensure_initialized(&name)?;
             let current = NumExpr::Var(name.clone());
             let value = match unary.operator() {
                 Kind::PlusPlusToken => NumExpr::add(current, NumExpr::Const(1)),
@@ -721,6 +1813,7 @@ fn lower_expression_node(expression: P<Node>, types: &Types<'_>) -> Result<Vec<S
             return Err("increment/decrement target must be an identifier".to_owned());
         }
         let name = operand.as_identifier().text().to_owned();
+        types.ensure_initialized(&name)?;
         let current = NumExpr::Var(name.clone());
         let value = match postfix.operator() {
             Kind::PlusPlusToken => NumExpr::add(current, NumExpr::Const(1)),
@@ -741,42 +1834,69 @@ fn lower_expression_node(expression: P<Node>, types: &Types<'_>) -> Result<Vec<S
 
 fn lower_for_statement(
     node: P<Node>,
-    source: &str,
-    annotations: &[Annotation],
     anns: &[Annotation],
     types: &Types<'_>,
 ) -> Result<Vec<Stmt>, String> {
-    let statement = node.as_for_statement();
-    let mut init = Vec::new();
-    if let Some(initializer) = statement.initializer() {
-        if initializer.kind() == Kind::VariableDeclarationList {
-            init.extend(lower_variable_declaration_list(initializer, types)?);
-        } else {
-            init.extend(lower_expression_node(initializer, types)?);
+    types.push_scope();
+    let result = (|| -> Result<Vec<Stmt>, String> {
+        let statement = node.as_for_statement();
+        let mut init = Vec::new();
+        if let Some(initializer) = statement.initializer() {
+            if initializer.kind() == Kind::VariableDeclarationList {
+                init.extend(lower_variable_declaration_list(initializer, types)?);
+            } else {
+                init.extend(lower_expression_node(initializer, types)?);
+            }
         }
-    }
-    let cond = match statement.condition() {
-        Some(condition) => lower_bool_expr(condition, types)?,
-        None => BoolExpr::True,
-    };
-    let incrementor = match statement.incrementor() {
-        Some(incrementor) => lower_expression_node(incrementor, types)?,
-        None => Vec::new(),
-    };
-    let mut body = lower_branch(statement.statement(), source, annotations, types)?;
-    if !incrementor.is_empty() {
-        rewrite_continue(&mut body, &incrementor, 0);
-        body.extend(incrementor);
-    }
-    let (invariant, decreases) = lower_loop_annotations(anns)?;
-    init.push(Stmt::While { cond, invariant, decreases, body });
-    Ok(vec![Stmt::Block(init)])
+        let cond = match statement.condition() {
+            Some(condition) => lower_bool_expr(condition, types)?,
+            None => BoolExpr::True,
+        };
+        let incrementor = match statement.incrementor() {
+            Some(incrementor) => lower_expression_node(incrementor, types)?,
+            None => Vec::new(),
+        };
+        let mut body = lower_branch(statement.statement(), types)?;
+        if !incrementor.is_empty() {
+            if contains_continue_in_try(&body, 0) {
+                return Err(
+                    "continue inside a try statement in a for loop is not supported".to_owned()
+                );
+            }
+            if contains_continue_in(&body, 0) {
+                let mut declarations = BTreeSet::new();
+                collect_ast_declarations(statement.statement(), &mut declarations);
+                let mut targets = BTreeSet::new();
+                collect_stmt_targets(&incrementor, &mut targets);
+                if declarations.iter().any(|name| targets.contains(name)) {
+                    return Err(
+                        "classic for loops with continue and body declarations are not supported"
+                            .to_owned(),
+                    );
+                }
+            }
+            rewrite_continue(&mut body, &incrementor, 0);
+            body.extend(incrementor);
+        }
+        let annotations = lower_loop_annotations(anns, types)?;
+        init.push(Stmt::While {
+            cond,
+            decreases: annotations.decreases.map(Box::new),
+            span: types.span(node),
+            invariant_spans: annotations.invariant_spans,
+            invariant_clauses: annotations.invariant_clauses,
+            decreases_span: annotations.decreases_span,
+            first_var: None,
+            body,
+        });
+        Ok(vec![Stmt::Block(init)])
+    })();
+    types.pop_scope();
+    result
 }
 
 fn lower_for_of_statement(
     node: P<Node>,
-    source: &str,
-    annotations: &[Annotation],
     anns: &[Annotation],
     types: &Types<'_>,
 ) -> Result<Vec<Stmt>, String> {
@@ -802,6 +1922,7 @@ fn lower_for_of_statement(
         return Err("for-of loop variable must be an identifier".to_owned());
     }
     let name = name_node.as_identifier().text().to_owned();
+    validate_user_identifier(&name)?;
     let (iterable, mut iterable_awaits) = skip_awaits(statement.expression());
     let mut elements = Vec::new();
     let mut element_type: Option<Type> = None;
@@ -830,13 +1951,13 @@ fn lower_for_of_statement(
     } else if iterable.kind() == Kind::StringLiteral {
         let value =
             string_literal_value(iterable).ok_or_else(|| "invalid string literal".to_owned())?;
-        for ch in value.chars() {
-            elements.push(Expr::String(ch.to_string()));
+        for code_point in crate::js_string::code_point_strings(&value) {
+            elements.push(Expr::String(code_point));
         }
         element_type = Some(Type::String);
     } else if iterable.kind() == Kind::Identifier {
         let iterable_name = iterable.as_identifier().text().to_owned();
-        let ty = match types.locals.get(&iterable_name) {
+        let ty = match types.lookup(&iterable_name) {
             Some(Type::NumberArray) => Type::Number,
             Some(Type::StringArray | Type::String) => Type::String,
             _ => {
@@ -853,19 +1974,18 @@ fn lower_for_of_statement(
             .to_owned());
     }
     let element_type = element_type.unwrap_or(Type::Number);
-    if let Some(type_node) = declaration.type_() {
-        let ty = lower_type(type_node)?;
-        if ty != element_type {
-            return Err(match element_type {
-                Type::String => "for-of loop variable must be a string".to_owned(),
-                _ => "for-of loop variable must be a number".to_owned(),
-            });
-        }
+    if declaration.type_().is_some() {
+        return Err("for-of loop variable must not have a type annotation".to_owned());
     }
-    let user_body = lower_branch(statement.statement(), source, annotations, types)?;
-    let offset = first_code_offset(source, node);
-    let done_name = format!("__tsrs_forof_done_{offset}");
-    let skip_name = format!("__tsrs_forof_skip_{offset}");
+    types.push_scope();
+    types.declare(&name, element_type);
+    let user_body = lower_branch(statement.statement(), types);
+    types.pop_scope();
+    let user_body = user_body?;
+    validate_restricted_calls(&user_body, types.functions, false)?;
+    let offset = types.first_code_offset(node);
+    let done_name = types.fresh(&format!("__tsrs_forof_done_{offset}"));
+    let skip_name = types.fresh(&format!("__tsrs_forof_skip_{offset}"));
     let mut statements = vec![
         Stmt::Let { name: done_name.clone(), ty: None, value: Expr::Bool(BoolExpr::False) },
         Stmt::Let { name: skip_name.clone(), ty: None, value: Expr::Bool(BoolExpr::False) },
@@ -873,7 +1993,7 @@ fn lower_for_of_statement(
     // An explicitly awaited literal needs one await on the entire value,
     // even for an empty literal. Reuse variable iteration for this case.
     if variable_iterable.is_none() && iterable_awaits > 0 {
-        let temp = format!("__tsrs_forof_iterable_{offset}");
+        let temp = types.fresh(&format!("__tsrs_forof_iterable_{offset}"));
         statements.push(Stmt::Let {
             name: temp.clone(),
             ty: None,
@@ -883,7 +2003,7 @@ fn lower_for_of_statement(
         iterable_awaits = 0;
     }
     if let Some(iterable_name) = variable_iterable {
-        if matches!(types.locals.get(&iterable_name), Some(Type::NumberArray | Type::StringArray))
+        if matches!(types.lookup(&iterable_name), Some(Type::NumberArray | Type::StringArray))
             && contains_assign_index(&user_body, &iterable_name)
         {
             return Err(format!(
@@ -900,11 +2020,15 @@ fn lower_for_of_statement(
             body,
         });
     } else {
+        if contains_loop_control_in_try(&user_body, 0) {
+            return Err("break or continue inside a try in a literal for-of loop is not supported"
+                .to_owned());
+        }
         // Array literals evaluate every element before the first iteration.
         // A break or return must not skip a later call's proof obligations.
         for (index, element) in elements.iter_mut().enumerate() {
             if !matches!(element, Expr::Num(NumExpr::Const(_)) | Expr::String(_)) {
-                let temp = format!("__tsrs_forof_value_{offset}_{index}");
+                let temp = types.fresh(&format!("__tsrs_forof_value_{offset}_{index}"));
                 let value = std::mem::replace(element, Expr::Var(temp.clone()));
                 statements.push(Stmt::Let { name: temp, ty: Some(element_type), value });
             }
@@ -981,10 +2105,23 @@ fn rewrite_for_of_stmt(stmt: &Stmt, done_name: &str, skip_name: &str, loop_depth
         Stmt::Block(stmts) => {
             Stmt::Block(rewrite_for_of_control(stmts, done_name, skip_name, loop_depth))
         }
-        Stmt::While { cond, invariant, decreases, body } => Stmt::While {
+        Stmt::While {
+            cond,
+            decreases,
+            span,
+            invariant_spans,
+            invariant_clauses,
+            decreases_span,
+            first_var,
+            body,
+        } => Stmt::While {
             cond: cond.clone(),
-            invariant: invariant.clone(),
             decreases: decreases.clone(),
+            span: *span,
+            invariant_spans: invariant_spans.clone(),
+            invariant_clauses: invariant_clauses.clone(),
+            decreases_span: *decreases_span,
+            first_var: first_var.clone(),
             body: rewrite_for_of_control(body, done_name, skip_name, loop_depth + 1),
         },
         Stmt::ForOfVar { is_await, name, iterable, done, skip, body } => Stmt::ForOfVar {
@@ -996,12 +2133,10 @@ fn rewrite_for_of_stmt(stmt: &Stmt, done_name: &str, skip_name: &str, loop_depth
             body: rewrite_for_of_control(body, done_name, skip_name, loop_depth + 1),
         },
         Stmt::Try { try_block, catch_param, catch_block, finally_block } => Stmt::Try {
-            try_block: rewrite_for_of_control(try_block, done_name, skip_name, loop_depth),
+            try_block: try_block.clone(),
             catch_param: catch_param.clone(),
-            catch_block: catch_block
-                .as_ref()
-                .map(|block| rewrite_for_of_control(block, done_name, skip_name, loop_depth)),
-            finally_block: rewrite_for_of_control(finally_block, done_name, skip_name, loop_depth),
+            catch_block: catch_block.clone(),
+            finally_block: finally_block.clone(),
         },
         other => other.clone(),
     }
@@ -1021,43 +2156,44 @@ fn contains_for_of_control(stmt: &Stmt, loop_depth: usize) -> bool {
         Stmt::ForOfVar { body, .. } => {
             body.iter().any(|stmt| contains_for_of_control(stmt, loop_depth + 1))
         }
-        Stmt::Try { try_block, catch_block, finally_block, .. } => {
-            try_block.iter().any(|stmt| contains_for_of_control(stmt, loop_depth))
-                || catch_block.as_ref().is_some_and(|block| {
-                    block.iter().any(|stmt| contains_for_of_control(stmt, loop_depth))
-                })
-                || finally_block.iter().any(|stmt| contains_for_of_control(stmt, loop_depth))
-        }
-        Stmt::Let { .. }
+        // Transfer through `try`/`finally` is modeled with native `break` and
+        // `continue`; only direct loop transfers use the generated flags.
+        Stmt::Try { .. }
+        | Stmt::Let { .. }
         | Stmt::Assign { .. }
         | Stmt::AssignIndex { .. }
-        | Stmt::Return(_)
+        | Stmt::Return(..)
         | Stmt::Throw(_)
-        | Stmt::Assert(_)
-        | Stmt::Assume(_)
+        | Stmt::Assert(..)
+        | Stmt::Assume(..)
         | Stmt::Expr(_) => false,
     }
 }
 
 fn lower_do_statement(
     node: P<Node>,
-    source: &str,
-    annotations: &[Annotation],
     anns: &[Annotation],
-    line: u32,
     types: &Types<'_>,
 ) -> Result<Vec<Stmt>, String> {
     let statement = node.as_do_statement();
     let cond = lower_bool_expr(statement.expression(), types)?;
-    let body = lower_branch(statement.statement(), source, annotations, types)?;
-    let (invariant, decreases) = lower_loop_annotations(anns)?;
-    let first_name = format!("__tsrs_do_first_{line}");
+    let body = lower_branch(statement.statement(), types)?;
+    let annotations = lower_loop_annotations(anns, types)?;
+    let first_name = types.fresh(&format!("__tsrs_do_first_{}", types.first_code_offset(node)));
     let init = Stmt::Let { name: first_name.clone(), ty: None, value: Expr::Bool(BoolExpr::True) };
-    let while_cond = BoolExpr::or(BoolExpr::Var(first_name.clone()), cond);
     let mut while_body =
-        vec![Stmt::Assign { name: first_name, value: Expr::Bool(BoolExpr::False) }];
+        vec![Stmt::Assign { name: first_name.clone(), value: Expr::Bool(BoolExpr::False) }];
     while_body.extend(body);
-    let while_stmt = Stmt::While { cond: while_cond, invariant, decreases, body: while_body };
+    let while_stmt = Stmt::While {
+        cond,
+        decreases: annotations.decreases.map(Box::new),
+        span: types.span(node),
+        invariant_spans: annotations.invariant_spans,
+        invariant_clauses: annotations.invariant_clauses,
+        decreases_span: annotations.decreases_span,
+        first_var: Some(first_name),
+        body: while_body,
+    };
     Ok(vec![Stmt::Block(vec![init, while_stmt])])
 }
 
@@ -1067,12 +2203,7 @@ struct SwitchClause {
     terminates: bool,
 }
 
-fn lower_switch_statement(
-    node: P<Node>,
-    source: &str,
-    annotations: &[Annotation],
-    types: &Types<'_>,
-) -> Result<Vec<Stmt>, String> {
+fn lower_switch_statement(node: P<Node>, types: &Types<'_>) -> Result<Vec<Stmt>, String> {
     let statement = node.as_switch_statement();
     let switch_expr = lower_expr(statement.expression(), types)?;
     let switch_type = expr_type(&switch_expr, types);
@@ -1081,8 +2212,9 @@ fn lower_switch_statement(
     if clauses.is_empty() {
         return Ok(vec![Stmt::Expr(switch_expr)]);
     }
-    let temp_name = format!("__tsrs_switch_{}", first_code_offset(source, node));
+    let temp_name = types.fresh(&format!("__tsrs_switch_{}", types.first_code_offset(node)));
     let temp_expr = Expr::Var(temp_name.clone());
+    types.push_scope();
     let mut parsed = Vec::new();
     let mut seen_default = false;
     for clause in clauses {
@@ -1091,12 +2223,15 @@ fn lower_switch_statement(
                 let case_clause = clause.as_case_clause();
                 let case_expr = lower_expr(case_clause.expression(), types)?;
                 let condition = compare_exprs(temp_expr.clone(), switch_type, case_expr, types)?;
-                let statements = lower_statement_list(
-                    case_clause.statements().nodes(),
-                    source,
-                    annotations,
-                    types,
-                )?;
+                for statement in case_clause.statements().nodes() {
+                    if statement.kind() == Kind::VariableStatement {
+                        return Err(
+                            "lexical declarations inside switch cases are not supported; wrap the case body in a block"
+                                .to_owned(),
+                        );
+                    }
+                }
+                let statements = lower_statement_list(case_clause.statements().nodes(), types)?;
                 let (body, terminates) = if statements.is_empty() {
                     (Vec::new(), false)
                 } else {
@@ -1110,12 +2245,15 @@ fn lower_switch_statement(
                 }
                 seen_default = true;
                 let default_clause = clause.as_default_clause();
-                let statements = lower_statement_list(
-                    default_clause.statements().nodes(),
-                    source,
-                    annotations,
-                    types,
-                )?;
+                for statement in default_clause.statements().nodes() {
+                    if statement.kind() == Kind::VariableStatement {
+                        return Err(
+                            "lexical declarations inside switch cases are not supported; wrap the case body in a block"
+                                .to_owned(),
+                        );
+                    }
+                }
+                let statements = lower_statement_list(default_clause.statements().nodes(), types)?;
                 let (body, terminates) = if statements.is_empty() {
                     (Vec::new(), false)
                 } else {
@@ -1149,18 +2287,14 @@ fn lower_switch_statement(
     }
     let mut result = vec![Stmt::Let { name: temp_name, ty: None, value: switch_expr }];
     result.extend(else_branch);
-    Ok(result)
+    types.pop_scope();
+    Ok(vec![Stmt::Block(result)])
 }
 
-fn lower_statement_list(
-    nodes: &[P<Node>],
-    source: &str,
-    annotations: &[Annotation],
-    types: &Types<'_>,
-) -> Result<Vec<Stmt>, String> {
+fn lower_statement_list(nodes: &[P<Node>], types: &Types<'_>) -> Result<Vec<Stmt>, String> {
     let mut statements = Vec::new();
     for statement in nodes {
-        statements.extend(lower_stmt(*statement, source, annotations, types)?);
+        statements.extend(lower_stmt(*statement, types)?);
     }
     Ok(statements)
 }
@@ -1205,7 +2339,7 @@ fn finish_case_body(mut statements: Vec<Stmt>) -> Result<(Vec<Stmt>, bool), Stri
         statements.pop();
         return Ok((statements, true));
     }
-    if matches!(statements.last(), Some(Stmt::Return(_) | Stmt::Continue)) {
+    if matches!(statements.last(), Some(Stmt::Return(..) | Stmt::Continue)) {
         return Ok((statements, true));
     }
     if statements.last().is_some_and(contains_switch_break) {
@@ -1222,35 +2356,479 @@ fn contains_switch_break(statement: &Stmt) -> bool {
                 || else_branch.iter().any(contains_switch_break)
         }
         Stmt::Block(statements) => statements.iter().any(contains_switch_break),
+        Stmt::Try { try_block, catch_block, finally_block, .. } => {
+            try_block.iter().any(contains_switch_break)
+                || catch_block.as_ref().is_some_and(|block| block.iter().any(contains_switch_break))
+                || finally_block.iter().any(contains_switch_break)
+        }
         // A `break` inside a nested loop belongs to that loop, not the switch.
         _ => false,
     }
 }
 
+fn contains_continue_in_try(stmts: &[Stmt], loop_depth: usize) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::Try { try_block, catch_block, finally_block, .. } => {
+            contains_continue_at_depth(try_block, loop_depth)
+                || catch_block
+                    .as_ref()
+                    .is_some_and(|block| contains_continue_at_depth(block, loop_depth))
+                || contains_continue_at_depth(finally_block, loop_depth)
+                || contains_continue_in_try(try_block, loop_depth)
+                || catch_block
+                    .as_ref()
+                    .is_some_and(|block| contains_continue_in_try(block, loop_depth))
+                || contains_continue_in_try(finally_block, loop_depth)
+        }
+        Stmt::If { then_branch, else_branch, .. } => {
+            contains_continue_in_try(then_branch, loop_depth)
+                || contains_continue_in_try(else_branch, loop_depth)
+        }
+        Stmt::Block(stmts) => contains_continue_in_try(stmts, loop_depth),
+        Stmt::While { body, .. } | Stmt::ForOfVar { body, .. } => {
+            contains_continue_in_try(body, loop_depth + 1)
+        }
+        _ => false,
+    })
+}
+
+fn contains_continue_at_depth(stmts: &[Stmt], loop_depth: usize) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::Continue => loop_depth == 0,
+        Stmt::If { then_branch, else_branch, .. } => {
+            contains_continue_at_depth(then_branch, loop_depth)
+                || contains_continue_at_depth(else_branch, loop_depth)
+        }
+        Stmt::Block(stmts) => contains_continue_at_depth(stmts, loop_depth),
+        Stmt::Try { try_block, catch_block, finally_block, .. } => {
+            contains_continue_at_depth(try_block, loop_depth)
+                || catch_block
+                    .as_ref()
+                    .is_some_and(|block| contains_continue_at_depth(block, loop_depth))
+                || contains_continue_at_depth(finally_block, loop_depth)
+        }
+        Stmt::While { body, .. } | Stmt::ForOfVar { body, .. } => {
+            contains_continue_at_depth(body, loop_depth + 1)
+        }
+        _ => false,
+    })
+}
+
+fn contains_loop_control_in_try(stmts: &[Stmt], loop_depth: usize) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::Try { try_block, catch_block, finally_block, .. } => {
+            contains_loop_control_at_depth(try_block, loop_depth)
+                || catch_block
+                    .as_ref()
+                    .is_some_and(|block| contains_loop_control_at_depth(block, loop_depth))
+                || contains_loop_control_at_depth(finally_block, loop_depth)
+                || contains_loop_control_in_try(try_block, loop_depth)
+                || catch_block
+                    .as_ref()
+                    .is_some_and(|block| contains_loop_control_in_try(block, loop_depth))
+                || contains_loop_control_in_try(finally_block, loop_depth)
+        }
+        Stmt::If { then_branch, else_branch, .. } => {
+            contains_loop_control_in_try(then_branch, loop_depth)
+                || contains_loop_control_in_try(else_branch, loop_depth)
+        }
+        Stmt::Block(stmts) => contains_loop_control_in_try(stmts, loop_depth),
+        Stmt::While { body, .. } | Stmt::ForOfVar { body, .. } => {
+            contains_loop_control_in_try(body, loop_depth + 1)
+        }
+        _ => false,
+    })
+}
+
+fn contains_loop_control_at_depth(stmts: &[Stmt], loop_depth: usize) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::Break | Stmt::Continue => loop_depth == 0,
+        Stmt::If { then_branch, else_branch, .. } => {
+            contains_loop_control_at_depth(then_branch, loop_depth)
+                || contains_loop_control_at_depth(else_branch, loop_depth)
+        }
+        Stmt::Block(stmts) => contains_loop_control_at_depth(stmts, loop_depth),
+        Stmt::Try { try_block, catch_block, finally_block, .. } => {
+            contains_loop_control_at_depth(try_block, loop_depth)
+                || catch_block
+                    .as_ref()
+                    .is_some_and(|block| contains_loop_control_at_depth(block, loop_depth))
+                || contains_loop_control_at_depth(finally_block, loop_depth)
+        }
+        Stmt::While { body, .. } | Stmt::ForOfVar { body, .. } => {
+            contains_loop_control_at_depth(body, loop_depth + 1)
+        }
+        _ => false,
+    })
+}
+
+fn is_user_call(name: &str, signatures: &BTreeMap<String, Signature>) -> bool {
+    signatures.contains_key(name)
+}
+
+fn user_call_in_bool(expression: &BoolExpr, signatures: &BTreeMap<String, Signature>) -> bool {
+    match expression {
+        BoolExpr::Await(value) | BoolExpr::Not(value) => user_call_in_bool(value, signatures),
+        BoolExpr::True | BoolExpr::False | BoolExpr::Var(_) => false,
+        BoolExpr::And(left, right)
+        | BoolExpr::Or(left, right)
+        | BoolExpr::Implies(left, right)
+        | BoolExpr::Iff(left, right) => {
+            user_call_in_bool(left, signatures) || user_call_in_bool(right, signatures)
+        }
+        BoolExpr::Compare(_, left, right) => {
+            user_call_in_num(left, signatures) || user_call_in_num(right, signatures)
+        }
+        BoolExpr::StringEq { left, right } => {
+            user_call_in_string(left, signatures) || user_call_in_string(right, signatures)
+        }
+        BoolExpr::StringMethod { object, args, .. } => {
+            user_call_in_string(object, signatures)
+                || args.iter().any(|argument| user_call_in_expr(argument, signatures))
+        }
+        BoolExpr::Call { name, args, .. } => {
+            is_user_call(name, signatures)
+                || args.iter().any(|argument| user_call_in_expr(argument, signatures))
+        }
+    }
+}
+
+fn user_call_in_num(expression: &NumExpr, signatures: &BTreeMap<String, Signature>) -> bool {
+    match expression {
+        NumExpr::Await(value) | NumExpr::Neg(value) => user_call_in_num(value, signatures),
+        NumExpr::Const(_) | NumExpr::Var(_) | NumExpr::Index { .. } | NumExpr::Length { .. } => {
+            false
+        }
+        NumExpr::Add(left, right)
+        | NumExpr::Sub(left, right)
+        | NumExpr::Mul(left, right)
+        | NumExpr::Div { left, right, .. } => {
+            user_call_in_num(left, signatures) || user_call_in_num(right, signatures)
+        }
+        NumExpr::Call { name, args, .. } => {
+            is_user_call(name, signatures)
+                || args.iter().any(|argument| user_call_in_expr(argument, signatures))
+        }
+        NumExpr::StringLength(value) => user_call_in_string(value, signatures),
+        NumExpr::StringMethod { object, args, .. } => {
+            user_call_in_string(object, signatures)
+                || args.iter().any(|argument| user_call_in_expr(argument, signatures))
+        }
+    }
+}
+
+fn user_call_in_string(expression: &StringExpr, signatures: &BTreeMap<String, Signature>) -> bool {
+    match expression {
+        StringExpr::Await(value) => user_call_in_string(value, signatures),
+        StringExpr::Const(_) | StringExpr::Var(_) | StringExpr::Index { .. } => false,
+        StringExpr::Concat(left, right) => {
+            user_call_in_string(left, signatures) || user_call_in_string(right, signatures)
+        }
+        StringExpr::ArrayIndex { array, .. } => user_call_in_string(array, signatures),
+        StringExpr::Method { object, args, .. } => {
+            user_call_in_string(object, signatures)
+                || args.iter().any(|argument| user_call_in_expr(argument, signatures))
+        }
+    }
+}
+
+fn user_call_in_expr(expression: &Expr, signatures: &BTreeMap<String, Signature>) -> bool {
+    match expression {
+        Expr::Await(value) => user_call_in_expr(value, signatures),
+        Expr::Var(_) | Expr::String(_) | Expr::Index { .. } | Expr::Error(_) => false,
+        Expr::Num(value) => user_call_in_num(value, signatures),
+        Expr::Bool(value) => user_call_in_bool(value, signatures),
+        Expr::Call { name, args, .. } => {
+            is_user_call(name, signatures)
+                || args.iter().any(|argument| user_call_in_expr(argument, signatures))
+        }
+        Expr::Array(elements) => {
+            elements.iter().any(|element| user_call_in_expr(element, signatures))
+        }
+        Expr::StringArray(elements) => {
+            elements.iter().any(|element| user_call_in_string(element, signatures))
+        }
+        Expr::StringConcat { left, right } => {
+            user_call_in_string(left, signatures) || user_call_in_string(right, signatures)
+        }
+        Expr::StringSplit { object, separator, limit } => {
+            user_call_in_string(object, signatures)
+                || user_call_in_string(separator, signatures)
+                || limit.as_ref().is_some_and(|limit| user_call_in_num(limit, signatures))
+        }
+        Expr::StringArrayIndex { array, .. } => user_call_in_expr(array, signatures),
+        Expr::StringValue(value) | Expr::DynamicError(value) => {
+            user_call_in_string(value, signatures)
+        }
+    }
+}
+
+fn validate_restricted_call_expr(
+    expression: &Expr,
+    signatures: &BTreeMap<String, Signature>,
+    in_try: bool,
+) -> Result<(), String> {
+    match expression {
+        Expr::Await(value) => validate_restricted_call_expr(value, signatures, in_try),
+        Expr::Var(_) | Expr::String(_) | Expr::Index { .. } | Expr::Error(_) => Ok(()),
+        Expr::Num(value) => validate_restricted_call_num(value, signatures, in_try),
+        Expr::Bool(value) => validate_restricted_call_bool(value, signatures, in_try),
+        Expr::Call { name, args, .. } => {
+            if in_try && is_user_call(name, signatures) {
+                return Err(format!(
+                    "call to {name} inside a try statement may throw and is not supported; inline the call or move it outside try"
+                ));
+            }
+            for argument in args {
+                validate_restricted_call_expr(argument, signatures, in_try)?;
+            }
+            Ok(())
+        }
+        Expr::Array(elements) => {
+            for element in elements {
+                validate_restricted_call_expr(element, signatures, in_try)?;
+            }
+            Ok(())
+        }
+        Expr::StringArray(elements) => {
+            for element in elements {
+                validate_restricted_call_string(element, signatures, in_try)?;
+            }
+            Ok(())
+        }
+        Expr::StringConcat { left, right } => {
+            validate_restricted_call_string(left, signatures, in_try)?;
+            validate_restricted_call_string(right, signatures, in_try)
+        }
+        Expr::StringSplit { object, separator, limit } => {
+            validate_restricted_call_string(object, signatures, in_try)?;
+            validate_restricted_call_string(separator, signatures, in_try)?;
+            if let Some(limit) = limit {
+                validate_restricted_call_num(limit, signatures, in_try)?;
+            }
+            Ok(())
+        }
+        Expr::StringArrayIndex { array, .. } => {
+            validate_restricted_call_expr(array, signatures, in_try)
+        }
+        Expr::StringValue(value) | Expr::DynamicError(value) => {
+            validate_restricted_call_string(value, signatures, in_try)
+        }
+    }
+}
+
+fn validate_restricted_call_num(
+    expression: &NumExpr,
+    signatures: &BTreeMap<String, Signature>,
+    in_try: bool,
+) -> Result<(), String> {
+    match expression {
+        NumExpr::Await(value) | NumExpr::Neg(value) => {
+            validate_restricted_call_num(value, signatures, in_try)
+        }
+        NumExpr::Const(_) | NumExpr::Var(_) | NumExpr::Index { .. } | NumExpr::Length { .. } => {
+            Ok(())
+        }
+        NumExpr::Add(left, right)
+        | NumExpr::Sub(left, right)
+        | NumExpr::Mul(left, right)
+        | NumExpr::Div { left, right, .. } => {
+            validate_restricted_call_num(left, signatures, in_try)?;
+            validate_restricted_call_num(right, signatures, in_try)
+        }
+        NumExpr::Call { name, args, .. } => {
+            if in_try && is_user_call(name, signatures) {
+                return Err(format!(
+                    "call to {name} inside a try statement may throw and is not supported; inline the call or move it outside try"
+                ));
+            }
+            for argument in args {
+                validate_restricted_call_expr(argument, signatures, in_try)?;
+            }
+            Ok(())
+        }
+        NumExpr::StringLength(value) => validate_restricted_call_string(value, signatures, in_try),
+        NumExpr::StringMethod { object, args, .. } => {
+            validate_restricted_call_string(object, signatures, in_try)?;
+            for argument in args {
+                validate_restricted_call_expr(argument, signatures, in_try)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_restricted_call_bool(
+    expression: &BoolExpr,
+    signatures: &BTreeMap<String, Signature>,
+    in_try: bool,
+) -> Result<(), String> {
+    match expression {
+        BoolExpr::Await(value) | BoolExpr::Not(value) => {
+            validate_restricted_call_bool(value, signatures, in_try)
+        }
+        BoolExpr::True | BoolExpr::False | BoolExpr::Var(_) => Ok(()),
+        BoolExpr::And(left, right) | BoolExpr::Or(left, right) => {
+            let operator = if matches!(expression, BoolExpr::And(_, _)) { "&&" } else { "||" };
+            validate_restricted_call_bool(left, signatures, in_try)?;
+            if user_call_in_bool(right, signatures) {
+                return Err(format!(
+                    "calls in the right operand of {operator} are not supported; hoist the call into a statement"
+                ));
+            }
+            validate_restricted_call_bool(right, signatures, in_try)
+        }
+        BoolExpr::Implies(left, right) | BoolExpr::Iff(left, right) => {
+            validate_restricted_call_bool(left, signatures, in_try)?;
+            validate_restricted_call_bool(right, signatures, in_try)
+        }
+        BoolExpr::Compare(_, left, right) => {
+            validate_restricted_call_num(left, signatures, in_try)?;
+            validate_restricted_call_num(right, signatures, in_try)
+        }
+        BoolExpr::StringEq { left, right } => {
+            validate_restricted_call_string(left, signatures, in_try)?;
+            validate_restricted_call_string(right, signatures, in_try)
+        }
+        BoolExpr::StringMethod { object, args, .. } => {
+            validate_restricted_call_string(object, signatures, in_try)?;
+            for argument in args {
+                validate_restricted_call_expr(argument, signatures, in_try)?;
+            }
+            Ok(())
+        }
+        BoolExpr::Call { name, args, .. } => {
+            if in_try && is_user_call(name, signatures) {
+                return Err(format!(
+                    "call to {name} inside a try statement may throw and is not supported; inline the call or move it outside try"
+                ));
+            }
+            for argument in args {
+                validate_restricted_call_expr(argument, signatures, in_try)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_restricted_call_string(
+    expression: &StringExpr,
+    signatures: &BTreeMap<String, Signature>,
+    in_try: bool,
+) -> Result<(), String> {
+    match expression {
+        StringExpr::Await(value) => validate_restricted_call_string(value, signatures, in_try),
+        StringExpr::Const(_) | StringExpr::Var(_) | StringExpr::Index { .. } => Ok(()),
+        StringExpr::Concat(left, right) => {
+            validate_restricted_call_string(left, signatures, in_try)?;
+            validate_restricted_call_string(right, signatures, in_try)
+        }
+        StringExpr::ArrayIndex { array, .. } => {
+            validate_restricted_call_string(array, signatures, in_try)
+        }
+        StringExpr::Method { object, args, .. } => {
+            validate_restricted_call_string(object, signatures, in_try)?;
+            for argument in args {
+                validate_restricted_call_expr(argument, signatures, in_try)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_restricted_calls_stmt(
+    statement: &Stmt,
+    signatures: &BTreeMap<String, Signature>,
+    in_try: bool,
+) -> Result<(), String> {
+    match statement {
+        Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::AssignIndex { value, .. } => {
+            validate_restricted_call_expr(value, signatures, in_try)
+        }
+        Stmt::If { cond, then_branch, else_branch } => {
+            validate_restricted_call_bool(cond, signatures, in_try)?;
+            validate_restricted_calls(then_branch, signatures, in_try)?;
+            validate_restricted_calls(else_branch, signatures, in_try)
+        }
+        Stmt::While { cond, decreases, invariant_clauses, body, .. } => {
+            validate_restricted_call_bool(cond, signatures, in_try)?;
+            for (invariant, _) in invariant_clauses {
+                validate_restricted_call_bool(invariant, signatures, in_try)?;
+            }
+            if let Some(decreases) = decreases {
+                validate_restricted_call_num(decreases, signatures, in_try)?;
+            }
+            validate_restricted_calls(body, signatures, in_try)
+        }
+        Stmt::ForOfVar { body, .. } => validate_restricted_calls(body, signatures, in_try),
+        Stmt::Try { try_block, catch_block, finally_block, .. } => {
+            validate_restricted_calls(try_block, signatures, true)?;
+            if let Some(catch_block) = catch_block {
+                validate_restricted_calls(catch_block, signatures, true)?;
+            }
+            validate_restricted_calls(finally_block, signatures, true)
+        }
+        Stmt::Block(statements) => validate_restricted_calls(statements, signatures, in_try),
+        Stmt::Return(Some(expression), _) | Stmt::Expr(expression) | Stmt::Throw(expression) => {
+            validate_restricted_call_expr(expression, signatures, in_try)
+        }
+        Stmt::Assert(formula, _) | Stmt::Assume(formula, _) => {
+            validate_restricted_call_bool(formula, signatures, in_try)
+        }
+        Stmt::Return(None, _) | Stmt::Break | Stmt::Continue => Ok(()),
+    }
+}
+
+fn validate_restricted_calls(
+    statements: &[Stmt],
+    signatures: &BTreeMap<String, Signature>,
+    in_try: bool,
+) -> Result<(), String> {
+    for statement in statements {
+        validate_restricted_calls_stmt(statement, signatures, in_try)?;
+    }
+    Ok(())
+}
+
+struct LoopAnnotations {
+    decreases: Option<NumExpr>,
+    invariant_spans: Vec<SourceSpan>,
+    invariant_clauses: Vec<(BoolExpr, SourceSpan)>,
+    decreases_span: Option<SourceSpan>,
+}
+
 fn lower_loop_annotations(
     anns: &[Annotation],
-) -> Result<(Option<BoolExpr>, Option<NumExpr>), String> {
-    let mut invariant = None;
+    types: &Types<'_>,
+) -> Result<LoopAnnotations, String> {
     let mut decreases = None;
+    let mut invariant_spans = Vec::new();
+    let mut invariant_clauses = Vec::new();
+    let mut decreases_span = None;
     for annotation in anns {
         match annotation.kind {
             AnnotationKind::Invariant => {
-                let formula = parse_formula(&annotation.text)?;
-                invariant = Some(match invariant {
-                    Some(existing) => BoolExpr::and(existing, formula),
-                    None => formula,
-                });
+                let formula =
+                    attach_bool_formula(parse_formula(&annotation.text)?, types.file, annotation);
+                ensure_bool_initialized(&formula, types)?;
+                let formula = normalize_boolean_equalities(formula, &|name| types.lookup(name));
+                invariant_clauses.push((formula, annotation.span));
+                invariant_spans.push(annotation.span);
             }
             AnnotationKind::Decreases => {
                 if decreases.is_some() {
                     return Err("multiple @decreases annotations on a loop".to_owned());
                 }
-                decreases = Some(parse_num(&annotation.text)?);
+                let formula =
+                    attach_num_formula(parse_num(&annotation.text)?, types.file, annotation);
+                ensure_num_initialized(&formula, types)?;
+                decreases = Some(formula);
+                decreases_span = Some(annotation.span);
             }
             _ => {}
         }
     }
-    Ok((invariant, decreases))
+    Ok(LoopAnnotations { decreases, invariant_spans, invariant_clauses, decreases_span })
 }
 
 fn rewrite_continue(stmts: &mut [Stmt], incrementor: &[Stmt], loop_depth: usize) {
@@ -1272,6 +2850,73 @@ fn rewrite_continue(stmts: &mut [Stmt], incrementor: &[Stmt], loop_depth: usize)
                 rewrite_continue(body, incrementor, loop_depth);
             }
             _ => {}
+        }
+    }
+}
+
+fn contains_continue_in(stmts: &[Stmt], loop_depth: usize) -> bool {
+    stmts.iter().any(|statement| match statement {
+        Stmt::Continue => loop_depth == 0,
+        Stmt::While { body, .. } => contains_continue_in(body, loop_depth + 1),
+        Stmt::If { then_branch, else_branch, .. } => {
+            contains_continue_in(then_branch, loop_depth)
+                || contains_continue_in(else_branch, loop_depth)
+        }
+        Stmt::Block(body) => contains_continue_in(body, loop_depth),
+        Stmt::Try { try_block, catch_block, finally_block, .. } => {
+            contains_continue_in(try_block, loop_depth)
+                || catch_block.as_deref().is_some_and(|body| contains_continue_in(body, loop_depth))
+                || contains_continue_in(finally_block, loop_depth)
+        }
+        _ => false,
+    })
+}
+
+fn collect_ast_declarations(node: P<Node>, declarations: &mut BTreeSet<String>) {
+    if node.kind() == Kind::VariableDeclaration {
+        let name = node.as_variable_declaration().name();
+        if name.kind() == Kind::Identifier {
+            declarations.insert(name.as_identifier().text().to_owned());
+        }
+    }
+    node.for_each_child(&mut |child| {
+        collect_ast_declarations(child, declarations);
+        false
+    });
+}
+
+fn collect_stmt_targets(stmts: &[Stmt], targets: &mut BTreeSet<String>) {
+    for statement in stmts {
+        match statement {
+            Stmt::Assign { name, .. } => {
+                targets.insert(name.clone());
+            }
+            Stmt::AssignIndex { name, .. } => {
+                targets.insert(name.value.clone());
+            }
+            Stmt::While { body, .. } | Stmt::ForOfVar { body, .. } => {
+                collect_stmt_targets(body, targets);
+            }
+            Stmt::If { then_branch, else_branch, .. } => {
+                collect_stmt_targets(then_branch, targets);
+                collect_stmt_targets(else_branch, targets);
+            }
+            Stmt::Block(statements) => collect_stmt_targets(statements, targets),
+            Stmt::Try { try_block, catch_block, finally_block, .. } => {
+                collect_stmt_targets(try_block, targets);
+                if let Some(block) = catch_block {
+                    collect_stmt_targets(block, targets);
+                }
+                collect_stmt_targets(finally_block, targets);
+            }
+            Stmt::Let { .. }
+            | Stmt::Return(..)
+            | Stmt::Throw(_)
+            | Stmt::Assert(..)
+            | Stmt::Assume(..)
+            | Stmt::Expr(_)
+            | Stmt::Break
+            | Stmt::Continue => {}
         }
     }
 }
@@ -1315,7 +2960,11 @@ fn lower_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
         Kind::StringLiteral => Ok(Expr::String(
             string_literal_value(node).ok_or_else(|| "invalid string literal".to_owned())?,
         )),
-        Kind::Identifier => Ok(Expr::Var(node.as_identifier().text().to_owned())),
+        Kind::Identifier => {
+            let name = node.as_identifier().text();
+            types.ensure_initialized(name)?;
+            Ok(Expr::Var(name.to_owned()))
+        }
         Kind::TrueKeyword => Ok(Expr::Bool(BoolExpr::True)),
         Kind::FalseKeyword => Ok(Expr::Bool(BoolExpr::False)),
         Kind::ParenthesizedExpression => {
@@ -1326,7 +2975,12 @@ fn lower_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
             let operand = unary.operand();
             match unary.operator() {
                 Kind::MinusToken => Ok(Expr::Num(NumExpr::neg(lower_num_expr(operand, types)?))),
-                Kind::PlusToken => lower_expr(operand, types),
+                Kind::PlusToken => {
+                    if node_type(operand, types) != Some(Type::Number) {
+                        return Err("unary plus is only supported on numbers".to_owned());
+                    }
+                    lower_expr(operand, types)
+                }
                 Kind::ExclamationToken => {
                     Ok(Expr::Bool(BoolExpr::not(lower_bool_expr(operand, types)?)))
                 }
@@ -1354,18 +3008,12 @@ fn lower_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
                             args.push(lower_expr(*argument, types)?);
                         }
                         if method == "split" {
-                            if args.len() > 2 {
-                                return Err(
-                                    "string method split expects 0 to 2 arguments".to_owned()
-                                );
+                            if args.is_empty() || args.len() > 2 {
+                                return Err("string method split expects 1 to 2 arguments".to_owned());
                             }
-                            let separator = if args.is_empty() {
-                                None
-                            } else {
-                                Some(expr_to_string_expr(&args[0]).ok_or_else(|| {
-                                    "string method split expects a string argument".to_owned()
-                                })?)
-                            };
+                            let separator = expr_to_string_expr(&args[0]).ok_or_else(|| {
+                                "string method split expects a string argument".to_owned()
+                            })?;
                             let limit = if args.len() == 2 {
                                 Some(expr_to_num(args[1].clone())?)
                             } else {
@@ -1401,13 +3049,21 @@ fn lower_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
                         return Err(format!("unsupported string method {method}"));
                     }
                 }
+                if object.kind() == Kind::Identifier
+                    && property.kind() == Kind::Identifier
+                    && property.as_identifier().text() == "split"
+                    && call.arguments().nodes().is_empty()
+                {
+                    return Err("string method split expects 1 to 2 arguments".to_owned());
+                }
             }
-            let name = lower_call_name(callee)?;
+            let name = lower_call_name(callee, types)?;
             let mut args = Vec::new();
             for argument in call.arguments().nodes() {
                 args.push(lower_expr(*argument, types)?);
             }
-            Ok(Expr::Call { name, args })
+            let span = types.span(node);
+            Ok(Expr::Call { name, args, span })
         }
         Kind::ArrayLiteralExpression => {
             let literal = node.as_array_literal_expression();
@@ -1506,9 +3162,9 @@ fn array_index(node: P<Node>) -> Result<StaticOperand<usize>, String> {
     Ok(StaticOperand { value, awaits })
 }
 
-fn lower_call_name(callee: P<Node>) -> Result<String, String> {
+fn lower_call_name(callee: P<Node>, types: &Types<'_>) -> Result<String, String> {
     if callee.kind() == Kind::Identifier {
-        return Ok(callee.as_identifier().text().to_owned());
+        return Ok(types.resolve_call_name(callee.as_identifier().text()));
     }
     if callee.kind() == Kind::PropertyAccessExpression {
         let access = callee.as_property_access_expression();
@@ -1671,20 +3327,9 @@ fn string_literal_value(node: P<Node>) -> Option<String> {
     if node.kind() != Kind::StringLiteral {
         return None;
     }
-    let text = node.as_string_literal().text();
-    let trimmed = text
-        .strip_prefix('"')
-        .and_then(|value| value.strip_suffix('"'))
-        .or_else(|| {
-            let value = text.strip_prefix('\'')?;
-            value.strip_suffix('\'')
-        })
-        .or_else(|| {
-            let value = text.strip_prefix('`')?;
-            value.strip_suffix('`')
-        })
-        .unwrap_or(text);
-    Some(trimmed.to_owned())
+    // The scanner stores the literal's value without its delimiters, so a
+    // value that itself begins or ends with a quote must not be stripped.
+    Some(node.as_string_literal().text().to_owned())
 }
 
 fn lower_binary(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
@@ -1720,9 +3365,11 @@ fn lower_binary(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
         Kind::AsteriskToken => {
             Ok(Expr::Num(NumExpr::mul(lower_num_expr(left, types)?, lower_num_expr(right, types)?)))
         }
-        Kind::SlashToken => {
-            Ok(Expr::Num(NumExpr::div(lower_num_expr(left, types)?, lower_num_expr(right, types)?)))
-        }
+        Kind::SlashToken => Ok(Expr::Num(NumExpr::div_at(
+            lower_num_expr(left, types)?,
+            lower_num_expr(right, types)?,
+            types.span(node),
+        ))),
         Kind::LessThanToken => Ok(Expr::Bool(BoolExpr::compare(
             CmpOp::Lt,
             lower_num_expr(left, types)?,
@@ -1817,7 +3464,13 @@ fn lower_string_expr(node: P<Node>, types: &Types<'_>) -> Option<StringExpr> {
             types,
         )?))),
         Kind::StringLiteral => string_literal_value(node).map(StringExpr::Const),
-        Kind::Identifier => Some(StringExpr::Var(node.as_identifier().text().to_owned())),
+        Kind::Identifier => {
+            let name = node.as_identifier().text();
+            if types.is_uninitialized(name) {
+                return None;
+            }
+            Some(StringExpr::Var(name.to_owned()))
+        }
         Kind::ParenthesizedExpression
         | Kind::AsExpression
         | Kind::NonNullExpression
@@ -1864,6 +3517,10 @@ fn lower_string_expr(node: P<Node>, types: &Types<'_>) -> Option<StringExpr> {
             if !is_string_method(method) {
                 return None;
             }
+            let argument_count = call.arguments().nodes().len();
+            if method == "split" && !(1..=2).contains(&argument_count) {
+                return None;
+            }
             let object_expr = lower_string_expr(object, types)?;
             let mut args = Vec::new();
             for argument in call.arguments().nodes() {
@@ -1886,7 +3543,11 @@ fn lower_bool_expr(node: P<Node>, types: &Types<'_>) -> Result<BoolExpr, String>
         )?))),
         Kind::TrueKeyword => Ok(BoolExpr::True),
         Kind::FalseKeyword => Ok(BoolExpr::False),
-        Kind::Identifier => Ok(BoolExpr::Var(node.as_identifier().text().to_owned())),
+        Kind::Identifier => {
+            let name = node.as_identifier().text();
+            types.ensure_initialized(name)?;
+            Ok(BoolExpr::Var(name.to_owned()))
+        }
         Kind::ParenthesizedExpression => {
             lower_bool_expr(node.as_parenthesized_expression().expression(), types)
         }
@@ -1952,7 +3613,11 @@ fn lower_num_expr(node: P<Node>, types: &Types<'_>) -> Result<NumExpr, String> {
                 text.parse::<i128>().map_err(|_| format!("invalid numeric literal {text}"))?;
             Ok(NumExpr::Const(value))
         }
-        Kind::Identifier => Ok(NumExpr::Var(node.as_identifier().text().to_owned())),
+        Kind::Identifier => {
+            let name = node.as_identifier().text();
+            types.ensure_initialized(name)?;
+            Ok(NumExpr::Var(name.to_owned()))
+        }
         Kind::ParenthesizedExpression => {
             lower_num_expr(node.as_parenthesized_expression().expression(), types)
         }
@@ -1960,7 +3625,12 @@ fn lower_num_expr(node: P<Node>, types: &Types<'_>) -> Result<NumExpr, String> {
             let unary = node.as_prefix_unary_expression();
             match unary.operator() {
                 Kind::MinusToken => Ok(NumExpr::neg(lower_num_expr(unary.operand(), types)?)),
-                Kind::PlusToken => lower_num_expr(unary.operand(), types),
+                Kind::PlusToken => {
+                    if node_type(unary.operand(), types) != Some(Type::Number) {
+                        return Err("unary plus is only supported on numbers".to_owned());
+                    }
+                    lower_num_expr(unary.operand(), types)
+                }
                 other => Err(format!("unsupported numeric unary operator {other:?}")),
             }
         }
@@ -1980,9 +3650,10 @@ fn lower_num_expr(node: P<Node>, types: &Types<'_>) -> Result<NumExpr, String> {
                     lower_num_expr(binary.left(), types)?,
                     lower_num_expr(binary.right(), types)?,
                 )),
-                Kind::SlashToken => Ok(NumExpr::div(
+                Kind::SlashToken => Ok(NumExpr::div_at(
                     lower_num_expr(binary.left(), types)?,
                     lower_num_expr(binary.right(), types)?,
+                    types.span(node),
                 )),
                 _ => {
                     let expression = lower_expr(node, types)?;
@@ -2014,14 +3685,14 @@ fn expr_to_bool(expression: Expr) -> Result<BoolExpr, String> {
         Expr::Await(inner) => Ok(BoolExpr::Await(Box::new(expr_to_bool(*inner)?))),
         Expr::Bool(boolean) => Ok(boolean),
         Expr::Var(name) => Ok(BoolExpr::Var(name)),
-        Expr::Call { name, args } => {
+        Expr::Call { name, args, span } => {
             if let Some((object, method)) = name.rsplit_once('.')
                 && object != "Math"
                 && is_number_returning_method(method)
             {
                 return Err("a number is not a boolean expression".to_owned());
             }
-            Ok(BoolExpr::Call { name, args })
+            Ok(BoolExpr::Call { name, args, span })
         }
         Expr::Num(_) => Err("expected a boolean expression".to_owned()),
         Expr::Array(_) => Err("an array is not a boolean expression".to_owned()),
@@ -2044,14 +3715,14 @@ fn expr_to_num(expression: Expr) -> Result<NumExpr, String> {
         Expr::Await(inner) => Ok(NumExpr::Await(Box::new(expr_to_num(*inner)?))),
         Expr::Num(number) => Ok(number),
         Expr::Var(name) => Ok(NumExpr::Var(name)),
-        Expr::Call { name, args } => {
+        Expr::Call { name, args, span } => {
             if let Some((object, method)) = name.rsplit_once('.')
                 && object != "Math"
                 && is_boolean_returning_method(method)
             {
                 return Err("a boolean is not a numeric expression".to_owned());
             }
-            Ok(NumExpr::Call { name, args })
+            Ok(NumExpr::Call { name, args, span })
         }
         Expr::Bool(_) => Err("expected a numeric expression".to_owned()),
         Expr::Array(_) => Err("an array is not a numeric expression".to_owned()),
@@ -2085,7 +3756,7 @@ fn expr_to_string_expr(expression: &Expr) -> Option<StringExpr> {
             array: Box::new(expr_to_string_array_expr(array)?),
             index: *index,
         }),
-        Expr::Call { name, args } => {
+        Expr::Call { name, args, .. } => {
             let (object, method) = name.rsplit_once('.')?;
             if object == "Math" || !is_string_returning_method(method) {
                 return None;
@@ -2110,16 +3781,13 @@ fn expr_to_string_array_expr(expression: &Expr) -> Option<StringExpr> {
     match expression {
         Expr::Await(inner) => Some(StringExpr::Await(Box::new(expr_to_string_array_expr(inner)?))),
         Expr::StringSplit { object, separator, limit } => {
-            let mut args = Vec::new();
-            if let Some(separator) = separator {
-                args.push(Expr::StringValue(Box::new(separator.clone())));
-            }
+            let mut args = vec![Expr::StringValue(Box::new(separator.clone()))];
             if let Some(limit) = limit {
                 args.push(Expr::Num(limit.clone()));
             }
             Some(StringExpr::Method { object: object.clone(), method: "split".to_owned(), args })
         }
-        Expr::Call { name, args } => {
+        Expr::Call { name, args, .. } => {
             let (object, method) = name.rsplit_once('.')?;
             if method != "split" {
                 return None;
@@ -2170,12 +3838,12 @@ fn expr_type(expression: &Expr, types: &Types<'_>) -> Option<Type> {
     }
     match expression {
         Expr::Await(inner) => expr_type(inner, types),
-        Expr::Var(name) => types.locals.get(name).copied(),
+        Expr::Var(name) => types.lookup(name),
         Expr::Num(_) => Some(Type::Number),
         Expr::Bool(_) => Some(Type::Boolean),
         Expr::Array(_) => Some(Type::NumberArray),
         Expr::StringArray(_) | Expr::StringSplit { .. } => Some(Type::StringArray),
-        Expr::Index { name, .. } => match types.locals.get(&name.value) {
+        Expr::Index { name, .. } => match types.lookup(&name.value) {
             Some(Type::String | Type::StringArray) => Some(Type::String),
             Some(Type::NumberArray) => Some(Type::Number),
             _ => None,
@@ -2211,7 +3879,7 @@ fn expr_type(expression: &Expr, types: &Types<'_>) -> Option<Type> {
 fn node_type(node: P<Node>, types: &Types<'_>) -> Option<Type> {
     match node.kind() {
         Kind::AwaitExpression => node_type(node.as_await_expression().expression(), types),
-        Kind::Identifier => types.locals.get(node.as_identifier().text()).copied(),
+        Kind::Identifier => types.lookup(node.as_identifier().text()),
         Kind::StringLiteral => Some(Type::String),
         Kind::NumericLiteral => Some(Type::Number),
         Kind::TrueKeyword | Kind::FalseKeyword => Some(Type::Boolean),
@@ -2295,7 +3963,7 @@ fn node_type(node: P<Node>, types: &Types<'_>) -> Option<Type> {
             let access = node.as_element_access_expression();
             let target = skip_awaits(access.expression()).0;
             if target.kind() == Kind::Identifier {
-                match types.locals.get(target.as_identifier().text()) {
+                match types.lookup(target.as_identifier().text()) {
                     Some(Type::String | Type::StringArray) => Some(Type::String),
                     Some(Type::NumberArray) => Some(Type::Number),
                     _ => None,
@@ -2343,188 +4011,4 @@ fn node_type(node: P<Node>, types: &Types<'_>) -> Option<Type> {
         Kind::TypeAssertionExpression => node_type(node.as_type_assertion().expression(), types),
         _ => None,
     }
-}
-
-fn collect_variable_types(node: P<Node>, types: &mut Types<'_>) {
-    match node.kind() {
-        Kind::Block => {
-            for statement in node.as_block().statements().nodes() {
-                collect_variable_types(*statement, types);
-            }
-        }
-        Kind::VariableStatement => {
-            let statement = node.as_variable_statement();
-            collect_variable_declaration_list_types(statement.declaration_list(), types);
-        }
-        Kind::IfStatement => {
-            let statement = node.as_if_statement();
-            collect_variable_types(statement.then_statement(), types);
-            if let Some(else_statement) = statement.else_statement() {
-                collect_variable_types(else_statement, types);
-            }
-        }
-        Kind::WhileStatement => {
-            collect_variable_types(node.as_while_statement().statement(), types);
-        }
-        Kind::ForStatement => {
-            let statement = node.as_for_statement();
-            if let Some(initializer) = statement.initializer()
-                && initializer.kind() == Kind::VariableDeclarationList
-            {
-                collect_variable_declaration_list_types(initializer, types);
-            }
-            collect_variable_types(statement.statement(), types);
-        }
-        Kind::ForOfStatement => {
-            let statement = node.as_for_in_or_of_statement();
-            let iterable = skip_awaits(statement.expression()).0;
-            let inferred = if iterable.kind() == Kind::ArrayLiteralExpression {
-                let literal = iterable.as_array_literal_expression();
-                let elements = literal.elements().nodes();
-                if is_string_array_literal(elements, types) {
-                    Some(Type::String)
-                } else {
-                    Some(Type::Number)
-                }
-            } else if iterable.kind() == Kind::StringLiteral {
-                Some(Type::String)
-            } else if iterable.kind() == Kind::Identifier {
-                match types.locals.get(iterable.as_identifier().text()) {
-                    Some(Type::NumberArray) => Some(Type::Number),
-                    Some(Type::StringArray | Type::String) => Some(Type::String),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let initializer = statement.initializer();
-            if initializer.kind() == Kind::VariableDeclarationList {
-                let list = initializer.as_variable_declaration_list();
-                for declaration in list.declarations().nodes() {
-                    let declaration = declaration.as_variable_declaration();
-                    let name = declaration.name();
-                    if name.kind() == Kind::Identifier {
-                        let ty = match declaration.type_() {
-                            Some(type_node) => lower_type(type_node).ok(),
-                            None => inferred,
-                        };
-                        if let Some(ty) = ty {
-                            types.locals.insert(name.as_identifier().text().to_owned(), ty);
-                        }
-                    }
-                }
-            }
-            collect_variable_types(statement.statement(), types);
-        }
-        Kind::DoStatement => {
-            collect_variable_types(node.as_do_statement().statement(), types);
-        }
-        Kind::SwitchStatement => {
-            let statement = node.as_switch_statement();
-            let case_block = statement.case_block().as_case_block();
-            for clause in case_block.clauses().nodes() {
-                match clause.kind() {
-                    Kind::CaseClause => {
-                        for statement in clause.as_case_clause().statements().nodes() {
-                            collect_variable_types(*statement, types);
-                        }
-                    }
-                    Kind::DefaultClause => {
-                        for statement in clause.as_default_clause().statements().nodes() {
-                            collect_variable_types(*statement, types);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Kind::TryStatement => {
-            let statement = node.as_try_statement();
-            collect_variable_types(statement.try_block(), types);
-            if let Some(catch_clause) = statement.catch_clause() {
-                let catch_clause = catch_clause.as_catch_clause();
-                if let Some(declaration) = catch_clause.variable_declaration() {
-                    let declaration = declaration.as_variable_declaration();
-                    let name = declaration.name();
-                    if name.kind() == Kind::Identifier {
-                        let ty = match declaration.type_() {
-                            Some(type_node) => lower_type(type_node).ok(),
-                            None => None,
-                        };
-                        if let Some(ty) = ty {
-                            types.locals.insert(name.as_identifier().text().to_owned(), ty);
-                        }
-                    }
-                }
-                collect_variable_types(catch_clause.block(), types);
-            }
-            if let Some(block) = statement.finally_block() {
-                collect_variable_types(block, types);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_variable_declaration_list_types(node: P<Node>, types: &mut Types<'_>) {
-    let list = node.as_variable_declaration_list();
-    for declaration in list.declarations().nodes() {
-        let declaration = declaration.as_variable_declaration();
-        let name = declaration.name();
-        if name.kind() != Kind::Identifier {
-            continue;
-        }
-        let ty = match declaration.type_() {
-            Some(type_node) => lower_type(type_node).ok(),
-            None => declaration
-                .initializer()
-                .and_then(|initializer| infer_expr_type(initializer, types)),
-        };
-        if let Some(ty) = ty {
-            types.locals.insert(name.as_identifier().text().to_owned(), ty);
-        }
-    }
-}
-
-fn line_of(source: &str, offset: u32) -> u32 {
-    let end = (offset as usize).min(source.len());
-    let count = source.as_bytes().iter().take(end).filter(|byte| **byte == b'\n').count();
-    u32::try_from(count + 1).unwrap_or(u32::MAX)
-}
-
-fn first_code_offset(source: &str, node: P<Node>) -> u32 {
-    let start = node.pos().source_offset().unwrap_or(0) as usize;
-    let end = node.end().source_offset().unwrap_or(0) as usize;
-    let bytes = source.as_bytes();
-    let mut index = start.min(bytes.len());
-    let end = end.min(bytes.len());
-    if index == 0 && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        index = 3;
-    }
-    while index < end {
-        let byte = bytes[index];
-        if byte.is_ascii_whitespace() {
-            index += 1;
-            continue;
-        }
-        if byte == b'/' && index + 1 < end {
-            if bytes[index + 1] == b'/' {
-                index += 2;
-                while index < end && bytes[index] != b'\n' {
-                    index += 1;
-                }
-                continue;
-            }
-            if bytes[index + 1] == b'*' {
-                index += 2;
-                while index + 1 < end && !(bytes[index] == b'*' && bytes[index + 1] == b'/') {
-                    index += 1;
-                }
-                index = (index + 2).min(end);
-                continue;
-            }
-        }
-        break;
-    }
-    index as u32
 }

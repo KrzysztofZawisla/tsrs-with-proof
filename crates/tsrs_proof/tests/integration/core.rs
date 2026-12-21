@@ -172,8 +172,8 @@ fn core_pipeline_accepts_sign_function() {
 fn core_pipeline_rejects_await() {
     let source = "
         async function direct(x: number): Promise<number> { return await x; }
-        async function numeric(x: number): number { return 1 + await x; }
-        async function logical(b: boolean): boolean { return !(await b); }
+        async function numeric(x: number): Promise<number> { return 1 + await x; }
+        async function logical(b: boolean): Promise<boolean> { return !(await b); }
     ";
     let program = lower_source("async.ts", source).expect("async functions should lower");
     assert_eq!(program.functions.len(), 3);

@@ -1043,7 +1043,7 @@ fn lower_stmts_to_core(
             let else_branch = lower_stmts_to_core(else_branch, env)?;
             Ok(CoreExpr::If(Box::new(cond), Box::new(then_branch), Box::new(else_branch)))
         }
-        Stmt::Return(Some(expression)) => {
+        Stmt::Return(Some(expression), _) => {
             if stmts.len() != 1 {
                 return Err(CoreError::Unsupported(
                     "statements after return are not supported in the core subset".to_owned(),
@@ -1051,7 +1051,7 @@ fn lower_stmts_to_core(
             }
             lower_expr_to_core(expression)
         }
-        Stmt::Return(None) => {
+        Stmt::Return(None, _) => {
             Err(CoreError::Unsupported("core subset requires a return value".to_owned()))
         }
         Stmt::Block(block) => {
@@ -1068,8 +1068,8 @@ fn lower_stmts_to_core(
         | Stmt::ForOfVar { .. }
         | Stmt::Throw(_)
         | Stmt::Try { .. }
-        | Stmt::Assert(_)
-        | Stmt::Assume(_)
+        | Stmt::Assert(..)
+        | Stmt::Assume(..)
         | Stmt::Expr(_)
         | Stmt::Break
         | Stmt::Continue => {
@@ -1144,7 +1144,7 @@ fn lower_num_to_core(expression: &NumExpr) -> Result<CoreExpr, CoreError> {
             Box::new(lower_num_to_core(right)?),
         )),
         NumExpr::Neg(value) => Ok(CoreExpr::Neg(Box::new(lower_num_to_core(value)?))),
-        NumExpr::Div(_, _) => {
+        NumExpr::Div { .. } => {
             Err(CoreError::Unsupported("division is not in the core subset".to_owned()))
         }
         NumExpr::Call { .. } => {

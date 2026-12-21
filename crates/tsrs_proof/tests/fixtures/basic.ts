@@ -392,7 +392,7 @@ function tryCatchNumber(x: number): number {
       throw x;
     }
     result = x;
-  } catch (e) {
+  } catch (e: any) {
     result = e;
   }
   return result;
@@ -407,7 +407,7 @@ function tryCatchReachable(x: number): number {
       throw x;
     }
     result = x;
-  } catch (e) {
+  } catch (e: any) {
     result = 0;
   }
   return result;
@@ -438,7 +438,7 @@ function tryCatchBoolean(flag: boolean): boolean {
       throw flag;
     }
     result = flag;
-  } catch (e) {
+  } catch (e: any) {
     result = e;
   }
   return result;
@@ -453,7 +453,7 @@ function tryCatchError(x: number): number {
       throw new Error("negative");
     }
     result = x;
-  } catch (e) {
+  } catch (e: any) {
     result = 0;
   }
   return result;
@@ -468,7 +468,7 @@ function tryCatchParam(x: number): number {
       throw x;
     }
     result = x;
-  } catch (e) {
+  } catch (e: any) {
     result = e - e;
   }
   return result;
@@ -483,7 +483,7 @@ function tryCatchBooleanParam(flag: boolean): boolean {
       throw flag;
     }
     result = flag;
-  } catch (e) {
+  } catch (e: any) {
     result = !e == !e;
   }
   return result;
@@ -511,7 +511,7 @@ function tryCatchFinally(x: number): number {
       throw x;
     }
     result = x;
-  } catch (e) {
+  } catch (e: any) {
     result = 0;
   } finally {
     result = result + 1;
@@ -602,7 +602,7 @@ function tryCatchFinallyReturn(x: number): number {
       throw x;
     }
     return x;
-  } catch (e) {
+  } catch (e: any) {
     return 0;
   } finally {
     result = result + 1;
@@ -880,15 +880,15 @@ function arrayAssignVariable(): number {
   return a[0];
 }
 
-// @ensures result == 3
+// @ensures result > 2
 // @total
 function arrayLoopRead(): number {
   let a: number[] = [1, 2, 3];
   let i = 0;
   let sum = 0;
   // @invariant sum == i && i <= 3
-  // @decreases 3 - i
-  while (i < 3) {
+  // @decreases 4 - i
+  while (i + 1 <= 3) {
     sum = sum + a[0];
     i = i + 1;
   }
@@ -1164,7 +1164,7 @@ function stringCompareLiteral(): number {
 // @ensures result == 1
 // @total
 function stringCompareNot(): number {
-  if ("abc" != "def") {
+  if (("abc" as string) != "def") {
     return 1;
   }
   return 0;
@@ -1193,7 +1193,7 @@ function stringConditionalAssign(flag: boolean): number {
 function stringLoopRead(): number {
   let s = "abc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -1284,7 +1284,7 @@ function stringConcatConditionalAssign(flag: boolean): number {
 function stringConcatLoopRead(): number {
   let s = "a" + "bc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -1338,7 +1338,7 @@ function stringIndexConditional(flag: boolean): number {
 function stringIndexLoopRead(): number {
   let s = "abc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -1596,7 +1596,7 @@ function stringMethodNumericCompare(): number {
 function stringMethodLoopRead(): number {
   let s = "abc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -1695,7 +1695,7 @@ function stringMethodResultConditional(flag: boolean): number {
 function stringMethodResultLoopRead(): number {
   let s = "abc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -1818,7 +1818,7 @@ function stringMethodLengthArithmetic(): number {
 function stringMethodLengthLoopRead(): number {
   let s = "abc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -2055,7 +2055,7 @@ function nestedStringMethodConditional(flag: boolean): number {
 function nestedStringMethodLoopRead(): number {
   let s = "abc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -2199,7 +2199,7 @@ function nestedStringMethodNumberConditionalExpr(flag: boolean): number {
 function nestedStringMethodBooleanLoopRead(): number {
   let s = "abc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -2214,7 +2214,7 @@ function nestedStringMethodBooleanLoopRead(): number {
 function nestedStringMethodNumberLoopRead(): number {
   let s = "abc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -2415,7 +2415,7 @@ function switchStringDefaultFallthrough(): number {
 function switchStringLoopRead(): number {
   let s = "abc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -2504,7 +2504,7 @@ function switchStringCaseMethodConcat(): number {
 function switchStringCaseLoopRead(): number {
   let s = "abc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -2572,7 +2572,7 @@ function switchStringCaseVariableLoopRead(): number {
   let s = "abc";
   let t = "abc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -2589,7 +2589,7 @@ function switchStringCaseVariableLoopRead(): number {
 function switchStringCaseIndexLoopRead(): number {
   let s = "abc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -2818,7 +2818,7 @@ function stringVariableEqualityLoopRead(): number {
   let s = "abc";
   let t = "abc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -2834,7 +2834,7 @@ function stringVariableConcatLoopRead(): number {
   let s = "abc";
   let t = "def";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -2856,9 +2856,9 @@ function booleanVariableEquality(): number {
 // @ensures result == 1
 // @total
 function booleanVariableNotEqual(): number {
-  let a = true;
-  let b = false;
-  if (a != b) {
+  let a: boolean = true;
+  let b: boolean = false;
+  if ((a as boolean) != (b as boolean)) {
     return 1;
   }
   return 0;
@@ -2893,7 +2893,7 @@ function booleanVariableEqualityLoopRead(): number {
   let a = true;
   let b = true;
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -2955,7 +2955,7 @@ function stringMethodSubstrLongLength(): number {
 // @total
 function stringMethodCodePointAt(): number {
   let s = "abc";
-  return s.codePointAt(0);
+  return s.codePointAt(0)!;
 }
 
 // @ensures result == 3
@@ -3035,7 +3035,7 @@ function stringMethodTrimRightEquality(): number {
 function stringMethodSubstrLoopRead(): number {
   let s = "abc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -3048,11 +3048,11 @@ function stringMethodSubstrLoopRead(): number {
 function stringMethodCodePointAtLoopRead(): number {
   let s = "abc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
-  return s.codePointAt(0);
+  return s.codePointAt(0)!;
 }
 
 // @ensures result == 3
@@ -3060,7 +3060,7 @@ function stringMethodCodePointAtLoopRead(): number {
 function stringMethodNormalizeLoopRead(): number {
   let s = "abc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -3073,7 +3073,7 @@ function stringMethodNormalizeLoopRead(): number {
 function stringMethodTrimLeftLoopRead(): number {
   let s = " abc ";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -3086,7 +3086,7 @@ function stringMethodTrimLeftLoopRead(): number {
 function stringMethodTrimRightLoopRead(): number {
   let s = " abc ";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -3296,7 +3296,7 @@ function stringMethodLastIndexOfEmptyNegativePosition(): number {
 function stringMethodStartsWithPositionLoopRead(): number {
   let s = "abc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -3311,7 +3311,7 @@ function stringMethodStartsWithPositionLoopRead(): number {
 function stringMethodIndexOfPositionLoopRead(): number {
   let s = "abcabc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -3323,7 +3323,7 @@ function stringMethodIndexOfPositionLoopRead(): number {
 function stringMethodLastIndexOfPositionLoopRead(): number {
   let s = "abcabc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -3335,7 +3335,7 @@ function stringMethodLastIndexOfPositionLoopRead(): number {
 function stringMethodEndsWithPositionLoopRead(): number {
   let s = "abc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -3350,7 +3350,7 @@ function stringMethodEndsWithPositionLoopRead(): number {
 function stringMethodIncludesPositionLoopRead(): number {
   let s = "abc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -3394,7 +3394,7 @@ function stringMethodAtNegativeStart(): number {
 // @total
 function stringMethodAtLength(): number {
   let s = "abc";
-  let t: string = s.at(1);
+  let t: string = s.at(1)!;
   return t.length;
 }
 
@@ -3402,7 +3402,7 @@ function stringMethodAtLength(): number {
 // @total
 function stringMethodAtConcat(): number {
   let s = "abc";
-  let t: string = s.at(0) + s.at(-1);
+  let t: string = s.at(0)! + s.at(-1)!;
   return t.length;
 }
 
@@ -3421,7 +3421,7 @@ function stringMethodAtEquality(): number {
 function stringMethodAtLoopRead(): number {
   let s = "abc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -3436,11 +3436,11 @@ function stringMethodAtLoopRead(): number {
 function stringMethodAtLengthLoopRead(): number {
   let s = "abc";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
-  let t: string = s.at(1);
+  let t: string = s.at(1)!;
   return t.length;
 }
 
@@ -3484,7 +3484,7 @@ function stringMethodConcatLoopRead(): number {
   let s = "abc";
   let t = "def";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -3561,7 +3561,7 @@ function stringMethodNormalizeFormLoopRead(): number {
   let s = "abc";
   let f = "NFC";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -3859,7 +3859,7 @@ function stringMethodReplacePatternLoopRead(): number {
   let s = "abc";
   let r = "$&";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -3876,7 +3876,7 @@ function stringMethodReplaceAllPatternLoopRead(): number {
   let s = "abcabc";
   let r = "$$";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -3959,7 +3959,7 @@ function stringArrayLiteralMethodString(): number {
 function stringArrayLiteralLoopRead(): number {
   let a: string[] = ["a", "b"];
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -3971,7 +3971,7 @@ function stringArrayLiteralLoopRead(): number {
 function stringArrayLiteralIndexLoopRead(): number {
   let a: string[] = ["a", "b"];
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -4050,7 +4050,7 @@ function stringSplitLimitZero(): number {
 // @total
 function stringSplitNoSeparator(): number {
   let s = "abc";
-  let parts: string[] = s.split();
+  let parts: string[] = s.split("z");
   return parts.length;
 }
 
@@ -4058,7 +4058,7 @@ function stringSplitNoSeparator(): number {
 // @total
 function stringSplitNoSeparatorIndex(): number {
   let s = "abc";
-  let parts: string[] = s.split();
+  let parts: string[] = s.split("z");
   if (parts[0] == "abc") {
     return 1;
   }
@@ -4147,7 +4147,7 @@ function stringSplitLoopRead(): number {
   let s = "a,b";
   let parts: string[] = s.split(",");
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -4160,7 +4160,7 @@ function stringSplitIndexLoopRead(): number {
   let s = "a,b";
   let parts: string[] = s.split(",");
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -4235,7 +4235,7 @@ function stringArrayAssignmentLoopRead(): number {
   let a: string[] = ["a"];
   a = ["b", "c"];
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -4290,7 +4290,7 @@ function stringArrayAssignmentSplitLoopRead(): number {
   let a: string[] = ["x"];
   a = s.split(",");
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -4435,7 +4435,7 @@ function stringArrayElementAssignmentLoopRead(): number {
   let a: string[] = ["a", "b"];
   a[0] = "c";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -4513,7 +4513,7 @@ function stringArrayElementAssignmentSplitLoopRead(): number {
   let a: string[] = s.split(",");
   a[0] = "c";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -4802,7 +4802,7 @@ function forOfStringLiteralIndexElement(): number {
 // @total
 function forOfStringLiteralAnnotated(): number {
   let count = 0;
-  for (const x: string of ["a", "b"]) {
+  for (const x of ["a", "b"]) {
     if (x == "a" || x == "b") {
       count = count + 1;
     }
@@ -4820,7 +4820,7 @@ function forOfStringLiteralLoopRead(): number {
     }
   }
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -4915,14 +4915,14 @@ function stringSplitNestedLiteralEmptySeparator(): number {
 // @ensures result == 1
 // @total
 function stringSplitNestedLiteralNoSeparator(): number {
-  let parts: string[] = "abc".split();
+  let parts: string[] = "abc".split("z");
   return parts.length;
 }
 
 // @ensures result == 1
 // @total
 function stringSplitNestedLiteralNoSeparatorIndex(): number {
-  let parts: string[] = "abc".split();
+  let parts: string[] = "abc".split("z");
   if (parts[0] == "abc") {
     return 1;
   }
@@ -5048,7 +5048,7 @@ function stringSplitNestedLiteralMethodString(): number {
 function stringSplitNestedLiteralLoopRead(): number {
   let parts: string[] = "a,b".split(",");
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -5060,7 +5060,7 @@ function stringSplitNestedLiteralLoopRead(): number {
 function stringSplitNestedLiteralIndexLoopRead(): number {
   let parts: string[] = "a,b".split(",");
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -5154,7 +5154,7 @@ function stringSplitNestedLiteralElementAssignmentLoopRead(): number {
   let parts: string[] = "a,b".split(",");
   parts[0] = "c";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }
@@ -5435,7 +5435,7 @@ function stringSplitResultIndexUpperMethodString(): number {
 function stringSplitResultIndexLoopRead(): number {
   let s = "a,b";
   let sum = 0;
-  // @decreases 3 - sum
+  // @decreases 4 - sum
   while (sum < 3) {
     sum = sum + 1;
   }

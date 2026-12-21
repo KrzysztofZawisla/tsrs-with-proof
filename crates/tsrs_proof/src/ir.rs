@@ -3,10 +3,21 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::kernel::{Formula, Lin, Rat};
 
+/// A byte range in the source file with its one-based line and UTF-16 column.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSpan {
+    pub start: u32,
+    pub end: u32,
+    pub line: u32,
+    pub column: u32,
+}
+
 /// A type in the verified subset.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Type {
     Number,
     Boolean,
@@ -28,14 +39,14 @@ impl Type {
 
 /// A syntactically fixed operand (a local name or literal index). Awaiting
 /// it does not make the access dynamic, but the emitter must retain each await.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StaticOperand<T> {
     pub value: T,
     pub awaits: usize,
 }
 
 /// A numeric expression.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NumExpr {
     Await(Box<NumExpr>),
     Const(i128),
@@ -43,9 +54,9 @@ pub enum NumExpr {
     Add(Box<NumExpr>, Box<NumExpr>),
     Sub(Box<NumExpr>, Box<NumExpr>),
     Mul(Box<NumExpr>, Box<NumExpr>),
-    Div(Box<NumExpr>, Box<NumExpr>),
+    Div { left: Box<NumExpr>, right: Box<NumExpr>, span: SourceSpan },
     Neg(Box<NumExpr>),
-    Call { name: String, args: Vec<Expr> },
+    Call { name: String, args: Vec<Expr>, span: SourceSpan },
     Index { name: StaticOperand<String>, index: StaticOperand<usize> },
     Length { name: StaticOperand<String> },
     StringLength(Box<StringExpr>),
@@ -70,7 +81,11 @@ impl NumExpr {
 
     #[expect(clippy::should_implement_trait, reason = "IR constructor, not operator overloading")]
     pub fn div(left: NumExpr, right: NumExpr) -> NumExpr {
-        NumExpr::Div(Box::new(left), Box::new(right))
+        NumExpr::div_at(left, right, SourceSpan::default())
+    }
+
+    pub fn div_at(left: NumExpr, right: NumExpr, span: SourceSpan) -> NumExpr {
+        NumExpr::Div { left: Box::new(left), right: Box::new(right), span }
     }
 
     #[expect(clippy::should_implement_trait, reason = "IR constructor, not operator overloading")]
@@ -87,9 +102,11 @@ impl NumExpr {
             NumExpr::Add(left, right) => NumExpr::add(left.subst(values), right.subst(values)),
             NumExpr::Sub(left, right) => NumExpr::sub(left.subst(values), right.subst(values)),
             NumExpr::Mul(left, right) => NumExpr::mul(left.subst(values), right.subst(values)),
-            NumExpr::Div(left, right) => NumExpr::div(left.subst(values), right.subst(values)),
+            NumExpr::Div { left, right, span } => {
+                NumExpr::div_at(left.subst(values), right.subst(values), *span)
+            }
             NumExpr::Neg(value) => NumExpr::neg(value.subst(values)),
-            NumExpr::Call { name, args } => NumExpr::Call {
+            NumExpr::Call { name, args, span } => NumExpr::Call {
                 name: name.clone(),
                 args: args
                     .iter()
@@ -98,6 +115,7 @@ impl NumExpr {
                         other => other.clone(),
                     })
                     .collect(),
+                span: *span,
             },
             NumExpr::Index { name, index } => NumExpr::Index { name: name.clone(), index: *index },
             NumExpr::Length { name } => NumExpr::Length { name: name.clone() },
@@ -137,7 +155,7 @@ impl NumExpr {
                     Err("non-linear multiplication is not supported".to_owned())
                 }
             }
-            NumExpr::Div(left, right) => {
+            NumExpr::Div { left, right, .. } => {
                 let left = left.to_lin()?;
                 let right = right.to_lin()?;
                 let Some(constant) = right.constant_value() else {
@@ -170,7 +188,7 @@ impl NumExpr {
 }
 
 /// A comparison operator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CmpOp {
     Eq,
     Ne,
@@ -181,7 +199,7 @@ pub enum CmpOp {
 }
 
 /// A string expression.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StringExpr {
     Await(Box<StringExpr>),
     Const(String),
@@ -192,7 +210,7 @@ pub enum StringExpr {
     Method { object: Box<StringExpr>, method: String, args: Vec<Expr> },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BoolExpr {
     Await(Box<BoolExpr>),
     True,
@@ -206,7 +224,7 @@ pub enum BoolExpr {
     Compare(CmpOp, Box<NumExpr>, Box<NumExpr>),
     StringEq { left: StringExpr, right: StringExpr },
     StringMethod { object: Box<StringExpr>, method: String, args: Vec<Expr> },
-    Call { name: String, args: Vec<Expr> },
+    Call { name: String, args: Vec<Expr>, span: SourceSpan },
 }
 
 impl BoolExpr {
@@ -276,7 +294,7 @@ impl BoolExpr {
                 method: method.clone(),
                 args: args.clone(),
             },
-            BoolExpr::Call { name, args } => BoolExpr::Call {
+            BoolExpr::Call { name, args, span } => BoolExpr::Call {
                 name: name.clone(),
                 args: args
                     .iter()
@@ -286,6 +304,7 @@ impl BoolExpr {
                         other => other.clone(),
                     })
                     .collect(),
+                span: *span,
             },
         }
     }
@@ -367,18 +386,18 @@ impl BoolExpr {
 }
 
 /// An expression in the verified subset.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Expr {
     Await(Box<Expr>),
     Var(String),
     Num(NumExpr),
     Bool(BoolExpr),
-    Call { name: String, args: Vec<Expr> },
+    Call { name: String, args: Vec<Expr>, span: SourceSpan },
     Array(Vec<Expr>),
     StringArray(Vec<StringExpr>),
     String(String),
     StringConcat { left: StringExpr, right: StringExpr },
-    StringSplit { object: Box<StringExpr>, separator: Option<StringExpr>, limit: Option<NumExpr> },
+    StringSplit { object: Box<StringExpr>, separator: StringExpr, limit: Option<NumExpr> },
     StringArrayIndex { array: Box<Expr>, index: StaticOperand<usize> },
     Index { name: StaticOperand<String>, index: StaticOperand<usize> },
     StringValue(Box<StringExpr>),
@@ -406,9 +425,10 @@ impl Expr {
             }
             Expr::Num(value) => Expr::Num(value.subst(nums)),
             Expr::Bool(value) => Expr::Bool(value.subst(nums, bools)),
-            Expr::Call { name, args } => Expr::Call {
+            Expr::Call { name, args, span } => Expr::Call {
                 name: name.clone(),
                 args: args.iter().map(|arg| arg.subst(nums, bools)).collect(),
+                span: *span,
             },
             Expr::Array(elements) => {
                 Expr::Array(elements.iter().map(|element| element.subst(nums, bools)).collect())
@@ -435,7 +455,7 @@ impl Expr {
 }
 
 /// A statement in the verified subset.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Stmt {
     Let {
         name: String,
@@ -458,8 +478,15 @@ pub enum Stmt {
     },
     While {
         cond: BoolExpr,
-        invariant: Option<BoolExpr>,
-        decreases: Option<NumExpr>,
+        decreases: Option<Box<NumExpr>>,
+        span: SourceSpan,
+        invariant_spans: Vec<SourceSpan>,
+        invariant_clauses: Vec<(BoolExpr, SourceSpan)>,
+        decreases_span: Option<SourceSpan>,
+        /// Set for a lowered `do` loop: the flag is true only on the first
+        /// iteration, so verification checks that iteration from the actual
+        /// entry state and the rest from an arbitrary loop head.
+        first_var: Option<String>,
         body: Vec<Stmt>,
     },
     ForOfVar {
@@ -470,7 +497,7 @@ pub enum Stmt {
         skip: String,
         body: Vec<Stmt>,
     },
-    Return(Option<Expr>),
+    Return(Option<Expr>, SourceSpan),
     Throw(Expr),
     Try {
         try_block: Vec<Stmt>,
@@ -478,8 +505,8 @@ pub enum Stmt {
         catch_block: Option<Vec<Stmt>>,
         finally_block: Vec<Stmt>,
     },
-    Assert(BoolExpr),
-    Assume(BoolExpr),
+    Assert(BoolExpr, SourceSpan),
+    Assume(BoolExpr, SourceSpan),
     Expr(Expr),
     Break,
     Continue,
@@ -487,22 +514,26 @@ pub enum Stmt {
 }
 
 /// A function parameter.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Param {
     pub name: String,
     pub ty: Type,
 }
 
 /// A function in the verified subset.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Function {
     pub name: String,
+    pub exported: bool,
+    pub default: bool,
     /// The return type and contracts describe the value after awaiting.
     pub is_async: bool,
     pub params: Vec<Param>,
     pub return_type: Type,
     pub requires: Vec<BoolExpr>,
     pub ensures: Vec<BoolExpr>,
+    pub requires_spans: Vec<SourceSpan>,
+    pub ensures_spans: Vec<SourceSpan>,
     pub decreases: Option<NumExpr>,
     pub body: Vec<Stmt>,
     pub trusted: bool,
@@ -510,6 +541,7 @@ pub struct Function {
     pub total: bool,
     pub never_panics: bool,
     pub line: u32,
+    pub span: SourceSpan,
 }
 
 impl Function {
@@ -519,7 +551,7 @@ impl Function {
 }
 
 /// A parsed file in the verified subset.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Program {
     pub functions: Vec<Function>,
 }

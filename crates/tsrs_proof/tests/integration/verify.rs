@@ -1,6 +1,24 @@
+use tsrs_proof::ir::Stmt;
+use tsrs_proof::kernel::{Formula, Proof};
 use tsrs_proof::lower::lower_source;
-use tsrs_proof::vc::{FunctionStatus, Mode, verify_program};
-use tsrs_proof::verify::{format_report, verify_source};
+use tsrs_proof::vc::{
+    FunctionCertificate, FunctionStatus, Mode, ProgramCertificate, certificate_for_function,
+    certificates_from_json, certificates_to_json, replay_certificate, verify_program,
+};
+use tsrs_proof::verify::{
+    DiagnosticKind, format_report, proof_diagnostics, verify_source_diagnostics,
+};
+
+/// The proof-front-end tests exercise lowering and verification directly.
+/// Public `tsrs_proof::verify::verify_source` is checked by the normal compiler.
+fn verify_source(
+    file_name: &str,
+    source: &str,
+    mode: Mode,
+) -> Result<tsrs_proof::vc::ProgramReport, String> {
+    let program = lower_source(file_name, source)?;
+    Ok(verify_program(&program, mode))
+}
 
 const BASIC: &str = include_str!("../fixtures/basic.ts");
 const STRICT: &str = include_str!("../fixtures/strict.ts");
@@ -94,7 +112,7 @@ fn awaited_boolean_calls_work_in_switch_cases_and_equality() {
             }
         }
         // @ensures flag <=> result
-        async function echo(flag: boolean): boolean { return await flag; }
+        async function echo(flag: boolean): Promise<boolean> { return await flag; }
     ";
     let report = verify_source("async.ts", source, Mode::Strict).unwrap();
     assert_eq!(report.verified_count(), 2, "{}", format_report(&report));
@@ -118,7 +136,7 @@ fn await_preserves_array_and_split_types() {
 #[test]
 fn async_calls_respect_verification_modes() {
     let source = "
-        async function plain(): void { await 0; }
+        async function plain(): Promise<void> { await 0; }
         // @verified
         async function caller(): Promise<void> { await plain(); }
     ";
@@ -138,12 +156,13 @@ fn async_calls_respect_verification_modes() {
 fn awaited_trusted_contract_is_an_axiom() {
     let source = "
         // @trusted
+        // @total
         // @requires x >= 0
         // @ensures result == x + 1
         async function next(x: number): Promise<number> { return await (x + 1); }
         // @total
         // @ensures result == 2
-        async function caller(): number { return await next(1); }
+        async function caller(): Promise<number> { return await next(1); }
     ";
     let report = verify_source("async.ts", source, Mode::Strict).expect("trusted async call");
     assert_eq!(report.functions[0].status, FunctionStatus::Trusted);
@@ -157,13 +176,13 @@ fn awaited_trusted_contract_is_an_axiom() {
 fn awaited_calls_enforce_total_and_never_panics() {
     let source = "
         // @verified
-        async function partial(): number { return 1; }
+        async function partial(): Promise<number> { return 1; }
         // @verified
         // @total
-        async function total(): number { return await partial(); }
+        async function total(): Promise<number> { return await partial(); }
         // @verified
         // @never_panics
-        async function safe(): number { return await partial(); }
+        async function safe(): Promise<number> { return await partial(); }
     ";
     let report = verify_source("async.ts", source, Mode::Gradual).expect("partial async call");
     assert_eq!(report.failed_count(), 2);
@@ -177,9 +196,9 @@ fn awaited_calls_enforce_total_and_never_panics() {
 fn failed_async_postcondition_invalidates_awaiting_caller() {
     let source = "
         // @ensures result == 1
-        async function broken(): number { return await 0; }
+        async function broken(): Promise<number> { return await 0; }
         // @ensures result == 2
-        async function caller(): number { return (await broken()) + 1; }
+        async function caller(): Promise<number> { return (await broken()) + 1; }
     ";
     let report = verify_source("async.ts", source, Mode::Gradual).expect("broken async call");
     assert!(report.functions[0].obligations.iter().any(|o| o.name == "ensures" && !o.proved));
@@ -194,9 +213,9 @@ fn awaited_literal_elements_are_checked_before_a_loop_can_break() {
         let source = format!(
             "
             // @requires x > 0
-            async function positive(x: number): number {{ return x; }}
+            async function positive(x: number): Promise<number> {{ return x; }}
             // @verified
-            async function caller(): void {{
+            async function caller(): Promise<void> {{
                 {head} (const n of [1, await positive(0)]) {{ break; }}
             }}
         "
@@ -226,7 +245,7 @@ fn await_and_for_await_require_an_async_function_even_when_unchecked() {
 
 #[test]
 fn async_bindings_cannot_be_named_await() {
-    let source = "// @trusted\nasync function f(await: number): number { return 1; }";
+    let source = "// @trusted\nasync function f(await: number): Promise<number> { return 1; }";
     let error = lower_source("async.ts", source).expect_err("invalid async parameter");
     assert!(error.contains("await"), "{error}");
 }
@@ -246,12 +265,13 @@ fn async_calls_must_be_directly_awaited_even_in_unchecked_bodies() {
         "for await (const x of [f()]) {}",
     ] {
         let source = format!(
-            "// @trusted\nasync function caller(): number {{ {body} return 0; }}\nasync function f(): number {{ return 1; }}"
+            "// @trusted\nasync function caller(): Promise<number> {{ {body} return 0; }}\nasync function f(): Promise<number> {{ return 1; }}"
         );
         let error = verify_source("async.ts", &source, Mode::Off).expect_err(body);
         assert!(error.contains("call to async function f must be awaited"), "{body}: {error}");
     }
-    let source = "async function f(): number { return 1; } function sync(): number { return f(); }";
+    let source =
+        "async function f(): Promise<number> { return 1; } function sync(): number { return f(); }";
     let error = verify_source("async.ts", source, Mode::Gradual).expect_err(source);
     assert!(error.contains("call to async function f must be awaited"), "{error}");
 }
@@ -262,7 +282,7 @@ fn vc_rejects_an_unawaited_async_call_in_ir() {
         // @verified
         function f(): number { return 1; }
         // @verified
-        async function caller(): number { return await (f() + 1); }
+        async function caller(): Promise<number> { return await (f() + 1); }
     ";
     let mut program = lower_source("async.ts", source).expect("sync call under addition");
     program.functions[0].is_async = true;
@@ -279,9 +299,9 @@ fn vc_rejects_an_unawaited_async_call_in_ir() {
 fn promise_types_are_restricted_to_async_returns() {
     for source in [
         "function f(): Promise<number> { return 1; }",
-        "async function f(x: Promise<number>): number { return await x; }",
-        "async function f(): void { let x: Promise<boolean> = true; }",
-        "async function f(): void { try { throw 0; } catch (e: Promise<number>) {} }",
+        "async function f(x: Promise<number>): Promise<number> { return await x; }",
+        "async function f(): Promise<void> { let x: Promise<boolean> = true; }",
+        "async function f(): Promise<void> { try { throw 0; } catch (e: Promise<number>) {} }",
         "async function f(): Promise<Promise<number>> { return 1; }",
         "async function f(): Promise { return 1; }",
         "async function f(): Promise<number, boolean> { return 1; }",
@@ -292,13 +312,11 @@ fn promise_types_are_restricted_to_async_returns() {
 }
 
 #[test]
-fn generators_and_async_string_or_array_returns_are_rejected() {
+fn generators_and_async_array_returns_are_rejected() {
     for (source, expected) in [
         ("function* f(): void {}", "generator"),
         ("async function* f(): Promise<void> {}", "generator"),
-        ("async function f(): string { return 'a'; }", "string"),
-        ("async function f(): Promise<string> { return 'a'; }", "string"),
-        ("async function f(): number[] { return [1]; }", "array"),
+        ("async function f(): Promise<number[]> { return [1]; }", "array"),
         ("async function f(): Promise<string[]> { return ['a']; }", "array"),
     ] {
         let error = verify_source("async.ts", source, Mode::Gradual).expect_err(source);
@@ -310,14 +328,14 @@ fn generators_and_async_string_or_array_returns_are_rejected() {
 fn for_await_rejects_loop_annotations_and_iterable_element_assignment() {
     for annotation in ["@invariant true", "@decreases 1"] {
         let source = format!(
-            "async function f(): void {{\n// {annotation}\nfor await (const x of [1]) {{}}\n}}"
+            "async function f(): Promise<void> {{\n// {annotation}\nfor await (const x of [1]) {{}}\n}}"
         );
         let error = verify_source("async.ts", &source, Mode::Gradual).expect_err(annotation);
         assert!(error.contains("loop annotations"), "{error}");
     }
     for (array, target) in [("[1]", "a[0]"), ("['a']", "a[0]"), ("[1]", "(await a)[await 0]")] {
         let source = format!(
-            "async function f(): void {{ let a = {array}; for await (const x of a) {{ {target} = await x; }} }}"
+            "async function f(): Promise<void> {{ let a = {array}; for await (const x of a) {{ {target} = await x; }} }}"
         );
         let error = verify_source("async.ts", &source, Mode::Gradual).expect_err(array);
         assert!(error.contains("assignment to an element of a"), "{error}");
@@ -326,7 +344,7 @@ fn for_await_rejects_loop_annotations_and_iterable_element_assignment() {
 
 #[test]
 fn await_does_not_make_an_index_dynamic() {
-    let source = "async function f(i: number): number { let a = [1]; return a[await i]; }";
+    let source = "async function f(i: number): Promise<number> { let a = [1]; return a[await i]; }";
     let error = lower_source("async.ts", source).expect_err("index must stay literal");
     assert!(error.contains("array index must be a numeric literal"), "{error}");
 }
@@ -501,16 +519,9 @@ fn try_without_catch_is_rejected() {
 #[test]
 fn catch_parameter_shadowing_is_rejected() {
     let source = "// @verified\nfunction f(x: number): number { let e = 0; try { throw x; } catch (e) { return e; } }\n";
-    let report = verify_source("try.ts", source, Mode::Gradual).expect("program should lower");
-    let function = &report.functions[0];
-    assert!(
-        function
-            .errors
-            .iter()
-            .any(|error| error.contains("catch parameter e shadows an existing variable")),
-        "{:?}",
-        function.errors
-    );
+    let error = verify_source("try.ts", source, Mode::Gradual)
+        .expect_err("catch parameter shadowing should be rejected during lowering");
+    assert!(error.contains("catch parameter e shadows an existing variable"), "{error}");
 }
 
 #[test]
@@ -992,7 +1003,7 @@ fn for_of_boolean_variable_is_rejected() {
     let source = "// @verified\nfunction f(): number { let sum = 0; for (const x: boolean of [1, 2]) { sum = sum + x; } return sum; }\n";
     let error = verify_source("forof.ts", source, Mode::Gradual)
         .expect_err("for-of boolean variable should be rejected");
-    assert!(error.contains("for-of loop variable must be a number"), "{error}");
+    assert!(error.contains("for-of loop variable must not have a type annotation"), "{error}");
 }
 
 #[test]
@@ -1033,25 +1044,50 @@ fn for_of_without_declaration_is_rejected() {
 
 #[test]
 fn for_await_of_array_literal_verifies() {
-    let source = "// @ensures result == 3\nasync function f(): number { let sum = 0; for await (const x of [1, 2]) { sum = sum + x; } return sum; }\n";
+    let source = "// @ensures result == 3\nasync function f(): Promise<number> { let sum = 0; for await (const x of [1, 2]) { sum = sum + x; } return sum; }\n";
     let report = verify_source("forof.ts", source, Mode::Gradual).expect("array literal");
     assert_eq!(report.verified_count(), 1, "{}", format_report(&report));
 }
 
 #[test]
-fn string_parameter_is_rejected() {
+fn string_parameter_operations_are_rejected_but_pass_through_verifies() {
     let source = "// @verified\nfunction f(s: string): number { return s.length; }\n";
-    let error = verify_source("string.ts", source, Mode::Gradual)
-        .expect_err("string parameter should be rejected");
-    assert!(error.contains("string parameters are not supported in f"), "{error}");
+    let report = verify_source("string.ts", source, Mode::Gradual).expect("program should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+    assert!(
+        report.functions[0]
+            .errors
+            .iter()
+            .any(|error| error.contains("string parameter s is symbolic")),
+        "{:?}",
+        report.functions[0].errors
+    );
+    let equality = "// @verified\nfunction f(s: string): boolean { return s == \"a\"; }\n";
+    let report = verify_source("string.ts", equality, Mode::Gradual).expect("program should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+    let pass_through = "// @verified\nfunction id(s: string): string { return s; }\n// @verified\nfunction caller(): number { let s = id(\"a\"); let t = id(s); return 1; }\n";
+    let report = verify_source("string.ts", pass_through, Mode::Gradual)
+        .expect("pass-through source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+    assert_eq!(report.verified_count(), 2);
 }
 
 #[test]
-fn string_return_is_rejected() {
-    let source = "// @verified\nfunction f(): string { return \"abc\"; }\n";
+fn string_returns_and_async_string_promises_verify() {
+    let source = "// @verified\nfunction f(): string { return \"abc\"; }\n// @verified\nfunction g(s: string): string { return s; }\n// @verified\nasync function h(s: string): Promise<string> { return s; }\n";
+    let report =
+        verify_source("string.ts", source, Mode::Gradual).expect("string source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+    assert_eq!(report.verified_count(), 3);
+}
+
+#[test]
+fn string_parameters_cannot_be_used_in_contracts() {
+    let source =
+        "// @verified\n// @ensures result == old(s)\nfunction f(s: string): string { return s; }\n";
     let error = verify_source("string.ts", source, Mode::Gradual)
-        .expect_err("string return should be rejected");
-    assert!(error.contains("string return types are not supported in f"), "{error}");
+        .expect_err("string contracts should be rejected");
+    assert!(error.contains("wrong type"), "{error}");
 }
 
 #[test]
@@ -3343,7 +3379,7 @@ fn string_method_normalize_form_number_method_is_reported() {
 
 #[test]
 fn string_method_normalize_form_loop_read_invalid_is_reported() {
-    let source = "// @verified\nfunction f(): number { let s = \"abc\"; let form = \"XYZ\"; let sum = 0; // @decreases 3 - sum\n while (sum < 3) { sum = sum + 1; } let t: string = s.normalize(form); return 0; }\n";
+    let source = "// @verified\nfunction f(): number { let s = \"abc\"; let form = \"XYZ\"; let sum = 0; // @decreases 4 - sum\n while (sum < 3) { sum = sum + 1; } let t: string = s.normalize(form); return 0; }\n";
     let report = verify_source("string.ts", source, Mode::Gradual).expect("program should lower");
     let function = &report.functions[0];
     assert!(
@@ -3924,7 +3960,7 @@ fn string_split_arity_is_checked() {
         function
             .errors
             .iter()
-            .any(|error| error.contains("string method split expects 0 to 2 arguments")),
+            .any(|error| error.contains("string method split expects 1 to 2 arguments")),
         "{:?}",
         function.errors
     );
@@ -4746,7 +4782,7 @@ fn for_of_string_variable_number_annotation_is_rejected() {
     let source = "// @verified\nfunction f(): number { let count = 0; for (const x: number of [\"a\", \"b\"]) { count = count + 1; } return count; }\n";
     let error = verify_source("forof.ts", source, Mode::Gradual)
         .expect_err("number annotation on string for-of should be rejected");
-    assert!(error.contains("for-of loop variable must be a string"), "{error}");
+    assert!(error.contains("for-of loop variable must not have a type annotation"), "{error}");
 }
 
 #[test]
@@ -4754,7 +4790,7 @@ fn for_of_number_variable_string_annotation_is_rejected() {
     let source = "// @verified\nfunction f(): number { let count = 0; for (const x: string of [1, 2]) { count = count + 1; } return count; }\n";
     let error = verify_source("forof.ts", source, Mode::Gradual)
         .expect_err("string annotation on number for-of should be rejected");
-    assert!(error.contains("for-of loop variable must be a number"), "{error}");
+    assert!(error.contains("for-of loop variable must not have a type annotation"), "{error}");
 }
 
 #[test]
@@ -4762,7 +4798,7 @@ fn for_of_string_boolean_variable_is_rejected() {
     let source = "// @verified\nfunction f(): number { let count = 0; for (const x: boolean of [\"a\", \"b\"]) { count = count + 1; } return count; }\n";
     let error = verify_source("forof.ts", source, Mode::Gradual)
         .expect_err("boolean annotation on string for-of should be rejected");
-    assert!(error.contains("for-of loop variable must be a string"), "{error}");
+    assert!(error.contains("for-of loop variable must not have a type annotation"), "{error}");
 }
 
 #[test]
@@ -4818,7 +4854,7 @@ fn for_of_string_without_declaration_is_rejected() {
 
 #[test]
 fn for_await_of_string_array_literal_verifies() {
-    let source = "// @ensures result == 1\nasync function f(): number { for await (const x of [\"a\"]) { return x.length; } return 0; }\n";
+    let source = "// @ensures result == 1\nasync function f(): Promise<number> { for await (const x of [\"a\"]) { return x.length; } return 0; }\n";
     let report = verify_source("forof.ts", source, Mode::Gradual).expect("string array literal");
     assert_eq!(report.verified_count(), 1, "{}", format_report(&report));
 }
@@ -5133,7 +5169,7 @@ fn string_split_nested_literal_arity_is_checked() {
     let source = "// @verified\nfunction f(): number { let parts: string[] = \"a,b\".split(\",\", 2, 3); return 0; }\n";
     let error = verify_source("string.ts", source, Mode::Gradual)
         .expect_err("nested split arity should be checked");
-    assert!(error.contains("string method split expects 0 to 2 arguments"), "{error}");
+    assert!(error.contains("string method split expects 1 to 2 arguments"), "{error}");
 }
 
 #[test]
@@ -5843,7 +5879,7 @@ fn for_of_string_array_variable_type_annotation_is_rejected() {
     let source = "// @verified\nfunction f(): number { let a: string[] = [\"a\"]; for (const x: number of a) { } return 0; }\n";
     let error = verify_source("forof.ts", source, Mode::Gradual)
         .expect_err("number annotation on string array for-of should be rejected");
-    assert!(error.contains("for-of loop variable must be a string"), "{error}");
+    assert!(error.contains("for-of loop variable must not have a type annotation"), "{error}");
 }
 
 #[test]
@@ -5851,7 +5887,7 @@ fn for_of_string_variable_type_annotation_is_rejected() {
     let source = "// @verified\nfunction f(): number { let s = \"abc\"; for (const c: number of s) { } return 0; }\n";
     let error = verify_source("forof.ts", source, Mode::Gradual)
         .expect_err("number annotation on string for-of should be rejected");
-    assert!(error.contains("for-of loop variable must be a string"), "{error}");
+    assert!(error.contains("for-of loop variable must not have a type annotation"), "{error}");
 }
 
 #[test]
@@ -5859,7 +5895,7 @@ fn for_of_array_variable_type_annotation_is_rejected() {
     let source = "// @verified\nfunction f(): number { let a: number[] = [1]; for (const x: string of a) { } return 0; }\n";
     let error = verify_source("forof.ts", source, Mode::Gradual)
         .expect_err("string annotation on number array for-of should be rejected");
-    assert!(error.contains("for-of loop variable must be a number"), "{error}");
+    assert!(error.contains("for-of loop variable must not have a type annotation"), "{error}");
 }
 
 #[test]
@@ -5868,7 +5904,7 @@ fn for_of_string_literal_type_annotation_is_rejected() {
         "// @verified\nfunction f(): number { for (const c: number of \"abc\") { } return 0; }\n";
     let error = verify_source("forof.ts", source, Mode::Gradual)
         .expect_err("number annotation on string literal for-of should be rejected");
-    assert!(error.contains("for-of loop variable must be a string"), "{error}");
+    assert!(error.contains("for-of loop variable must not have a type annotation"), "{error}");
 }
 
 #[test]
@@ -5936,21 +5972,21 @@ fn for_of_string_array_variable_loop_annotations_are_rejected() {
 
 #[test]
 fn for_await_of_array_variable_verifies() {
-    let source = "// @ensures result == 1\nasync function f(): number { let a: number[] = [1]; for await (const x of a) { return x; } return 0; }\n";
+    let source = "// @ensures result == 1\nasync function f(): Promise<number> { let a: number[] = [1]; for await (const x of a) { return x; } return 0; }\n";
     let report = verify_source("forof.ts", source, Mode::Gradual).expect("array variable");
     assert_eq!(report.verified_count(), 1, "{}", format_report(&report));
 }
 
 #[test]
 fn for_await_of_string_variable_verifies() {
-    let source = "// @ensures result == 3\nasync function f(): number { let s = \"abc\"; let n = 0; for await (const c of s) { n += c.length; } return n; }\n";
+    let source = "// @ensures result == 3\nasync function f(): Promise<number> { let s = \"abc\"; let n = 0; for await (const c of s) { n += c.length; } return n; }\n";
     let report = verify_source("forof.ts", source, Mode::Gradual).expect("string variable");
     assert_eq!(report.verified_count(), 1, "{}", format_report(&report));
 }
 
 #[test]
 fn for_await_of_string_array_variable_verifies() {
-    let source = "// @ensures result\nasync function f(): boolean { let a: string[] = [\"a\"]; for await (const x of a) { return x == \"a\"; } return false; }\n";
+    let source = "// @ensures result\nasync function f(): Promise<boolean> { let a: string[] = [\"a\"]; for await (const x of a) { return x == \"a\"; } return false; }\n";
     let report = verify_source("forof.ts", source, Mode::Gradual).expect("string array variable");
     assert_eq!(report.verified_count(), 1, "{}", format_report(&report));
 }
@@ -6121,4 +6157,1245 @@ fn for_of_inferred_string_variable_verifies() {
         .expect("for-of over an inferred string variable should lower");
     assert!(!report.has_failures(), "{:?}", report.functions[0].errors);
     assert_eq!(report.functions[0].status, FunctionStatus::Verified);
+}
+
+#[test]
+fn direct_recursion_is_rejected() {
+    let source = "// @ensures result == 0\nfunction f(x: number): number { return f(x); }\n";
+    let report = verify_source("recursive.ts", source, Mode::Gradual)
+        .expect("recursive source should lower");
+    assert_eq!(report.failed_count(), 1);
+    assert!(
+        report.functions[0]
+            .errors
+            .iter()
+            .any(|error| error.contains("recursive function f is not supported")),
+        "{:?}",
+        report.functions[0].errors
+    );
+}
+
+#[test]
+fn mutual_recursion_is_rejected() {
+    let source = "// @verified\n// @total\nfunction f(): number { return g(); }\n// @verified\n// @total\nfunction g(): number { return f(); }\n";
+    let report = verify_source("recursive.ts", source, Mode::Gradual)
+        .expect("mutually recursive source should lower");
+    assert_eq!(report.failed_count(), 2);
+    for function in &report.functions {
+        assert!(
+            function.errors.iter().any(|error| error.contains("recursive function")),
+            "{}: {:?}",
+            function.name,
+            function.errors
+        );
+    }
+}
+
+#[test]
+fn trusted_recursive_function_is_still_trusted() {
+    let source =
+        "// @trusted\n// @ensures result == 0\nfunction f(x: number): number { return f(x); }\n";
+    let report = verify_source("recursive.ts", source, Mode::Gradual)
+        .expect("trusted recursive source should lower");
+    assert_eq!(report.trusted_count(), 1);
+    assert_eq!(report.functions[0].status, FunctionStatus::Trusted);
+}
+
+#[test]
+fn total_measure_must_decrease_by_at_least_one() {
+    let source = "// @verified\n// @total\nfunction f(): number {\n  let i = 1;\n  // @invariant true\n  // @decreases i\n  while (i > 0) { i = i / 2; }\n  return i;\n}\n";
+    let report =
+        verify_source("measure.ts", source, Mode::Gradual).expect("measure source should lower");
+    assert_eq!(report.failed_count(), 1);
+    assert!(
+        report.functions[0].errors.iter().any(|error| error.contains("loop-decreases")),
+        "{:?}",
+        report.functions[0].errors
+    );
+}
+
+#[test]
+fn total_measure_must_stay_nonnegative_after_iteration() {
+    let source = "// @verified\n// @total\nfunction f(): number {\n  let i = 0;\n  // @invariant true\n  // @decreases -i\n  while (true) { i = i + 1; }\n  return i;\n}\n";
+    let report =
+        verify_source("measure.ts", source, Mode::Gradual).expect("measure source should lower");
+    assert_eq!(report.failed_count(), 1);
+    assert!(
+        report.functions[0]
+            .errors
+            .iter()
+            .any(|error| error.contains("loop-measure-nonnegative-after")),
+        "{:?}",
+        report.functions[0].errors
+    );
+}
+
+#[test]
+fn total_integer_measure_still_verifies() {
+    let source = "// @verified\n// @total\n// @ensures result == 3\nfunction f(): number {\n  let i = 0;\n  // @invariant i == 0 || i == 1 || i == 2 || i == 3\n  // @decreases 4 - i\n  while (i < 3) { i = i + 1; }\n  return i;\n}\n";
+    let report =
+        verify_source("measure.ts", source, Mode::Gradual).expect("measure source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions[0].errors);
+    assert_eq!(report.functions[0].status, FunctionStatus::Verified);
+}
+
+#[test]
+fn constant_fraction_division_does_not_truncate() {
+    let source = "// @verified\n// @ensures result * 2 == 1\nfunction half(): number { let x = 1 / 2; return x; }\n";
+    let report =
+        verify_source("measure.ts", source, Mode::Gradual).expect("fraction source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions[0].errors);
+    assert_eq!(report.functions[0].status, FunctionStatus::Verified);
+}
+
+#[test]
+fn loop_invariant_must_hold_for_arbitrary_iterations() {
+    let source = "// @verified\n// @ensures result >= 0\nfunction f(): number {\n  let i = 2;\n  // @invariant i >= 0\n  while (i > 0) {\n    if (i == 2) { i = 1; } else { i = -1; }\n  }\n  return i;\n}\n";
+    let report = verify_source("loop.ts", source, Mode::Gradual).expect("loop source should lower");
+    assert_eq!(report.failed_count(), 1);
+    assert!(
+        report.functions[0].errors.iter().any(|error| error.contains("loop-invariant")),
+        "{:?}",
+        report.functions[0].errors
+    );
+}
+
+#[test]
+fn reassigned_parameter_in_postcondition_is_rejected() {
+    let source = "// @ensures result == x\nfunction f(x: number): number { x = 1; return x; }\n";
+    let error = verify_source("contract.ts", source, Mode::Gradual)
+        .expect_err("bare reassigned parameter should be rejected");
+    assert!(error.contains("reassigned parameter x"), "{error}");
+}
+
+#[test]
+fn reassigned_parameter_with_old_is_accepted() {
+    let source = "// @ensures result == old(x) + 1\nfunction f(x: number): number { x = x + 1; return x; }\n";
+    let report =
+        verify_source("contract.ts", source, Mode::Gradual).expect("old(x) should be accepted");
+    assert_eq!(report.verified_count(), 1);
+}
+
+#[test]
+fn unknown_contract_variable_is_rejected() {
+    let source =
+        "// @ensures result == y\nfunction f(x: number): number { let y = x; return y; }\n";
+    let error = verify_source("contract.ts", source, Mode::Gradual)
+        .expect_err("local in postcondition should be rejected");
+    assert!(error.contains("unknown contract variable y"), "{error}");
+}
+
+#[test]
+fn result_in_requires_is_rejected() {
+    let source = "// @requires result > 0\nfunction f(): number { return 1; }\n";
+    let error = verify_source("contract.ts", source, Mode::Gradual)
+        .expect_err("result in requires should be rejected");
+    assert!(error.contains("result is only allowed in @ensures"), "{error}");
+}
+
+#[test]
+fn old_in_requires_is_rejected() {
+    let source = "// @requires old(x) > 0\nfunction f(x: number): number { return x; }\n";
+    let error = verify_source("contract.ts", source, Mode::Gradual)
+        .expect_err("old(x) in requires should be rejected");
+    assert!(error.contains("old(x) is only allowed in @ensures"), "{error}");
+}
+
+#[test]
+fn old_of_unknown_parameter_is_rejected() {
+    let source = "// @ensures result == old(y)\nfunction f(x: number): number { return x; }\n";
+    let error =
+        verify_source("contract.ts", source, Mode::Gradual).expect_err("old(y) should be rejected");
+    assert!(error.contains("old(y) in @ensures of f refers to an unknown parameter"), "{error}");
+}
+
+#[test]
+fn contract_parameter_type_mismatch_is_rejected() {
+    let source = "// @requires flag > 0\nfunction f(flag: boolean): number { return 0; }\n";
+    let error = verify_source("contract.ts", source, Mode::Gradual)
+        .expect_err("numeric contract on boolean parameter should be rejected");
+    assert!(error.contains("contract variable flag in function f has the wrong type"), "{error}");
+}
+
+#[test]
+fn function_level_decreases_is_rejected() {
+    let source = "// @decreases 1\nfunction f(): number { return 0; }\n";
+    let error = verify_source("contract.ts", source, Mode::Gradual)
+        .expect_err("function-level @decreases should be rejected");
+    assert!(error.contains("function-level @decreases on f is not supported"), "{error}");
+}
+
+#[test]
+fn fresh_names_do_not_collide_with_source_variables() {
+    let source = "// @ensures result == 1\n// @total\nfunction one(): number { return 1; }\n// @ensures result == 2\nfunction f(): number { let call_1 = 2; let r = one(); return call_1; }\n";
+    let report = verify_source("fresh.ts", source, Mode::Gradual).expect("source should verify");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+    assert_eq!(report.verified_count(), 2);
+}
+
+#[test]
+fn calls_in_short_circuit_right_operand_are_rejected() {
+    for operator in ["&&", "||"] {
+        let source = format!(
+            "// @trusted\n// @ensures x == 0\nfunction g(x: number): number {{ return x; }}\n// @ensures result == 0\nfunction f(flag: boolean): number {{ let x = 5; if (flag {operator} (g(x) == 0)) {{ return 0; }} return x; }}\n"
+        );
+        let error = verify_source("short.ts", &source, Mode::Gradual)
+            .expect_err("short-circuit calls should be rejected at lowering");
+        assert!(error.contains("right operand of"), "{operator}: {error}");
+    }
+}
+
+#[test]
+fn calls_inside_try_are_rejected() {
+    let source = "// @ensures result == 0\nfunction mayThrow(flag: boolean): number { if (flag) { throw 1; } return 0; }\n// @ensures result == 0\nfunction f(flag: boolean): number { try { return mayThrow(flag); } catch (e: any) { return 1; } }\n";
+    let error = verify_source("try.ts", source, Mode::Gradual)
+        .expect_err("calls inside try should be rejected at lowering");
+    assert!(error.contains("inside a try statement"), "{error}");
+}
+
+#[test]
+fn top_level_non_function_is_rejected() {
+    let source = "const x = 1;\nfunction f(): number { return x; }\n";
+    let error = verify_source("top.ts", source, Mode::Gradual)
+        .expect_err("top-level variable should be rejected");
+    assert!(error.contains("unsupported top-level statement"), "{error}");
+}
+
+#[test]
+fn named_default_exports_are_supported() {
+    let source = "// @verified\nexport default function f(): number { return 1; }\n";
+    let report =
+        verify_source("top.ts", source, Mode::Gradual).expect("named default export should verify");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+    let anonymous = "export default function (): number { return 1; }\n";
+    let error = verify_source("top.ts", anonymous, Mode::Gradual)
+        .expect_err("anonymous default should be rejected");
+    assert!(error.contains("anonymous functions"), "{error}");
+}
+
+#[test]
+fn double_underscore_identifiers_are_supported() {
+    let source = "// @verified\n// @ensures result == __x + 1\nfunction __f(__x: number): number {\n  let __y = __x + 1;\n  return __y;\n}\n// @verified\n// @ensures result == 3\nfunction caller(): number { return __f(2); }\n";
+    let report = tsrs_proof::verify::verify_source("underscore.ts", source, Mode::Gradual)
+        .expect("double-underscore identifiers should check and lower");
+    assert!(!report.has_failures(), "{}", format_report(&report));
+    assert_eq!(report.verified_count(), 2);
+}
+
+#[test]
+fn division_inside_try_requires_a_no_panic_contract() {
+    let source = "// @ensures result == 1\nfunction f(): number { try { let x = 1 / 0; return 1; } catch { return 2; } }\n";
+    let report = verify_source("try.ts", source, Mode::Gradual).expect("try source should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+    assert!(
+        report.functions[0].errors.iter().any(|error| error
+            .contains("division inside a try statement requires @never_panics or @total")),
+        "{:?}",
+        report.functions[0].errors
+    );
+}
+
+#[test]
+fn division_inside_try_with_total_verifies() {
+    let source = "// @total\n// @ensures result == 1\nfunction f(): number { try { let x = 1 / 2; return 1; } catch { return 2; } }\n";
+    let report = verify_source("try.ts", source, Mode::Gradual).expect("try source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+    assert_eq!(report.verified_count(), 1);
+}
+
+#[test]
+fn arithmetic_overflow_is_reported_instead_of_wrapping() {
+    let source = "// @ensures result == 0\nfunction f(): number {\n  let x = 4294967296;\n  x *= 4294967296;\n  x *= 4294967296;\n  return x * 4294967296;\n}\n";
+    let report = verify_source("overflow.ts", source, Mode::Gradual).expect("source should lower");
+    assert_eq!(report.failed_count(), 1);
+    assert!(
+        report.functions[0].errors.iter().any(|error| error.contains("arithmetic overflow")),
+        "{:?}",
+        report.functions[0].errors
+    );
+}
+
+#[test]
+fn string_literal_values_keep_their_own_quotes() {
+    let source = "// @verified\n// @ensures result == 3\nfunction f(): number { let s = \"'a'\"; return s.length; }\n";
+    let report = verify_source("string.ts", source, Mode::Gradual).expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+    assert_eq!(report.verified_count(), 1);
+}
+
+#[test]
+fn locale_compare_unequal_strings_is_not_folded_lexically() {
+    let source = "// @ensures result < 0\nfunction f(): number { let s = \"Z\"; return s.localeCompare(\"a\"); }\n";
+    let report = verify_source("string.ts", source, Mode::Gradual).expect("source should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+}
+
+#[test]
+fn default_and_optional_parameters_are_rejected() {
+    let default_error = verify_source(
+        "params.ts",
+        "function f(x: number = 1): number { return x; }",
+        Mode::Gradual,
+    )
+    .expect_err("default parameter should be rejected");
+    assert!(
+        default_error.contains("default parameter values are not supported"),
+        "{default_error}"
+    );
+    let optional_error =
+        verify_source("params.ts", "function f(x?: number): number { return 1; }", Mode::Gradual)
+            .expect_err("optional parameter should be rejected");
+    assert!(optional_error.contains("optional parameters are not supported"), "{optional_error}");
+    let rest_error = verify_source(
+        "params.ts",
+        "function f(...x: number[]): number { return 0; }",
+        Mode::Gradual,
+    )
+    .expect_err("rest parameter should be rejected");
+    assert!(rest_error.contains("rest parameters are not supported"), "{rest_error}");
+}
+
+#[test]
+fn restricted_calls_are_rejected_even_in_trusted_or_unreachable_code() {
+    let trusted = "// @trusted\nfunction g(): number { return 1; }\n// @trusted\nfunction f(): number { try { return g(); } finally { return 0; } }\n";
+    let error = verify_source("trusted.ts", trusted, Mode::Gradual)
+        .expect_err("trusted call inside try should be rejected at lowering");
+    assert!(error.contains("inside a try statement"), "{error}");
+    let unreachable = "function g(): number { return 1; }\nfunction f(): number { if (false && g() == 1) { return 1; } return 0; }\n";
+    let error = verify_source("unreachable.ts", unreachable, Mode::Gradual)
+        .expect_err("unreachable right-operand call should be rejected at lowering");
+    assert!(error.contains("right operand of"), "{error}");
+}
+
+#[test]
+fn standalone_total_and_never_panics_functions_are_verified() {
+    let source = "// @total\nfunction totalOne(): number { return 1; }\n// @never_panics\nfunction safeOne(): number { return 1; }\n";
+    let report = verify_source("mode.ts", source, Mode::Gradual).expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+    assert_eq!(report.verified_count(), 2);
+}
+
+#[test]
+fn never_panics_checks_loop_measures_even_when_the_loop_is_not_total() {
+    let source = "// @never_panics\n// @ensures result == 1\nfunction f(): number {\n  // @decreases 1 / 0\n  while (false) {}\n  return 1;\n}\n";
+    let report = verify_source("measure.ts", source, Mode::Gradual).expect("source should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+}
+
+#[test]
+fn non_total_decreases_measures_are_checked() {
+    let source = "// @verified\nfunction f(): number {\n  let i = 0;\n  // @decreases i\n  while (i < 1) { i = i + 1; }\n  return i;\n}\n";
+    let report = verify_source("measure.ts", source, Mode::Gradual).expect("source should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+    assert!(
+        report.functions[0].errors.iter().any(|error| error.contains("loop-decreases")),
+        "{:?}",
+        report.functions[0].errors
+    );
+}
+
+#[test]
+fn total_callers_require_explicit_totality_from_trusted_callees() {
+    let source = "// @trusted\n// @ensures result == x\nfunction maybe(x: number): number { return x; }\n// @total\n// @ensures result == 1\nfunction caller(): number { return maybe(1); }\n";
+    let report = verify_source("total.ts", source, Mode::Gradual).expect("source should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+    assert!(
+        report.functions[1]
+            .errors
+            .iter()
+            .any(|error| error.contains("total function calls non-total function maybe")),
+        "{:?}",
+        report.functions[1].errors
+    );
+}
+
+#[test]
+fn never_panics_callers_require_explicit_no_panic_from_trusted_callees() {
+    let source = "// @trusted\n// @ensures result == 1\nfunction g(): number { return 1; }\n// @never_panics\nfunction f(): number { return g(); }\n";
+    let report = verify_source("panic.ts", source, Mode::Gradual).expect("source should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+    assert!(
+        report.functions[1]
+            .errors
+            .iter()
+            .any(|error| error.contains("never_panics function calls function g that may panic")),
+        "{:?}",
+        report.functions[1].errors
+    );
+}
+
+#[test]
+fn catch_destructuring_is_rejected_without_panicking() {
+    let source =
+        "function f(): number { try { throw 1; } catch ({ message }: any) { return 0; } }\n";
+    let error = verify_source("try.ts", source, Mode::Gradual)
+        .expect_err("catch destructuring should be rejected");
+    assert!(error.contains("catch parameter must be an identifier"), "{error}");
+}
+
+#[test]
+fn pad_start_non_ascii_padding_is_rejected_without_panicking() {
+    let source = "// @verified\nfunction f(): number { let s = \"a\"; return s.padStart(2, \"é\").length; }\n";
+    let report = verify_source("string.ts", source, Mode::Gradual).expect("source should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+    assert!(
+        report.functions[0]
+            .errors
+            .iter()
+            .any(|error| error.contains("padStart padding must be ASCII")),
+        "{:?}",
+        report.functions[0].errors
+    );
+}
+
+#[test]
+fn boolean_contract_equality_verifies() {
+    let source = "// @verified\n// @total\n// @ensures result == old(flag)\nfunction id(flag: boolean): boolean { return flag; }\n";
+    let report = verify_source("boolean.ts", source, Mode::Gradual).expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+    assert_eq!(report.verified_count(), 1);
+}
+
+#[test]
+fn do_while_condition_can_call_a_user_function() {
+    let source = "// @verified\n// @total\nfunction isPositive(n: number): boolean { return n > 0; }\n// @verified\nfunction f(n: number): number { let i = 0; do { i = i + 1; } while (isPositive(n) && i < 1); return i; }\n";
+    let report = verify_source("do.ts", source, Mode::Gradual).expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+}
+
+#[test]
+fn do_while_temp_names_are_unique_for_same_line_loops() {
+    let source = "function f(): number { let n = 0; do { n = n + 1; } while (n < 1); do { n = n + 1; } while (n < 2); return n; }\n";
+    let program = lower_source("do.ts", source).expect("source should lower");
+    let mut names = Vec::new();
+    for statement in &program.functions[0].body {
+        if let Stmt::Block(statements) = statement {
+            for statement in statements {
+                if let Stmt::While { first_var: Some(name), .. } = statement {
+                    names.push(name.clone());
+                }
+            }
+        }
+    }
+    assert_eq!(names.len(), 2);
+    assert_ne!(names[0], names[1]);
+}
+
+#[test]
+fn loop_guard_calls_may_rely_on_the_loop_invariant() {
+    let source = "// @requires x >= 0\n// @ensures result == x\n// @total\nfunction id(x: number): number { return x; }\n// @verified\nfunction f(): number {\n  let i = 1;\n  // @invariant i >= 0\n  while (id(i) > 0) { return 1; }\n  return 0;\n}\n";
+    let report = verify_source("guard.ts", source, Mode::Gradual).expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+}
+
+#[test]
+fn error_parameter_name_is_reserved() {
+    let source = "function f(Error: number): number { return Error; }\n";
+    let error = verify_source("reserved.ts", source, Mode::Gradual)
+        .expect_err("Error parameter should be rejected");
+    assert!(error.contains("is reserved"), "{error}");
+}
+
+#[test]
+fn raw_split_arity_bypass_is_rejected() {
+    let source =
+        "// @verified\nfunction f(): number { let s = \"a,b\"; return s.split().length; }\n";
+    assert!(verify_source("split.ts", source, Mode::Gradual).is_err());
+}
+
+#[test]
+fn for_of_break_overridden_by_finally_throw_is_modeled() {
+    let source = "// @ensures result == 2\nfunction f(): number {\n  let xs = [1, 2];\n  let n = 0;\n  for (const x of xs) {\n    try {\n      try { break; } finally { throw 1; }\n    } catch {}\n    n++;\n  }\n  return n;\n}\n";
+    let report = verify_source("forof.ts", source, Mode::Gradual).expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+    assert_eq!(report.verified_count(), 1);
+}
+
+#[test]
+fn for_of_finally_break_overrides_return() {
+    let source = "// @ensures result == 2\nfunction f(): number {\n  let xs = [1];\n  for (const x of xs) {\n    try { return 1; } finally { break; }\n  }\n  return 2;\n}\n";
+    let report = verify_source("forof.ts", source, Mode::Gradual).expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+    assert_eq!(report.verified_count(), 1);
+}
+
+#[test]
+fn literal_for_of_control_inside_try_is_rejected() {
+    let source = "// @ensures result == 2\nfunction f(): number {\n  for (const x of [1]) {\n    try { break; } finally { return 2; }\n  }\n  return 0;\n}\n";
+    let error = verify_source("forof.ts", source, Mode::Gradual)
+        .expect_err("literal for-of control inside try should be rejected");
+    assert!(error.contains("literal for-of loop"), "{error}");
+}
+
+#[test]
+fn for_continue_inside_try_is_rejected() {
+    let source = "// @ensures result == 0\nfunction f(): number {\n  let i = 0;\n  // @invariant i == 0\n  for (; i < 1; i++) {\n    try { continue; } finally { i = 0; }\n  }\n  return i;\n}\n";
+    let error = verify_source("for.ts", source, Mode::Gradual)
+        .expect_err("continue inside try in for should be rejected");
+    assert!(error.contains("continue inside a try statement in a for loop"), "{error}");
+}
+
+#[test]
+fn switch_break_inside_try_is_rejected() {
+    let source = "// @ensures result == 0\nfunction f(): number {\n  for (const x of [1]) {\n    switch (x) { case 1: try { break; } catch {} }\n    return 1;\n  }\n  return 0;\n}\n";
+    let error = verify_source("switch.ts", source, Mode::Gradual)
+        .expect_err("switch break inside try should be rejected");
+    assert!(error.contains("break inside a nested statement in a switch case"), "{error}");
+}
+
+#[test]
+fn annotation_does_not_apply_to_later_same_line_statement() {
+    let source = "// @ensures result == 0\nfunction f(): number {\n  let i = 0;\n  // @assume i == 0\n  i++; return i;\n}\n";
+    let report =
+        verify_source("annotation.ts", source, Mode::Gradual).expect("source should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+}
+
+#[test]
+fn annotations_do_not_bridge_code_lines_with_block_comments() {
+    for source in [
+        "// @ensures result == 0\nfunction f(): number {\n  let n = 0;\n  // @assume n == 0\n  n = 1; /* updated */\n  return n;\n}\n",
+        "// @ensures result == 0\nfunction f(): number {\n  let n = 0;\n  // @assume n == 0\n  /* updated */ n = 1;\n  return n;\n}\n",
+    ] {
+        let report =
+            verify_source("annotation.ts", source, Mode::Gradual).expect("source should lower");
+        assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+    }
+}
+
+#[test]
+fn unary_plus_on_a_string_is_rejected() {
+    let source =
+        "function f(): number { switch (+\"01\") { case +\"1\": return 1; default: return 0; } }\n";
+    let error = verify_source("unary.ts", source, Mode::Gradual)
+        .expect_err("unary plus on a string should be rejected");
+    assert!(error.contains("unary plus is only supported on numbers"), "{error}");
+}
+
+#[test]
+fn escaped_lone_surrogate_length_is_one() {
+    let source = "// @ensures result == 1\nfunction f(): number { return \"\\uD800\".length; }\n";
+    let report = verify_source("string.ts", source, Mode::Gradual).expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+    let wrong = "// @ensures result == 3\nfunction f(): number { return \"\\uD800\".length; }\n";
+    let report = verify_source("string.ts", wrong, Mode::Gradual).expect("source should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+}
+
+#[test]
+fn escaped_lone_surrogate_for_of_iterates_once() {
+    let source = "// @ensures result == 1\nfunction f(): number { let n = 0; for (const c of \"\\uD800\") { n = n + 1; } return n; }\n";
+    let report = verify_source("string.ts", source, Mode::Gradual).expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+}
+
+#[test]
+fn surrogate_pair_concat_uses_js_length_equality_and_iteration() {
+    let source = "// @ensures result == 2\nfunction length(): number { let a = \"\\uD83D\"; let b = \"\\uDE00\"; let s = a + b; return s.length; }\n// @ensures result == 1\nfunction equal(): number { let a = \"\\uD83D\"; let b = \"\\uDE00\"; if ((a + b) == \"😀\") { return 1; } return 0; }\n// @ensures result == 1\nfunction iterate(): number { let a = \"\\uD83D\"; let b = \"\\uDE00\"; let s = a + b; let n = 0; for (const c of s) { n = n + 1; } return n; }\n";
+    let report = verify_source("string.ts", source, Mode::Gradual).expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+    assert_eq!(report.verified_count(), 3);
+}
+
+#[test]
+fn catch_math_parameter_is_reserved() {
+    let source = "// @verified\nfunction f(): number { try { throw 0; } catch (Math: any) { return Math.PI > 0 ? 1 : 0; } }\n";
+    let error = verify_source("catch.ts", source, Mode::Gradual)
+        .expect_err("catch Math parameter should be reserved");
+    assert!(error.contains("is reserved"), "{error}");
+}
+
+#[test]
+fn finally_block_locals_do_not_leak() {
+    let source = "// @ensures result == 2\nfunction f(): number {\n  try {} finally { let y = 2; }\n  return y;\n}\n";
+    let report = verify_source("finally.ts", source, Mode::Gradual).expect("source should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+}
+
+#[test]
+fn standalone_total_and_never_panics_chains_are_declared() {
+    let source = "// @total\nfunction g(): number { return 1; }\n// @total\nfunction f(): number { return g(); }\n// @never_panics\nfunction h(): number { return 1; }\n// @never_panics\nfunction i(): number { return h(); }\n";
+    let report = verify_source("mode.ts", source, Mode::Gradual).expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+    assert_eq!(report.verified_count(), 4);
+}
+
+#[test]
+fn negative_do_while_measure_is_rejected() {
+    let source = "// @verified\nfunction f(): number {\n  // @decreases -1\n  do { break; } while (false);\n  return 0;\n}\n";
+    let report = verify_source("measure.ts", source, Mode::Gradual).expect("source should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+    assert!(
+        report.functions[0].errors.iter().any(|error| error.contains("loop-measure-nonnegative")),
+        "{:?}",
+        report.functions[0].errors
+    );
+}
+
+#[test]
+fn assertion_before_an_if_block_is_not_dropped() {
+    let source = "// @verified\nfunction f(): number {\n  if (true)\n    // @assert false\n  {\n    return 1;\n  }\n  return 0;\n}\n";
+    let report = verify_source("assert.ts", source, Mode::Gradual).expect("source should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+}
+
+#[test]
+fn minimum_integer_division_overflow_is_reported() {
+    let mut source = String::from("// @verified\nfunction f(): number { let x = -1;");
+    for _ in 0..127 {
+        source.push_str(" x = x * 2;");
+    }
+    source.push_str(" let y = -1; return x / y; }\n");
+    let report = verify_source("overflow.ts", &source, Mode::Gradual).expect("source should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+    assert!(
+        report.functions[0].errors.iter().any(|error| error.contains("arithmetic overflow")),
+        "{:?}",
+        report.functions[0].errors
+    );
+}
+
+#[test]
+fn this_parameter_is_rejected() {
+    let source = "function f(this: number): number { return 1; }\n";
+    let error = verify_source("this.ts", source, Mode::Gradual)
+        .expect_err("this parameter should be rejected");
+    assert!(error.contains("reserved") || error.contains("parameter"), "{error}");
+}
+
+#[test]
+fn empty_literal_for_of_still_validates_restricted_calls() {
+    let source = "// @trusted\nfunction g(): number { return 1; }\n// @trusted\nfunction f(): number { for (const x of []) { try { g(); } catch {} } return 0; }\n";
+    let error = verify_source("forof.ts", source, Mode::Gradual)
+        .expect_err("empty literal for-of must still reject restricted calls");
+    assert!(error.contains("inside a try statement"), "{error}");
+}
+
+#[test]
+fn do_while_with_unreachable_normal_exit_does_not_produce_spurious_path() {
+    let source = "// @ensures result == 1\nfunction f(): number {\n  do { return 1; } while (false);\n  return 0;\n}\n";
+    let report = verify_source("do.ts", source, Mode::Gradual).expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+    assert_eq!(report.verified_count(), 1);
+}
+
+#[test]
+fn boolean_inequality_contract_verifies() {
+    let source = "// @verified\n// @total\n// @ensures result != old(flag)\nfunction notFlag(flag: boolean): boolean { return !flag; }\n";
+    let report = verify_source("boolean.ts", source, Mode::Gradual).expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+    assert_eq!(report.verified_count(), 1);
+}
+
+#[test]
+fn function_certificate_replays_and_rejects_tampering() {
+    let source = "// @requires x >= 0\n// @ensures result >= 0\n// @total\nfunction abs(x: number): number { if (x < 0) { return -x; } return x; }\n";
+    let program = lower_source("cert.ts", source).expect("source should lower");
+    let function = &program.functions[0];
+    let certificate = certificate_for_function(function, &program, Mode::Strict)
+        .expect("verified function should yield a certificate");
+    assert_eq!(certificate.function, "abs");
+    assert!(!certificate.obligations.is_empty());
+    replay_certificate(function, &program, Mode::Strict, &certificate)
+        .expect("valid certificate should replay");
+
+    let mut wrong_goal = certificate.clone();
+    wrong_goal.obligations[0].goal = Formula::False;
+    assert!(replay_certificate(function, &program, Mode::Strict, &wrong_goal).is_err());
+
+    let mut wrong_context = certificate.clone();
+    wrong_context.obligations[0].context.push(Formula::False);
+    assert!(replay_certificate(function, &program, Mode::Strict, &wrong_context).is_err());
+
+    let mut wrong_proof = certificate.clone();
+    wrong_proof.obligations[0].proof = Proof::TrueIntro;
+    assert!(replay_certificate(function, &program, Mode::Strict, &wrong_proof).is_err());
+
+    let mut wrong_ir = certificate.clone();
+    wrong_ir.function_ir.line += 1;
+    assert!(replay_certificate(function, &program, Mode::Strict, &wrong_ir).is_err());
+    let mut changed_function = function.clone();
+    changed_function.line += 1;
+    assert!(certificate_for_function(&changed_function, &program, Mode::Strict).is_err());
+
+    let mut wrong_name = certificate;
+    wrong_name.function = "other".to_owned();
+    assert!(replay_certificate(function, &program, Mode::Strict, &wrong_name).is_err());
+
+    let failed_source = "// @ensures result == 0\nfunction f(): number { return 1; }\n";
+    let failed_program = lower_source("cert.ts", failed_source).expect("source should lower");
+    assert!(
+        certificate_for_function(&failed_program.functions[0], &failed_program, Mode::Gradual)
+            .is_err()
+    );
+}
+
+#[test]
+fn annotations_do_not_leak_across_unicode_line_terminators() {
+    for separator in ["\r", "\r\n", "\u{2028}", "\u{2029}"] {
+        let source = format!(
+            "// @ensures result == 0\nfunction f(): number {{\n  let n = 0;\n  // @assume n == 0\n  // note{separator}n = 1;\n  return n;\n}}\n"
+        );
+        let report =
+            verify_source("annotation.ts", &source, Mode::Gradual).expect("source should lower");
+        assert_eq!(report.failed_count(), 1, "{separator:?}: {:?}", report.functions);
+    }
+}
+
+#[test]
+fn assertion_before_a_catch_block_is_not_dropped() {
+    let source = "// @verified\nfunction f(): number {\n  try { throw 1; } catch\n    // @assert false\n  { return 2; }\n}\n";
+    let report = verify_source("catch.ts", source, Mode::Gradual).expect("source should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+}
+
+#[test]
+fn block_scoped_types_do_not_leak_between_blocks() {
+    let source = "// @ensures result == 2\nfunction f(): number {\n  let n = 0;\n  { const xs = [1, 2]; for (const x of xs) { xs[1] = 9; n = x; } }\n  { const xs = \"a\"; }\n  return n;\n}\n";
+    let error = verify_source("shadow.ts", source, Mode::Gradual)
+        .expect_err("mutating the iterated array must be rejected");
+    assert!(error.contains("assignment to an element"), "{error}");
+    let unary = "// @ensures result == 2\nfunction f(): number {\n  let n = 0;\n  for (const x of [\"01\"]) {\n    let y = +x;\n    n = y.toString().length;\n  }\n  for (const x of [1]) {}\n  return n;\n}\n";
+    let error = verify_source("shadow.ts", unary, Mode::Gradual)
+        .expect_err("unary plus on a string loop variable must be rejected");
+    assert!(error.contains("unary plus"), "{error}");
+    let trusted = "// @trusted\nfunction f(s: string): number { let x = +s + 1; return x; }\n";
+    let error = lower_source("trusted.ts", trusted)
+        .expect_err("trusted bodies must not silently erase unary plus");
+    assert!(error.contains("unary plus"), "{error}");
+}
+
+#[test]
+fn block_comments_do_not_move_annotations_across_code() {
+    let source = "// @ensures result == 0\nfunction f(): number {\n  let n = 0;\n  // @assume n == 0\n  /* note\n  // */ n = 1;\n  return n;\n}\n";
+    let report = verify_source("comments.ts", source, Mode::Gradual).expect("source should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+    let source =
+        "// @verified\nfunction f(): number {\n  // @assert false\n  /* note */ return 1;\n}\n";
+    let report = verify_source("comments.ts", source, Mode::Gradual).expect("source should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+}
+
+#[test]
+fn certificates_reject_failed_and_transitive_dependencies() {
+    let direct = "// @ensures result == 1\nfunction g(): number { return 0; }\n// @ensures result == 1\nfunction f(): number { return g(); }\n";
+    let program = lower_source("deps.ts", direct).expect("source should lower");
+    let f = program.functions.iter().find(|function| function.name == "f").expect("f");
+    let error = certificate_for_function(f, &program, Mode::Gradual)
+        .expect_err("failed dependency must block a certificate");
+    assert!(error.contains("not verified") || error.contains("depends on"), "{error}");
+    let transitive = "// @ensures result == 1\nfunction g(): number { return 0; }\n// @ensures result == 1\nfunction h(): number { return g(); }\n// @ensures result == 1\nfunction f(): number { return h(); }\n";
+    let program = lower_source("deps.ts", transitive).expect("source should lower");
+    let f = program.functions.iter().find(|function| function.name == "f").expect("f");
+    assert!(certificate_for_function(f, &program, Mode::Gradual).is_err());
+}
+
+#[test]
+fn certificates_include_dependency_and_trust_assumptions() {
+    let verified = "// @verified\n// @requires x >= 0\n// @ensures result >= 0\nfunction g(x: number): number { return x; }\n// @verified\n// @requires x >= 0\n// @ensures result >= 0\nfunction f(x: number): number { return g(x); }\n";
+    let program = lower_source("deps.ts", verified).expect("source should lower");
+    let f = program.functions.iter().find(|function| function.name == "f").expect("f");
+    let certificate = certificate_for_function(f, &program, Mode::Gradual).expect("certificate");
+    assert_eq!(certificate.dependencies.len(), 1);
+    assert_eq!(certificate.dependencies[0].function, "g");
+    replay_certificate(f, &program, Mode::Gradual, &certificate)
+        .expect("dependency certificate should replay");
+    let mut tampered = certificate;
+    tampered.dependencies[0].obligations[0].proof = Proof::TrueIntro;
+    assert!(replay_certificate(f, &program, Mode::Gradual, &tampered).is_err());
+    let trusted = "// @trusted\n// @ensures result == 1\nfunction g(): number { return 1; }\n// @verified\n// @ensures result == 1\nfunction f(): number { return g(); }\n";
+    let program = lower_source("deps.ts", trusted).expect("source should lower");
+    let f = program.functions.iter().find(|function| function.name == "f").expect("f");
+    let certificate =
+        certificate_for_function(f, &program, Mode::Gradual).expect("trusted certificate");
+    assert_eq!(certificate.trusted_dependencies, vec!["g".to_owned()]);
+    assert!(certificate.dependencies.is_empty());
+    replay_certificate(f, &program, Mode::Gradual, &certificate)
+        .expect("trusted dependency should replay");
+    let mut tampered = certificate;
+    tampered.trusted_dependencies.clear();
+    assert!(replay_certificate(f, &program, Mode::Gradual, &tampered).is_err());
+}
+
+#[test]
+fn certificate_replay_rejects_missing_or_reordered_obligations() {
+    let source = "// @verified\n// @requires x >= 0\n// @ensures result >= 0\nfunction f(x: number): number {\n  // @assert x >= 0\n  return x;\n}\n";
+    let program = lower_source("cert.ts", source).expect("source should lower");
+    let f = &program.functions[0];
+    let certificate = certificate_for_function(f, &program, Mode::Gradual).expect("certificate");
+    assert!(certificate.obligations.len() >= 2);
+    let mut reordered = certificate.clone();
+    reordered.obligations.swap(0, 1);
+    assert!(replay_certificate(f, &program, Mode::Gradual, &reordered).is_err());
+    let mut missing = certificate;
+    missing.obligations.pop();
+    assert!(replay_certificate(f, &program, Mode::Gradual, &missing).is_err());
+}
+
+#[test]
+fn diagnostics_are_categorized_by_stage() {
+    let checker = verify_source_diagnostics(
+        "bad.ts",
+        "function f(): number { return \"x\"; }",
+        Mode::Gradual,
+    )
+    .expect_err("checker error");
+    assert!(checker.iter().all(|diagnostic| diagnostic.kind == DiagnosticKind::Checker));
+    let lowering = verify_source_diagnostics("bad.ts", "class A {}", Mode::Gradual)
+        .expect_err("lowering error");
+    assert_eq!(lowering[0].kind, DiagnosticKind::Lowering);
+    let (_, report) = verify_source_diagnostics(
+        "bad.ts",
+        "// @verified\n// @ensures result == 0\nfunction f(): number { return 1; }\n",
+        Mode::Gradual,
+    )
+    .expect("proof stage should return a report");
+    let proof = proof_diagnostics(&report);
+    assert!(proof.iter().any(|diagnostic| diagnostic.kind == DiagnosticKind::Proof));
+    assert!(
+        proof.iter().any(|diagnostic| diagnostic.message.contains("ensures obligation failed")),
+        "{proof:?}"
+    );
+    let (_, strict_report) = verify_source_diagnostics(
+        "strict.ts",
+        "function g(): number { return 1; }\n",
+        Mode::Strict,
+    )
+    .expect("strict proof stage should return a report");
+    let strict_diagnostics = proof_diagnostics(&strict_report);
+    assert!(
+        strict_diagnostics.iter().any(|diagnostic| diagnostic.message.contains("not verified")),
+        "{strict_diagnostics:?}"
+    );
+}
+
+#[test]
+fn template_literal_type_data_is_not_an_annotation() {
+    let source = "// @ensures result == 0\nfunction f(): number {\n  type T = `${`/*`}\n// @assume false\n`;\n  /**/\n  return 1;\n}\n";
+    let report = verify_source("template.ts", source, Mode::Gradual)
+        .expect("template literal type should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+}
+
+#[test]
+fn scanner_handles_nbsp_and_escaped_line_separators_in_annotations() {
+    let nbsp = "// @verified\nfunction f(): number {\n\u{00A0}// @assert false\n  return 1;\n}\n";
+    let report = verify_source("nbsp.ts", nbsp, Mode::Gradual).expect("nbsp source should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+    let escaped = "// @verified\nfunction f(): number {\n  let s = \"a\\\u{2028}b\";\n  // @assert false\n  return 1;\n}\n";
+    let report =
+        verify_source("escaped.ts", escaped, Mode::Gradual).expect("escaped source should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+}
+
+#[test]
+fn switch_case_lexical_declarations_are_rejected() {
+    let source = "// @ensures result == 1\nfunction f(): number {\n  let x = 0;\n  let n = 1;\n  try {\n    switch (n) {\n      case 0: let x = 2; break;\n      default: x = 1;\n    }\n  } catch { return 2; }\n  return x;\n}\n";
+    let error = verify_source("switch.ts", source, Mode::Gradual)
+        .expect_err("case-level lexical declarations should be rejected");
+    assert!(error.contains("lexical declarations inside switch cases"), "{error}");
+}
+
+#[test]
+fn zero_iteration_loop_checks_entry_measure() {
+    let source = "// @ensures result == 0\nfunction f(): number {\n  try {\n    // @decreases -1\n    while (false) {}\n    return 0;\n  } catch { return 1; }\n}\n";
+    let report = verify_source("measure.ts", source, Mode::Gradual).expect("source should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+}
+
+#[test]
+fn catch_parameter_shadowing_blocks_unary_plus_erasure() {
+    let source = "// @trusted\nfunction f(x: number): number { try { throw \"2\"; } catch (x: any) { return +x; } }\n";
+    let error =
+        lower_source("catch.ts", source).expect_err("catch parameter shadowing should be rejected");
+    assert!(error.contains("catch parameter x shadows an existing variable"), "{error}");
+}
+
+#[test]
+fn classic_for_increment_does_not_capture_body_declaration() {
+    let source = "// @trusted\nfunction f(): number { let n = 0; for (let i = 0; i < 1; i++) { let i = 0; n = n + 1; } return n; }\n";
+    let program = lower_source("for.ts", source).expect("source should lower");
+    let function = &program.functions[0];
+    let outer = function
+        .body
+        .iter()
+        .find_map(|statement| match statement {
+            Stmt::Block(statements) => Some(statements),
+            _ => None,
+        })
+        .expect("expected for block");
+    let while_body = outer
+        .iter()
+        .find_map(|statement| match statement {
+            Stmt::While { body, .. } => Some(body),
+            _ => None,
+        })
+        .expect("expected while");
+    assert!(matches!(while_body.first(), Some(Stmt::Block(_))), "{while_body:?}");
+    let continue_source = "// @trusted\nfunction f(): number { for (let i = 0; i < 1; i++) { let i = 0; continue; } return 0; }\n";
+    let error = lower_source("for.ts", continue_source)
+        .expect_err("continue with a shadowing body declaration should be rejected");
+    assert!(error.contains("classic for loops with continue and body declarations"), "{error}");
+}
+
+#[test]
+fn certificates_bind_program_mode_trusted_contracts_and_root() {
+    let source = "// @requires x >= 0\n// @ensures result >= 0\n// @total\nfunction abs(x: number): number { if (x < 0) { return -x; } return x; }\n";
+    let program = lower_source("cert.ts", source).expect("source should lower");
+    let function = &program.functions[0];
+    let certificate =
+        certificate_for_function(function, &program, Mode::Strict).expect("certificate");
+    let mut changed_program = program.clone();
+    changed_program.functions.clear();
+    assert!(replay_certificate(function, &changed_program, Mode::Strict, &certificate).is_err());
+    assert!(replay_certificate(function, &program, Mode::Gradual, &certificate).is_err());
+    let trusted = "// @trusted\n// @ensures result == 1\nfunction g(): number { return 1; }\n// @verified\n// @ensures result == 5\nfunction f(): number { let ignored = g(); return 5; }\n";
+    let program = lower_source("trusted.ts", trusted).expect("source should lower");
+    let f = program.functions.iter().find(|function| function.name == "f").expect("f");
+    let certificate =
+        certificate_for_function(f, &program, Mode::Gradual).expect("trusted certificate");
+    let mut changed_trusted = program.clone();
+    changed_trusted.functions.iter_mut().find(|function| function.name == "g").expect("g").line +=
+        1;
+    assert!(
+        replay_certificate(f, &changed_trusted, Mode::Gradual, &certificate).is_err(),
+        "changed trusted contracts must invalidate replay"
+    );
+}
+
+#[test]
+fn bom_is_stripped_consistently_for_annotations() {
+    let source =
+        "\u{FEFF}// @verified\nfunction f(): number {\n  // @assert false\n  return 1;\n}\n";
+    let report = tsrs_proof::verify::verify_source("bom.ts", source, Mode::Gradual)
+        .expect("BOM source should check and lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+}
+
+#[test]
+fn obligation_spans_distinguish_same_line_calls() {
+    let source = "// @verified\n// @requires x >= 0\nfunction g(x: number): number { return x; }\n// @verified\nfunction f(): number { let a = g(1); let b = g(2); return a + b; }\n";
+    let report = verify_source("spans.ts", source, Mode::Gradual).expect("source should lower");
+    let calls: Vec<_> = report.functions[1]
+        .obligations
+        .iter()
+        .filter(|obligation| obligation.name == "call-requires")
+        .collect();
+    assert_eq!(calls.len(), 2, "{:?}", report.functions[1].obligations);
+    assert_eq!(calls[0].line, 5);
+    assert_eq!(calls[0].column, 32);
+    assert_eq!(calls[1].line, 5);
+    assert_eq!(calls[1].column, 46);
+    assert_ne!(calls[0].span.start, calls[1].span.start);
+}
+
+#[test]
+fn obligation_spans_distinguish_same_line_divisions() {
+    let source = "// @never_panics\nfunction f(): number {\n  let a = 1 / 2; let b = 3 / 4;\n  return 1;\n}\n";
+    let report = verify_source("divisions.ts", source, Mode::Gradual).expect("source should lower");
+    let divisions: Vec<_> = report.functions[0]
+        .obligations
+        .iter()
+        .filter(|obligation| obligation.name == "division-by-zero")
+        .collect();
+    assert_eq!(divisions.len(), 2, "{:?}", report.functions[0].obligations);
+    assert_eq!((divisions[0].line, divisions[0].column), (3, 11));
+    assert_eq!((divisions[1].line, divisions[1].column), (3, 26));
+    assert_ne!(divisions[0].span.start, divisions[1].span.start);
+}
+
+#[test]
+fn divisions_inside_annotation_formulas_use_annotation_spans() {
+    let source = "// @never_panics\nfunction f(): number {\n  // @assert 4 / 2 == 2 && 8 / 4 == 2\n  let i = 0;\n  // @invariant 4 / 2 == 2\n  // @decreases 4 / 2 - i\n  while (i < 1) { i = i + 1; }\n  return 1;\n}\n";
+    let report = verify_source("annotation-divisions.ts", source, Mode::Gradual)
+        .expect("source should lower");
+    let divisions: Vec<_> = report.functions[0]
+        .obligations
+        .iter()
+        .filter(|obligation| obligation.name == "division-by-zero")
+        .collect();
+    assert!(!divisions.is_empty(), "{:?}", report.functions[0].obligations);
+    assert!(divisions.iter().all(|obligation| obligation.line >= 3), "{divisions:?}");
+    assert!(
+        divisions.iter().any(|obligation| obligation.line == 3 && obligation.column == 16),
+        "{divisions:?}"
+    );
+    assert!(
+        divisions.iter().any(|obligation| obligation.line == 3 && obligation.column == 30),
+        "{divisions:?}"
+    );
+    assert!(
+        divisions.iter().any(|obligation| obligation.line == 5 && obligation.column == 19),
+        "{divisions:?}"
+    );
+    assert!(
+        divisions.iter().any(|obligation| obligation.line == 6 && obligation.column == 19),
+        "{divisions:?}"
+    );
+}
+
+#[test]
+fn obligation_spans_track_individual_invariants_and_measures() {
+    let source = "// @verified\nfunction f(): number {\n  let i = 0;\n  // @invariant i >= 0\n  // @invariant i == 1\n  // @decreases 1 - i\n  while (i < 1) { i = i + 1; }\n  return i;\n}\n";
+    let report =
+        verify_source("invariants.ts", source, Mode::Gradual).expect("source should lower");
+    let obligations = &report.functions[0].obligations;
+    let entries: Vec<_> =
+        obligations.iter().filter(|obligation| obligation.name == "loop-entry").collect();
+    assert_eq!(entries.len(), 2, "{obligations:?}");
+    assert_eq!((entries[0].line, entries[0].column), (4, 6));
+    assert_eq!((entries[1].line, entries[1].column), (5, 6));
+    let decreases: Vec<_> = obligations
+        .iter()
+        .filter(|obligation| {
+            obligation.name == "loop-measure-nonnegative" || obligation.name == "loop-decreases"
+        })
+        .collect();
+    assert!(!decreases.is_empty(), "{obligations:?}");
+    assert!(
+        decreases.iter().all(|obligation| obligation.line == 6 && obligation.column == 6),
+        "{decreases:?}"
+    );
+}
+
+#[test]
+fn obligation_spans_handle_bom_crlf_and_utf16_columns() {
+    let source = "\u{FEFF}// @verified\r\n// @requires x >= 0\r\nfunction g(x: number): number { return x; }\r\n// @verified\r\n// @ensures result == 0\r\nfunction f(): number {\r\n  let s = \"😀\"; let a = g(1);\r\n  return 1;\r\n}\r\n";
+    let report = tsrs_proof::verify::verify_source("bom-span.ts", source, Mode::Gradual)
+        .expect("BOM/CRLF source should check and lower");
+    let function = &report.functions[1];
+    let call = function
+        .obligations
+        .iter()
+        .find(|obligation| obligation.name == "call-requires")
+        .expect("call obligation");
+    assert_eq!((call.line, call.column), (7, 25), "{call:?}");
+    let ensures = function
+        .obligations
+        .iter()
+        .find(|obligation| obligation.name == "ensures")
+        .expect("ensures obligation");
+    assert_eq!((ensures.line, ensures.column), (8, 3), "{ensures:?}");
+}
+
+#[test]
+fn ensures_obligation_uses_overridden_finally_return_span() {
+    let source = "// @verified\n// @ensures result == 1\nfunction f(): number {\n  try {\n    return 1;\n  } finally {\n    return 1;\n  }\n}\n";
+    let report =
+        verify_source("finally-span.ts", source, Mode::Gradual).expect("source should lower");
+    let ensures = report.functions[0]
+        .obligations
+        .iter()
+        .find(|obligation| obligation.name == "ensures")
+        .expect("ensures obligation");
+    assert_eq!((ensures.line, ensures.column), (7, 5), "{ensures:?}");
+}
+
+#[test]
+fn certificates_bind_obligation_spans() {
+    let source = "// @verified\nfunction f(): number {\n  // @assert true\n  return 1;\n}\n";
+    let program = lower_source("cert-span.ts", source).expect("source should lower");
+    let function = &program.functions[0];
+    let mut certificate =
+        certificate_for_function(function, &program, Mode::Gradual).expect("certificate");
+    assert!(!certificate.obligations.is_empty());
+    certificate.obligations[0].span.column += 1;
+    let error = replay_certificate(function, &program, Mode::Gradual, &certificate)
+        .expect_err("tampered obligation span must be rejected");
+    assert!(error.contains("does not match the regenerated obligation"), "{error}");
+}
+
+#[test]
+fn adjacent_and_unicode_separated_annotations_are_not_lost() {
+    let adjacent = "/** @verified */ /** @ensures false */\nfunction f(): number { return 1; }\n";
+    let report = verify_source("adjacent.ts", adjacent, Mode::Gradual)
+        .expect("adjacent comment source should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+    let separated =
+        "// @verified\nfunction f(): number {\u{2028}// @assert false\n  return 1;\n}\n";
+    let report = verify_source("separated.ts", separated, Mode::Gradual)
+        .expect("U+2028 separated source should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+    let paragraph =
+        "// @verified\nfunction f(): number {\u{2029}// @assert false\n  return 1;\n}\n";
+    let report = verify_source("paragraph.ts", paragraph, Mode::Gradual)
+        .expect("U+2029 separated source should lower");
+    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+}
+
+#[test]
+fn lexical_bindings_are_predeclared_for_tdz() {
+    let block = "// @verified\nfunction f(): number { let x = 0; do {\n  // @assert x == 0\n  break; let x = 1; } while (false); return 0; }\n";
+    let error = verify_source("tdz.ts", block, Mode::Gradual)
+        .expect_err("assertion referencing a later block binding must be rejected");
+    assert!(error.contains("used before its declaration"), "{error}");
+    let initializer = "// @verified\nfunction f(): number { let y = x; let x = 1; return y; }\n";
+    let error = verify_source("tdz-init.ts", initializer, Mode::Gradual)
+        .expect_err("initializer referencing a later binding must be rejected");
+    assert!(error.contains("used before its declaration"), "{error}");
+    let assignment =
+        "// @verified\nfunction f(): number { let x = 0; { x = 1; let x = 2; } return x; }\n";
+    let error = verify_source("tdz-assign.ts", assignment, Mode::Gradual)
+        .expect_err("assignment before a later binding must be rejected");
+    assert!(error.contains("used before its declaration"), "{error}");
+}
+
+#[test]
+fn classic_for_continue_with_switch_is_supported() {
+    let source = "// @verified\nfunction f(): number { for (let i = 0; i < 2; i++) { switch (i) { case 0: continue; } } return 1; }\n";
+    let report = verify_source("for-switch.ts", source, Mode::Gradual)
+        .expect("for loop with switch continue should lower");
+    assert!(!report.has_failures(), "{}", format_report(&report));
+}
+
+#[test]
+fn clause_provenance_is_recorded_separately_from_primary_span() {
+    let source = "// @verified\n// @requires x >= 0\n// @requires x <= 10\n// @ensures result == x + 1\n// @ensures result >= 1\nfunction g(x: number): number { return x + 1; }\n// @verified\nfunction f(): number { return g(2); }\n";
+    let report = verify_source("clauses.ts", source, Mode::Gradual).expect("source should lower");
+    let g = &report.functions[0];
+    assert!(
+        !g.obligations.iter().any(|obligation| obligation.name == "call-requires"),
+        "requires are checked at call sites"
+    );
+    let f = &report.functions[1];
+    let calls: Vec<_> =
+        f.obligations.iter().filter(|obligation| obligation.name == "call-requires").collect();
+    assert_eq!(calls.len(), 2, "{:?}", f.obligations);
+    assert_eq!(calls[0].line, calls[1].line);
+    assert_eq!(calls[0].column, calls[1].column);
+    let clauses: Vec<_> = calls.iter().map(|obligation| obligation.clause_span).collect();
+    assert!(clauses[0].is_some() && clauses[1].is_some(), "{clauses:?}");
+    assert_ne!(clauses[0], clauses[1], "{clauses:?}");
+    let ensures: Vec<_> =
+        g.obligations.iter().filter(|obligation| obligation.name == "ensures").collect();
+    assert_eq!(ensures.len(), 2, "{:?}", g.obligations);
+    assert_eq!(ensures[0].line, ensures[1].line);
+    assert_eq!(ensures[0].column, ensures[1].column);
+    let ensures_clauses: Vec<_> = ensures.iter().map(|obligation| obligation.clause_span).collect();
+    assert!(ensures_clauses[0].is_some() && ensures_clauses[1].is_some(), "{ensures_clauses:?}");
+    assert_ne!(ensures_clauses[0], ensures_clauses[1], "{ensures_clauses:?}");
+}
+
+#[test]
+fn raw_lowering_matches_checked_lowering_with_bom() {
+    let source = "// @verified\n// @ensures result == 1\nfunction f(): number { return 1; }\n";
+    let plain = lower_source("bom.ts", source).expect("plain lowering");
+    let with_bom = lower_source("bom.ts", &format!("\u{FEFF}{source}")).expect("BOM lowering");
+    assert_eq!(plain, with_bom);
+    let checked =
+        tsrs_proof::verify::verify_source("bom.ts", &format!("\u{FEFF}{source}"), Mode::Gradual)
+            .expect("checked BOM source");
+    assert!(!checked.has_failures(), "{}", format_report(&checked));
+}
+
+#[test]
+fn proof_diagnostics_do_not_duplicate_failed_obligations() {
+    let (_, report) = verify_source_diagnostics(
+        "duplicate.ts",
+        "// @ensures result == 0\nfunction f(): number { return 1; }\n",
+        Mode::Gradual,
+    )
+    .expect("source should verify to a report");
+    let diagnostics = proof_diagnostics(&report);
+    let ensures_failures = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.message.contains("ensures obligation failed"))
+        .count();
+    assert_eq!(ensures_failures, 1, "{diagnostics:?}");
+    let duplicated_errors = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.message.contains("ensures: no proof found"))
+        .count();
+    assert_eq!(duplicated_errors, 0, "{diagnostics:?}");
+}
+
+#[test]
+fn lowering_temporaries_avoid_parameter_names() {
+    let mut offset = 0usize;
+    for _ in 0..16 {
+        let source = format!(
+            "// @verified\nfunction f(__tsrs_switch_{offset}: number): number {{ switch (0) {{ default: return __tsrs_switch_{offset}; }} }}\n"
+        );
+        let found = source.find(" switch (").expect("switch statement") + 1;
+        if found == offset {
+            let report = verify_source("switch-collision.ts", &source, Mode::Gradual)
+                .expect("colliding parameter name should lower");
+            assert!(!report.has_failures(), "{}", format_report(&report));
+            return;
+        }
+        offset = found;
+    }
+    panic!("switch offset did not converge");
+}
+
+#[test]
+fn certificates_persist_and_replay_from_json() {
+    let source = "// @verified\n// @ensures result == 1\nfunction g(): number { return 1; }\n// @verified\n// @ensures result == 1\nfunction f(): number { return g(); }\n";
+    let program =
+        tsrs_proof::verify::verify_source_with_program("persist.ts", source, Mode::Gradual)
+            .expect("source should check")
+            .0;
+    let g = program.functions.iter().find(|function| function.name == "g").expect("g");
+    let f = program.functions.iter().find(|function| function.name == "f").expect("f");
+    let f_certificate = certificate_for_function(f, &program, Mode::Gradual)
+        .expect("f certificate should be issued");
+    let g_certificate =
+        certificate_for_function(g, &program, Mode::Gradual).expect("g certificate");
+    let json = f_certificate.to_json().expect("certificate should serialize");
+    let parsed = FunctionCertificate::from_json(&json).expect("certificate should parse");
+    assert_eq!(parsed.function, "f");
+    assert_eq!(parsed.mode, Mode::Gradual);
+    assert_eq!(parsed.dependencies.len(), 1);
+    replay_certificate(f, &program, Mode::Gradual, &parsed)
+        .expect("persisted certificate should replay");
+    let mut tampered = parsed;
+    tampered.function_ir.line += 1;
+    assert!(
+        replay_certificate(f, &program, Mode::Gradual, &tampered).is_err(),
+        "tampered persisted IR must fail replay"
+    );
+    let list = certificates_to_json(&[g_certificate, f_certificate]).expect("list serialize");
+    let parsed_list = certificates_from_json(&list).expect("list parse");
+    assert_eq!(parsed_list.len(), 2);
+    replay_certificate(g, &program, Mode::Gradual, &parsed_list[0])
+        .expect("first list certificate should replay");
+    replay_certificate(f, &program, Mode::Gradual, &parsed_list[1])
+        .expect("second list certificate should replay");
+    let error = FunctionCertificate::from_json("{not json").expect_err("malformed JSON must fail");
+    assert!(error.contains("cannot parse certificate"), "{error}");
+}
+
+#[test]
+fn program_certificate_deduplicates_shared_dependencies() {
+    let source = "// @verified\n// @ensures result == 1\nfunction c(): number { return 1; }\n// @verified\n// @ensures result == 1\nfunction b(): number { return c(); }\n// @verified\n// @ensures result == 1\nfunction a(): number { return b() + c() - c(); }\n";
+    let program = tsrs_proof::verify::verify_source_with_program("dedup.ts", source, Mode::Gradual)
+        .expect("source should verify")
+        .0;
+    let a = program.functions.iter().find(|function| function.name == "a").expect("a");
+    let certificate = certificate_for_function(a, &program, Mode::Gradual).expect("certificate");
+    assert_eq!(certificate.dependencies.len(), 2, "tree has direct b and c");
+    let program_certificate = ProgramCertificate::from_certificates(vec![certificate]);
+    let names: Vec<_> = program_certificate
+        .functions
+        .iter()
+        .map(|certificate| certificate.function.as_str())
+        .collect();
+    assert_eq!(names, ["a", "b", "c"]);
+    let json = program_certificate.to_json().expect("program certificate serialize");
+    assert_eq!(json.matches("\"function\":\"c\"").count(), 1, "{json}");
+    let parsed = ProgramCertificate::from_json(&json).expect("program certificate parse");
+    parsed.replay_all(&program, Mode::Gradual).expect("deduplicated certificate should replay");
+    let mut tampered = parsed;
+    let c = tampered
+        .functions
+        .iter_mut()
+        .find(|certificate| certificate.function == "c")
+        .expect("c certificate");
+    c.function_ir.line += 1;
+    let error = tampered.replay_all(&program, Mode::Gradual).expect_err("tampered c must fail");
+    assert!(error.contains("stale function IR"), "{error}");
+    let mut missing = ProgramCertificate::from_json(&json).expect("parse again");
+    missing.functions.retain(|certificate| certificate.function != "c");
+    let error = missing.replay_all(&program, Mode::Gradual).expect_err("missing c must fail");
+    assert!(error.contains("missing certificate for dependency c"), "{error}");
 }

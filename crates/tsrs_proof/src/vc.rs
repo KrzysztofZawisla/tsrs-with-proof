@@ -1,14 +1,15 @@
 //! Verification-condition generation and gradual verification.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::core::{CoreError, CoreReport, verify_function_core};
-use crate::ir::{BoolExpr, Expr, Function, NumExpr, Program, Stmt, StringExpr, Type};
-use crate::kernel::{Formula, Lin, Rat, prove_checked};
+use crate::ir::{BoolExpr, Expr, Function, NumExpr, Program, SourceSpan, Stmt, StringExpr, Type};
+use crate::kernel::{Formula, Lin, Proof, Rat, prove_checked_term};
 
 /// How much of a program is verified.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
     Off,
     Gradual,
@@ -42,7 +43,8 @@ pub struct Obligation {
     pub name: String,
     pub context: Vec<Formula>,
     pub goal: Formula,
-    pub line: u32,
+    pub span: SourceSpan,
+    pub clause_span: Option<SourceSpan>,
 }
 
 /// A checked obligation, for reports.
@@ -50,10 +52,195 @@ pub struct Obligation {
 pub struct ObligationReport {
     pub name: String,
     pub line: u32,
+    pub column: u32,
+    pub span: SourceSpan,
+    pub clause_span: Option<SourceSpan>,
     pub goal: String,
     pub context: Vec<String>,
     pub proved: bool,
     pub error: Option<String>,
+}
+
+/// One obligation with its checked proof term.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ObligationCertificate {
+    pub name: String,
+    pub line: u32,
+    pub column: u32,
+    pub span: SourceSpan,
+    pub clause_span: Option<SourceSpan>,
+    pub context: Vec<Formula>,
+    pub goal: Formula,
+    pub proof: Proof,
+}
+
+#[derive(Clone, Debug)]
+struct ObligationTemplate {
+    name: String,
+    line: u32,
+    column: u32,
+    span: SourceSpan,
+    clause_span: Option<SourceSpan>,
+    context: Vec<Formula>,
+    goal: Formula,
+}
+
+/// A replayable certificate for one verified function.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FunctionCertificate {
+    pub function: String,
+    pub function_ir: Function,
+    pub mode: Mode,
+    pub obligations: Vec<ObligationCertificate>,
+    pub trusted_dependencies: Vec<String>,
+    pub trusted_function_irs: Vec<Function>,
+    pub dependencies: Vec<FunctionCertificate>,
+}
+
+impl FunctionCertificate {
+    /// Serialize the certificate to JSON for persistence.
+    pub fn to_json(&self) -> Result<String, String> {
+        serde_json::to_string(self)
+            .map_err(|error| format!("cannot serialize certificate: {error}"))
+    }
+
+    /// Parse a persisted JSON certificate. Replay validation is still required.
+    pub fn from_json(json: &str) -> Result<FunctionCertificate, String> {
+        serde_json::from_str(json).map_err(|error| format!("cannot parse certificate: {error}"))
+    }
+}
+
+/// Serialize a list of certificates for a program.
+pub fn certificates_to_json(certificates: &[FunctionCertificate]) -> Result<String, String> {
+    serde_json::to_string(certificates)
+        .map_err(|error| format!("cannot serialize certificates: {error}"))
+}
+
+/// Parse a persisted list of certificates. Replay validation is still required.
+pub fn certificates_from_json(json: &str) -> Result<Vec<FunctionCertificate>, String> {
+    serde_json::from_str(json).map_err(|error| format!("cannot parse certificates: {error}"))
+}
+
+/// A dependency-free per-function certificate used by [`ProgramCertificate`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FlatFunctionCertificate {
+    pub function: String,
+    pub function_ir: Function,
+    pub mode: Mode,
+    pub obligations: Vec<ObligationCertificate>,
+    pub trusted_dependencies: Vec<String>,
+    pub trusted_function_irs: Vec<Function>,
+    pub dependency_names: Vec<String>,
+}
+
+/// A flat, shared-dependency-deduplicated set of certificates for one program.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ProgramCertificate {
+    pub functions: Vec<FlatFunctionCertificate>,
+}
+
+impl ProgramCertificate {
+    /// Flatten function certificates (with their dependency trees) into one
+    /// certificate per function, eliminating shared subgraphs.
+    pub fn from_certificates(certificates: Vec<FunctionCertificate>) -> ProgramCertificate {
+        let mut functions = BTreeMap::new();
+        for certificate in certificates {
+            flatten_certificate(certificate, &mut functions);
+        }
+        ProgramCertificate { functions: functions.into_values().collect() }
+    }
+
+    pub fn contains(&self, function: &str) -> bool {
+        self.functions.iter().any(|certificate| certificate.function == function)
+    }
+
+    pub fn to_json(&self) -> Result<String, String> {
+        serde_json::to_string(self)
+            .map_err(|error| format!("cannot serialize program certificate: {error}"))
+    }
+
+    pub fn from_json(json: &str) -> Result<ProgramCertificate, String> {
+        serde_json::from_str(json)
+            .map_err(|error| format!("cannot parse program certificate: {error}"))
+    }
+
+    /// Replay every stored certificate against the current program and mode.
+    pub fn replay_all(&self, program: &Program, mode: Mode) -> Result<(), String> {
+        let mut map = BTreeMap::new();
+        for certificate in &self.functions {
+            if map.insert(certificate.function.as_str(), certificate).is_some() {
+                return Err(format!("duplicate certificate for {}", certificate.function));
+            }
+            if function_named(program, &certificate.function).is_none() {
+                return Err(format!("certificate for unknown function {}", certificate.function));
+            }
+        }
+        let mut visiting = BTreeSet::new();
+        let mut done = BTreeSet::new();
+        for certificate in &self.functions {
+            replay_flat_certificate(certificate, program, mode, &map, &mut visiting, &mut done)?;
+        }
+        Ok(())
+    }
+}
+
+fn flatten_certificate(
+    certificate: FunctionCertificate,
+    functions: &mut BTreeMap<String, FlatFunctionCertificate>,
+) {
+    let dependency_names =
+        certificate.dependencies.iter().map(|dependency| dependency.function.clone()).collect();
+    for dependency in certificate.dependencies {
+        flatten_certificate(dependency, functions);
+    }
+    functions.entry(certificate.function.clone()).or_insert(FlatFunctionCertificate {
+        function: certificate.function,
+        function_ir: certificate.function_ir,
+        mode: certificate.mode,
+        obligations: certificate.obligations,
+        trusted_dependencies: certificate.trusted_dependencies,
+        trusted_function_irs: certificate.trusted_function_irs,
+        dependency_names,
+    });
+}
+
+fn replay_flat_certificate(
+    certificate: &FlatFunctionCertificate,
+    program: &Program,
+    mode: Mode,
+    map: &BTreeMap<&str, &FlatFunctionCertificate>,
+    visiting: &mut BTreeSet<String>,
+    done: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    if done.contains(&certificate.function) {
+        return Ok(());
+    }
+    if !visiting.insert(certificate.function.clone()) {
+        return Err(format!("dependency cycle in certificates at {}", certificate.function));
+    }
+    let function = function_named(program, &certificate.function)
+        .ok_or_else(|| format!("certificate for unknown function {}", certificate.function))?;
+    let dependency_names = check_certificate_own(
+        function,
+        program,
+        mode,
+        &certificate.function,
+        &certificate.function_ir,
+        certificate.mode,
+        &certificate.obligations,
+        &certificate.trusted_dependencies,
+        &certificate.trusted_function_irs,
+        &certificate.dependency_names,
+    )?;
+    for dependency in dependency_names {
+        let nested = map
+            .get(dependency.as_str())
+            .ok_or_else(|| format!("missing certificate for dependency {dependency}"))?;
+        replay_flat_certificate(nested, program, mode, map, visiting, done)?;
+    }
+    visiting.remove(&certificate.function);
+    done.insert(certificate.function.clone());
+    Ok(())
 }
 
 /// The verification report for one function.
@@ -112,6 +299,7 @@ struct State {
     arrays: BTreeMap<String, Vec<NumExpr>>,
     string_arrays: BTreeMap<String, Vec<StringExpr>>,
     strings: BTreeMap<String, String>,
+    symbolic_strings: BTreeSet<String>,
     types: BTreeMap<String, Type>,
 }
 
@@ -138,7 +326,14 @@ impl State {
 
     fn insert_string(&mut self, name: String, value: String) {
         self.types.insert(name.clone(), Type::String);
+        self.symbolic_strings.remove(&name);
         self.strings.insert(name, value);
+    }
+
+    fn insert_symbolic_string(&mut self, name: String) {
+        self.types.insert(name.clone(), Type::String);
+        self.strings.remove(&name);
+        self.symbolic_strings.insert(name);
     }
 
     fn array_of(&self, name: &str) -> Option<&Vec<NumExpr>> {
@@ -164,6 +359,7 @@ struct Path {
     cond: Vec<Formula>,
     flow: Flow,
     return_value: Option<Expr>,
+    return_span: Option<SourceSpan>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,6 +390,7 @@ struct VcContext<'a> {
     never_panics: bool,
     old_nums: BTreeMap<String, NumExpr>,
     old_bools: BTreeMap<String, BoolExpr>,
+    try_depth: usize,
 }
 
 impl<'a> VcContext<'a> {
@@ -212,20 +409,35 @@ impl<'a> VcContext<'a> {
             never_panics: function.never_panics,
             old_nums: BTreeMap::new(),
             old_bools: BTreeMap::new(),
+            try_depth: 0,
         }
     }
 
     fn fresh(&mut self, prefix: &str) -> String {
         self.counter += 1;
-        format!("{prefix}_{}", self.counter)
+        // Internal names must never collide with a source identifier, so use
+        // a `#` that cannot appear in a TypeScript identifier.
+        format!("#{prefix}_{}", self.counter)
     }
 
-    fn add_obligation(&mut self, name: &str, context: &[Formula], goal: Formula, line: u32) {
+    fn add_obligation(&mut self, name: &str, context: &[Formula], goal: Formula, span: SourceSpan) {
+        self.add_obligation_with_clause(name, context, goal, span, None);
+    }
+
+    fn add_obligation_with_clause(
+        &mut self,
+        name: &str,
+        context: &[Formula],
+        goal: Formula,
+        span: SourceSpan,
+        clause_span: Option<SourceSpan>,
+    ) {
         self.obligations.push(Obligation {
             name: name.to_owned(),
             context: context.to_vec(),
             goal,
-            line,
+            span,
+            clause_span,
         });
     }
 
@@ -290,6 +502,17 @@ pub fn verify_program(program: &Program, mode: Mode) -> ProgramReport {
 
 /// Verify one function.
 pub fn verify_function(function: &Function, program: &Program, mode: Mode) -> FunctionReport {
+    verify_function_inner(function, program, mode, None, None, true)
+}
+
+fn verify_function_inner(
+    function: &Function,
+    program: &Program,
+    mode: Mode,
+    certificate_out: Option<&mut Option<FunctionCertificate>>,
+    mut template_out: Option<&mut Vec<ObligationTemplate>>,
+    prove: bool,
+) -> FunctionReport {
     if mode == Mode::Off {
         return FunctionReport {
             name: function.name.clone(),
@@ -317,8 +540,7 @@ pub fn verify_function(function: &Function, program: &Program, mode: Mode) -> Fu
             errors: Vec::new(),
         };
     }
-    let has_contracts = !function.requires.is_empty() || !function.ensures.is_empty();
-    let declared = function.verified || has_contracts;
+    let declared = is_declared(function);
     if !declared {
         if mode == Mode::Strict {
             return FunctionReport {
@@ -347,6 +569,16 @@ pub fn verify_function(function: &Function, program: &Program, mode: Mode) -> Fu
             axioms: Vec::new(),
             warnings: Vec::new(),
             errors: vec!["ensures on void functions is not supported".to_owned()],
+        };
+    }
+    if is_recursive(program, function) {
+        return FunctionReport {
+            name: function.name.clone(),
+            status: FunctionStatus::Failed,
+            obligations: Vec::new(),
+            axioms: Vec::new(),
+            warnings: Vec::new(),
+            errors: vec![format!("recursive function {} is not supported", function.name)],
         };
     }
     let mut ctx = VcContext::new(program, function, mode);
@@ -394,14 +626,7 @@ pub fn verify_function(function: &Function, program: &Program, mode: Mode) -> Fu
                 };
             }
             Type::String => {
-                return FunctionReport {
-                    name: function.name.clone(),
-                    status: FunctionStatus::Unsupported,
-                    obligations: Vec::new(),
-                    axioms: Vec::new(),
-                    warnings: Vec::new(),
-                    errors: vec!["string parameters are not supported".to_owned()],
-                };
+                state.insert_symbolic_string(param.name.clone());
             }
         }
     }
@@ -450,7 +675,8 @@ pub fn verify_function(function: &Function, program: &Program, mode: Mode) -> Fu
             }
         }
     }
-    let initial = vec![Path { state, cond, flow: Flow::Normal, return_value: None }];
+    let initial =
+        vec![Path { state, cond, flow: Flow::Normal, return_value: None, return_span: None }];
     let fallthrough = match process_stmts(&function.body, initial, &mut ctx) {
         Ok(paths) => paths,
         Err(error) => {
@@ -474,10 +700,54 @@ pub fn verify_function(function: &Function, program: &Program, mode: Mode) -> Fu
         }
     }
     let mut obligation_reports = Vec::new();
+    let want_certificate = certificate_out.is_some();
+    let mut certificate_obligations = Vec::new();
     for obligation in &ctx.obligations {
-        let result = prove_checked(&obligation.context, &obligation.goal);
+        if let Some(out) = template_out.as_mut() {
+            out.push(ObligationTemplate {
+                name: obligation.name.clone(),
+                line: obligation.span.line,
+                column: obligation.span.column,
+                span: obligation.span,
+                clause_span: obligation.clause_span,
+                context: obligation.context.clone(),
+                goal: obligation.goal.clone(),
+            });
+        }
+        if !prove {
+            obligation_reports.push(ObligationReport {
+                name: obligation.name.clone(),
+                line: obligation.span.line,
+                column: obligation.span.column,
+                span: obligation.span,
+                clause_span: obligation.clause_span,
+                goal: obligation.goal.to_string(),
+                context: obligation.context.iter().map(ToString::to_string).collect(),
+                proved: false,
+                error: None,
+            });
+            continue;
+        }
+        let result = prove_checked_term(&obligation.context, &obligation.goal);
         let (proved, error) = match result {
-            Ok(_) => (true, None),
+            Ok((checked, proof)) if checked == obligation.goal => {
+                if want_certificate {
+                    certificate_obligations.push(ObligationCertificate {
+                        name: obligation.name.clone(),
+                        line: obligation.span.line,
+                        column: obligation.span.column,
+                        span: obligation.span,
+                        clause_span: obligation.clause_span,
+                        context: obligation.context.clone(),
+                        goal: obligation.goal.clone(),
+                        proof,
+                    });
+                }
+                (true, None)
+            }
+            Ok((checked, _)) => {
+                (false, Some(format!("kernel checked a different formula: {checked:?}")))
+            }
             Err(error) => (false, Some(error.to_string())),
         };
         if let Some(error) = &error {
@@ -485,7 +755,10 @@ pub fn verify_function(function: &Function, program: &Program, mode: Mode) -> Fu
         }
         obligation_reports.push(ObligationReport {
             name: obligation.name.clone(),
-            line: obligation.line,
+            line: obligation.span.line,
+            column: obligation.span.column,
+            span: obligation.span,
+            clause_span: obligation.clause_span,
             goal: obligation.goal.to_string(),
             context: obligation.context.iter().map(ToString::to_string).collect(),
             proved,
@@ -494,6 +767,19 @@ pub fn verify_function(function: &Function, program: &Program, mode: Mode) -> Fu
     }
     let status =
         if ctx.errors.is_empty() { FunctionStatus::Verified } else { FunctionStatus::Failed };
+    if let Some(out) = certificate_out
+        && status == FunctionStatus::Verified
+    {
+        *out = Some(FunctionCertificate {
+            function: function.name.clone(),
+            function_ir: function.clone(),
+            mode,
+            obligations: certificate_obligations,
+            trusted_dependencies: Vec::new(),
+            trusted_function_irs: Vec::new(),
+            dependencies: Vec::new(),
+        });
+    }
     FunctionReport {
         name: function.name.clone(),
         status,
@@ -504,8 +790,653 @@ pub fn verify_function(function: &Function, program: &Program, mode: Mode) -> Fu
     }
 }
 
+fn function_named<'a>(program: &'a Program, name: &str) -> Option<&'a Function> {
+    program.functions.iter().find(|candidate| candidate.name == name)
+}
+
+fn check_obligation_templates(
+    function_name: &str,
+    templates: &[ObligationTemplate],
+    obligations: &[ObligationCertificate],
+) -> Result<(), String> {
+    if templates.len() != obligations.len() {
+        return Err(format!(
+            "certificate for {function_name} has {} obligations, regenerated obligations have {}",
+            obligations.len(),
+            templates.len()
+        ));
+    }
+    for (index, (provided, regenerated)) in obligations.iter().zip(templates.iter()).enumerate() {
+        if provided.name != regenerated.name
+            || provided.span != regenerated.span
+            || provided.line != regenerated.line
+            || provided.column != regenerated.column
+            || provided.clause_span != regenerated.clause_span
+        {
+            return Err(format!(
+                "certificate obligation #{index} does not match the regenerated obligation"
+            ));
+        }
+        if provided.context != regenerated.context || provided.goal != regenerated.goal {
+            return Err(format!(
+                "certificate obligation {} does not match the regenerated context or goal",
+                regenerated.name
+            ));
+        }
+        let conclusion =
+            crate::kernel::check(&regenerated.context, &provided.proof).map_err(|error| {
+                format!(
+                    "certificate obligation {} rejected by the kernel: {error}",
+                    regenerated.name
+                )
+            })?;
+        if conclusion != regenerated.goal {
+            return Err(format!(
+                "certificate obligation {} proved {conclusion:?}, expected {:?}",
+                regenerated.name, regenerated.goal
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn regenerate_obligations(
+    function: &Function,
+    program: &Program,
+    mode: Mode,
+) -> Result<Vec<ObligationTemplate>, String> {
+    let mut templates = Vec::new();
+    let report = verify_function_inner(function, program, mode, None, Some(&mut templates), false);
+    if report.status != FunctionStatus::Verified {
+        return Err(format!(
+            "function {} does not regenerate as verified: {}",
+            function.name,
+            report.errors.join("; ")
+        ));
+    }
+    Ok(templates)
+}
+
+fn issue_certificate(
+    function: &Function,
+    program: &Program,
+    mode: Mode,
+) -> Result<FunctionCertificate, String> {
+    let mut certificate = None;
+    let report = verify_function_inner(function, program, mode, Some(&mut certificate), None, true);
+    if report.status != FunctionStatus::Verified {
+        return Err(format!(
+            "function {} is not verified: {}",
+            function.name,
+            report.errors.join("; ")
+        ));
+    }
+    let mut certificate =
+        certificate.ok_or_else(|| format!("function {} produced no certificate", function.name))?;
+    let mut trusted_dependencies = BTreeSet::new();
+    let mut trusted_function_irs = Vec::new();
+    let mut dependencies = Vec::new();
+    for name in collect_calls(&function.body) {
+        let Some(dependency) = function_named(program, &name) else {
+            continue;
+        };
+        if dependency.trusted {
+            trusted_dependencies.insert(name);
+            trusted_function_irs.push(dependency.clone());
+        } else if is_declared(dependency) {
+            dependencies.push(issue_certificate(dependency, program, mode)?);
+        }
+    }
+    dependencies.sort_by(|left, right| left.function.cmp(&right.function));
+    trusted_function_irs.sort_by(|left, right| left.name.cmp(&right.name));
+    certificate.trusted_dependencies = trusted_dependencies.into_iter().collect();
+    certificate.trusted_function_irs = trusted_function_irs;
+    certificate.dependencies = dependencies;
+    Ok(certificate)
+}
+
+/// Verify one function and return a replayable certificate on success.
+pub fn certificate_for_function(
+    function: &Function,
+    program: &Program,
+    mode: Mode,
+) -> Result<FunctionCertificate, String> {
+    let report = verify_program(program, mode);
+    let target = report
+        .functions
+        .iter()
+        .find(|report| report.name == function.name)
+        .ok_or_else(|| format!("function {} is not in the program", function.name))?;
+    let program_function = function_named(program, &function.name)
+        .ok_or_else(|| format!("function {} is not in the program", function.name))?;
+    if *program_function != *function {
+        return Err(format!("function {} does not match the program", function.name));
+    }
+    if target.status != FunctionStatus::Verified {
+        return Err(format!(
+            "function {} is not verified: {}",
+            function.name,
+            target.errors.join("; ")
+        ));
+    }
+    issue_certificate(function, program, mode)
+}
+
+/// Regenerate a function's obligations without proof search and check the
+/// certificate's proof terms and dependency certificates against them.
+pub fn replay_certificate(
+    function: &Function,
+    program: &Program,
+    mode: Mode,
+    certificate: &FunctionCertificate,
+) -> Result<(), String> {
+    let dependency_names: Vec<String> =
+        certificate.dependencies.iter().map(|dependency| dependency.function.clone()).collect();
+    let declared_names = check_certificate_own(
+        function,
+        program,
+        mode,
+        &certificate.function,
+        &certificate.function_ir,
+        certificate.mode,
+        &certificate.obligations,
+        &certificate.trusted_dependencies,
+        &certificate.trusted_function_irs,
+        &dependency_names,
+    )?;
+    for name in declared_names {
+        let dependency = function_named(program, &name)
+            .ok_or_else(|| format!("missing dependency {name} in the program"))?;
+        let dependency_certificate = certificate
+            .dependencies
+            .iter()
+            .find(|candidate| candidate.function == name)
+            .ok_or_else(|| format!("missing certificate for dependency {name}"))?;
+        replay_certificate(dependency, program, mode, dependency_certificate)?;
+    }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments, reason = "shared by nested and flat certificate replay")]
+fn check_certificate_own(
+    function: &Function,
+    program: &Program,
+    mode: Mode,
+    certificate_function: &str,
+    certificate_ir: &Function,
+    certificate_mode: Mode,
+    obligations: &[ObligationCertificate],
+    certificate_trusted_dependencies: &[String],
+    certificate_trusted_function_irs: &[Function],
+    dependency_names: &[String],
+) -> Result<Vec<String>, String> {
+    if certificate_function != function.name {
+        return Err(format!(
+            "certificate names function {}, expected {}",
+            certificate_function, function.name
+        ));
+    }
+    if *certificate_ir != *function {
+        return Err(format!("certificate for {} has stale function IR", function.name));
+    }
+    let program_function = function_named(program, &function.name)
+        .ok_or_else(|| format!("function {} is not in the program", function.name))?;
+    if *program_function != *function {
+        return Err(format!("function {} does not match the program", function.name));
+    }
+    if certificate_mode != mode {
+        return Err(format!(
+            "certificate for {} was issued in {:?} mode, replay requested {:?}",
+            function.name, certificate_mode, mode
+        ));
+    }
+    let templates = regenerate_obligations(function, program, mode)?;
+    check_obligation_templates(&function.name, &templates, obligations)?;
+    let mut trusted_dependencies = Vec::new();
+    let mut trusted_function_irs = Vec::new();
+    let mut declared_dependencies = Vec::new();
+    for name in collect_calls(&function.body) {
+        let Some(dependency) = function_named(program, &name) else {
+            continue;
+        };
+        if dependency.trusted {
+            trusted_dependencies.push(name);
+            trusted_function_irs.push(dependency.clone());
+        } else if is_declared(dependency) {
+            declared_dependencies.push(dependency);
+        }
+    }
+    trusted_dependencies.sort();
+    trusted_function_irs.sort_by(|left, right| left.name.cmp(&right.name));
+    if certificate_trusted_dependencies != trusted_dependencies {
+        return Err(format!(
+            "trusted dependency assumptions of certificate for {} do not match the program",
+            function.name
+        ));
+    }
+    if certificate_trusted_function_irs != trusted_function_irs {
+        return Err(format!(
+            "trusted dependency contracts of certificate for {} do not match the program",
+            function.name
+        ));
+    }
+    declared_dependencies.sort_by(|left, right| left.name.cmp(&right.name));
+    let expected_names: Vec<&str> =
+        declared_dependencies.iter().map(|dependency| dependency.name.as_str()).collect();
+    let mut provided_names: Vec<&str> = dependency_names.iter().map(String::as_str).collect();
+    provided_names.sort_unstable();
+    if expected_names != provided_names {
+        return Err(format!(
+            "dependency certificates of {} do not match the program",
+            function.name
+        ));
+    }
+    Ok(declared_dependencies.iter().map(|dependency| dependency.name.clone()).collect())
+}
+
+fn is_declared(function: &Function) -> bool {
+    !function.trusted
+        && (function.verified
+            || !function.requires.is_empty()
+            || !function.ensures.is_empty()
+            || function.total
+            || function.never_panics)
+}
+
+fn is_recursive(program: &Program, function: &Function) -> bool {
+    if !is_declared(function) {
+        return false;
+    }
+    let mut stack: Vec<String> = collect_calls(&function.body).into_iter().collect();
+    let mut visited = BTreeSet::new();
+    while let Some(name) = stack.pop() {
+        if name == function.name {
+            return true;
+        }
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        let Some(callee) = program.functions.iter().find(|candidate| candidate.name == name) else {
+            continue;
+        };
+        if !is_declared(callee) {
+            continue;
+        }
+        stack.extend(collect_calls(&callee.body));
+    }
+    false
+}
+
+/// Check that contracts only name parameters (or `result`/`old(param)` where
+/// allowed) and that postconditions do not use bare reassigned parameters.
+pub fn validate_contracts(function: &Function) -> Result<(), String> {
+    if function.decreases.is_some() {
+        return Err(format!(
+            "function-level @decreases on {} is not supported; put @decreases on a loop",
+            function.name
+        ));
+    }
+    let assigned = assigned_vars(&function.body);
+    for requires in &function.requires {
+        validate_contract_formula(function, requires, false, &assigned)?;
+    }
+    for ensures in &function.ensures {
+        validate_contract_formula(function, ensures, true, &assigned)?;
+    }
+    Ok(())
+}
+
+fn validate_contract_formula(
+    function: &Function,
+    formula: &BoolExpr,
+    is_ensures: bool,
+    assigned: &BTreeSet<String>,
+) -> Result<(), String> {
+    let mut vars = Vec::new();
+    collect_contract_vars(formula, &mut vars)?;
+    for (name, is_bool) in vars {
+        let expected = if is_bool { Type::Boolean } else { Type::Number };
+        if name == "result" {
+            if !is_ensures {
+                return Err(format!("result is only allowed in @ensures of {}", function.name));
+            }
+            if function.return_type != expected {
+                return Err(format!("result in @ensures of {} has the wrong type", function.name));
+            }
+            continue;
+        }
+        if let Some(parameter) = name.strip_prefix("old(").and_then(|rest| rest.strip_suffix(')')) {
+            if !is_ensures {
+                return Err(format!(
+                    "old({parameter}) is only allowed in @ensures of {}",
+                    function.name
+                ));
+            }
+            let Some(param) = function.params.iter().find(|param| param.name == parameter) else {
+                return Err(format!(
+                    "old({parameter}) in @ensures of {} refers to an unknown parameter",
+                    function.name
+                ));
+            };
+            if param.ty != expected {
+                return Err(format!(
+                    "old({parameter}) in @ensures of {} has the wrong type",
+                    function.name
+                ));
+            }
+            continue;
+        }
+        let Some(param) = function.params.iter().find(|param| param.name == name) else {
+            return Err(format!("unknown contract variable {name} in function {}", function.name));
+        };
+        if param.ty != expected {
+            return Err(format!(
+                "contract variable {name} in function {} has the wrong type",
+                function.name
+            ));
+        }
+        if is_ensures && assigned.contains(&name) {
+            return Err(format!(
+                "postcondition of {} refers to reassigned parameter {name}; use old({name})",
+                function.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn collect_contract_vars(
+    expression: &BoolExpr,
+    out: &mut Vec<(String, bool)>,
+) -> Result<(), String> {
+    match expression {
+        BoolExpr::Await(value) | BoolExpr::Not(value) => collect_contract_vars(value, out),
+        BoolExpr::True | BoolExpr::False => Ok(()),
+        BoolExpr::Var(name) => {
+            out.push((name.clone(), true));
+            Ok(())
+        }
+        BoolExpr::And(left, right)
+        | BoolExpr::Or(left, right)
+        | BoolExpr::Implies(left, right)
+        | BoolExpr::Iff(left, right) => {
+            collect_contract_vars(left, out)?;
+            collect_contract_vars(right, out)
+        }
+        BoolExpr::Compare(_, left, right) => {
+            collect_contract_num_vars(left, out)?;
+            collect_contract_num_vars(right, out)
+        }
+        BoolExpr::StringEq { .. } | BoolExpr::StringMethod { .. } | BoolExpr::Call { .. } => {
+            Err("unsupported expression in contract".to_owned())
+        }
+    }
+}
+
+fn collect_contract_num_vars(
+    expression: &NumExpr,
+    out: &mut Vec<(String, bool)>,
+) -> Result<(), String> {
+    match expression {
+        NumExpr::Await(value) | NumExpr::Neg(value) => collect_contract_num_vars(value, out),
+        NumExpr::Const(_) => Ok(()),
+        NumExpr::Var(name) => {
+            out.push((name.clone(), false));
+            Ok(())
+        }
+        NumExpr::Add(left, right)
+        | NumExpr::Sub(left, right)
+        | NumExpr::Mul(left, right)
+        | NumExpr::Div { left, right, .. } => {
+            collect_contract_num_vars(left, out)?;
+            collect_contract_num_vars(right, out)
+        }
+        NumExpr::Call { .. }
+        | NumExpr::Index { .. }
+        | NumExpr::Length { .. }
+        | NumExpr::StringLength(_)
+        | NumExpr::StringMethod { .. } => Err("unsupported expression in contract".to_owned()),
+    }
+}
+
+fn program_has_function(program: &Program, name: &str) -> bool {
+    program.functions.iter().any(|function| function.name == name)
+}
+
+fn bool_expr_has_user_call(expression: &BoolExpr, program: &Program) -> bool {
+    match expression {
+        BoolExpr::Await(value) | BoolExpr::Not(value) => bool_expr_has_user_call(value, program),
+        BoolExpr::True | BoolExpr::False | BoolExpr::Var(_) => false,
+        BoolExpr::And(left, right)
+        | BoolExpr::Or(left, right)
+        | BoolExpr::Implies(left, right)
+        | BoolExpr::Iff(left, right) => {
+            bool_expr_has_user_call(left, program) || bool_expr_has_user_call(right, program)
+        }
+        BoolExpr::Compare(_, left, right) => {
+            num_expr_has_user_call(left, program) || num_expr_has_user_call(right, program)
+        }
+        BoolExpr::StringEq { left, right } => {
+            string_expr_has_user_call(left, program) || string_expr_has_user_call(right, program)
+        }
+        BoolExpr::StringMethod { object, args, .. } => {
+            string_expr_has_user_call(object, program)
+                || args.iter().any(|argument| expr_has_user_call(argument, program))
+        }
+        BoolExpr::Call { name, args, .. } => {
+            program_has_function(program, name)
+                || args.iter().any(|argument| expr_has_user_call(argument, program))
+        }
+    }
+}
+
+fn num_expr_has_user_call(expression: &NumExpr, program: &Program) -> bool {
+    match expression {
+        NumExpr::Await(value) | NumExpr::Neg(value) => num_expr_has_user_call(value, program),
+        NumExpr::Const(_) | NumExpr::Var(_) | NumExpr::Index { .. } | NumExpr::Length { .. } => {
+            false
+        }
+        NumExpr::Add(left, right)
+        | NumExpr::Sub(left, right)
+        | NumExpr::Mul(left, right)
+        | NumExpr::Div { left, right, .. } => {
+            num_expr_has_user_call(left, program) || num_expr_has_user_call(right, program)
+        }
+        NumExpr::Call { name, args, .. } => {
+            program_has_function(program, name)
+                || args.iter().any(|argument| expr_has_user_call(argument, program))
+        }
+        NumExpr::StringLength(value) => string_expr_has_user_call(value, program),
+        NumExpr::StringMethod { object, args, .. } => {
+            string_expr_has_user_call(object, program)
+                || args.iter().any(|argument| expr_has_user_call(argument, program))
+        }
+    }
+}
+
+fn string_expr_has_user_call(expression: &StringExpr, program: &Program) -> bool {
+    match expression {
+        StringExpr::Await(value) => string_expr_has_user_call(value, program),
+        StringExpr::Const(_) | StringExpr::Var(_) | StringExpr::Index { .. } => false,
+        StringExpr::Concat(left, right) => {
+            string_expr_has_user_call(left, program) || string_expr_has_user_call(right, program)
+        }
+        StringExpr::ArrayIndex { array, .. } => string_expr_has_user_call(array, program),
+        StringExpr::Method { object, args, .. } => {
+            string_expr_has_user_call(object, program)
+                || args.iter().any(|argument| expr_has_user_call(argument, program))
+        }
+    }
+}
+
+fn expr_has_user_call(expression: &Expr, program: &Program) -> bool {
+    match expression {
+        Expr::Await(value) => expr_has_user_call(value, program),
+        Expr::Var(_) | Expr::String(_) | Expr::Index { .. } | Expr::Error(_) => false,
+        Expr::Num(value) => num_expr_has_user_call(value, program),
+        Expr::Bool(value) => bool_expr_has_user_call(value, program),
+        Expr::Call { name, args, .. } => {
+            program_has_function(program, name)
+                || args.iter().any(|argument| expr_has_user_call(argument, program))
+        }
+        Expr::Array(elements) => {
+            elements.iter().any(|element| expr_has_user_call(element, program))
+        }
+        Expr::StringArray(elements) => {
+            elements.iter().any(|element| string_expr_has_user_call(element, program))
+        }
+        Expr::StringConcat { left, right } => {
+            string_expr_has_user_call(left, program) || string_expr_has_user_call(right, program)
+        }
+        Expr::StringSplit { object, separator, limit } => {
+            string_expr_has_user_call(object, program)
+                || string_expr_has_user_call(separator, program)
+                || limit.as_ref().is_some_and(|limit| num_expr_has_user_call(limit, program))
+        }
+        Expr::StringArrayIndex { array, .. } => expr_has_user_call(array, program),
+        Expr::StringValue(value) | Expr::DynamicError(value) => {
+            string_expr_has_user_call(value, program)
+        }
+    }
+}
+
+fn havoc_loop_state(
+    state: &State,
+    body: &[Stmt],
+    ctx: &mut VcContext<'_>,
+) -> Result<State, String> {
+    let mut havoc = state.clone();
+    for name in assigned_vars(body) {
+        let Some(ty) = state.type_of(&name) else {
+            continue;
+        };
+        let fresh = ctx.fresh("loop");
+        match ty {
+            Type::Number => havoc.insert_num(name, NumExpr::Var(fresh)),
+            Type::Boolean => havoc.insert_bool(name, BoolExpr::Var(fresh)),
+            Type::Void => return Err(format!("void variable {name} in loop")),
+            Type::NumberArray => {
+                return Err(format!("array variable {name} assigned in loop is not supported"));
+            }
+            Type::StringArray => {
+                return Err(format!(
+                    "string array variable {name} assigned in loop is not supported"
+                ));
+            }
+            Type::String => {
+                return Err(format!("string variable {name} assigned in loop is not supported"));
+            }
+        }
+    }
+    Ok(havoc)
+}
+
+fn process_loop_body_paths(
+    body_paths: Vec<Path>,
+    invariant_expr: &BoolExpr,
+    invariant_clauses: &[(BoolExpr, SourceSpan)],
+    measure_before: Option<&NumExpr>,
+    decreases: Option<&NumExpr>,
+    invariant_spans: &[SourceSpan],
+    loop_span: SourceSpan,
+    decreases_span: SourceSpan,
+    ctx: &mut VcContext<'_>,
+) -> Result<(Vec<Path>, Vec<Path>, Vec<Path>, bool), String> {
+    let mut break_paths = Vec::new();
+    let mut throw_paths = Vec::new();
+    let mut return_paths = Vec::new();
+    let mut can_continue = false;
+    for mut body_path in body_paths {
+        if let Flow::Throw(_) = body_path.flow {
+            throw_paths.push(body_path);
+            continue;
+        }
+        if body_path.flow == Flow::Return {
+            return_paths.push(body_path);
+            continue;
+        }
+        let body_state = body_path.state.clone();
+        let mut invariant_after = Formula::True;
+        if invariant_clauses.is_empty() {
+            invariant_after =
+                eval_bool(invariant_expr, &body_state, &mut body_path.cond, ctx)?.to_formula()?;
+            let fallback = invariant_spans.first().copied().unwrap_or(loop_span);
+            ctx.add_obligation(
+                "loop-invariant",
+                &body_path.cond,
+                invariant_after.clone(),
+                fallback,
+            );
+        } else {
+            for (clause, span) in invariant_clauses {
+                let mut clause_cond = body_path.cond.clone();
+                let formula =
+                    eval_bool(clause, &body_state, &mut clause_cond, ctx)?.to_formula()?;
+                ctx.add_obligation("loop-invariant", &clause_cond, formula.clone(), *span);
+                invariant_after = Formula::and(invariant_after, formula);
+            }
+        }
+        if body_path.flow == Flow::Break {
+            body_path.cond.push(invariant_after);
+            break_paths.push(body_path);
+            continue;
+        }
+        can_continue = true;
+        if let Some(measure_before) = measure_before {
+            let Some(measure) = decreases else {
+                return Err("total loop needs @decreases".to_owned());
+            };
+            let measure_after = eval_num(measure, &body_state, &mut body_path.cond, ctx)?;
+            let before_lin = measure_before.to_lin()?;
+            let after_lin = measure_after.to_lin()?;
+            let after_plus_one = after_lin
+                .add(&Lin::constant(Rat::from_i128(1)))
+                .ok_or_else(|| "cannot add to loop measure".to_owned())?;
+            ctx.add_obligation(
+                "loop-measure-nonnegative-after",
+                &body_path.cond,
+                Formula::le(Lin::zero(), after_lin),
+                decreases_span,
+            );
+            ctx.add_obligation(
+                "loop-decreases",
+                &body_path.cond,
+                Formula::le(after_plus_one, before_lin),
+                decreases_span,
+            );
+        }
+    }
+    Ok((break_paths, throw_paths, return_paths, can_continue))
+}
+
+fn run_loop_iteration(
+    body: &[Stmt],
+    start_path: Path,
+    invariant_expr: &BoolExpr,
+    invariant_clauses: &[(BoolExpr, SourceSpan)],
+    measure_before: Option<&NumExpr>,
+    decreases: Option<&NumExpr>,
+    invariant_spans: &[SourceSpan],
+    loop_span: SourceSpan,
+    decreases_span: SourceSpan,
+    ctx: &mut VcContext<'_>,
+) -> Result<(Vec<Path>, Vec<Path>, Vec<Path>, bool), String> {
+    let body_paths = process_stmts(body, vec![start_path], ctx)?;
+    process_loop_body_paths(
+        body_paths,
+        invariant_expr,
+        invariant_clauses,
+        measure_before,
+        decreases,
+        invariant_spans,
+        loop_span,
+        decreases_span,
+        ctx,
+    )
+}
+
 fn add_ensures_obligations(path: &Path, ctx: &mut VcContext<'_>) -> Result<(), String> {
-    for ensures in &ctx.function.ensures {
+    for (index, ensures) in ctx.function.ensures.iter().enumerate() {
         let mut nums = path.state.nums.clone();
         let mut bools = path.state.bools.clone();
         for (name, value) in &ctx.old_nums {
@@ -529,7 +1460,9 @@ fn add_ensures_obligations(path: &Path, ctx: &mut VcContext<'_>) -> Result<(), S
                     return Err("unresolved call in return value".to_owned());
                 }
                 Expr::Var(_) => {
-                    return Err("unresolved variable in return value".to_owned());
+                    if ctx.function.return_type != Type::String {
+                        return Err("unresolved variable in return value".to_owned());
+                    }
                 }
                 Expr::Array(_) => {
                     return Err("array return values are not supported".to_owned());
@@ -541,7 +1474,9 @@ fn add_ensures_obligations(path: &Path, ctx: &mut VcContext<'_>) -> Result<(), S
                     return Err("unresolved string array index in return value".to_owned());
                 }
                 Expr::String(_) => {
-                    return Err("string return values are not supported".to_owned());
+                    if ctx.function.return_type != Type::String {
+                        return Err("string return values are not supported".to_owned());
+                    }
                 }
                 Expr::StringConcat { .. } => {
                     return Err("unresolved string concatenation in return value".to_owned());
@@ -558,7 +1493,13 @@ fn add_ensures_obligations(path: &Path, ctx: &mut VcContext<'_>) -> Result<(), S
             }
         }
         let formula = ensures.subst(&nums, &bools).to_formula()?;
-        ctx.add_obligation("ensures", &path.cond, formula, ctx.function.line);
+        ctx.add_obligation_with_clause(
+            "ensures",
+            &path.cond,
+            formula,
+            path.return_span.unwrap_or(ctx.function.span),
+            ctx.function.ensures_spans.get(index).copied(),
+        );
     }
     Ok(())
 }
@@ -649,6 +1590,9 @@ fn process_stmt(
                 }
                 Expr::Await(_) => return Err("unresolved await in let binding".to_owned()),
                 Expr::Call { .. } => return Err("unresolved call in let binding".to_owned()),
+                Expr::Var(_) if actual == Type::String => {
+                    next_state.insert_symbolic_string(name.clone());
+                }
                 Expr::Var(_) => return Err("unresolved variable in let binding".to_owned()),
                 Expr::Error(_) | Expr::DynamicError(_) => {
                     return Err("new Error cannot be bound to a variable".to_owned());
@@ -659,6 +1603,7 @@ fn process_stmt(
                 cond: path.cond,
                 flow: Flow::Normal,
                 return_value: None,
+                return_span: None,
             });
         }
         Stmt::Assign { name, value } => {
@@ -694,7 +1639,7 @@ fn process_stmt(
                     return Err("unresolved string array index in assignment".to_owned());
                 }
                 Expr::String(value) => {
-                    next_state.strings.insert(name.clone(), value);
+                    next_state.insert_string(name.clone(), value);
                 }
                 Expr::StringConcat { .. } => {
                     return Err("unresolved string concatenation in assignment".to_owned());
@@ -707,6 +1652,9 @@ fn process_stmt(
                 }
                 Expr::Await(_) => return Err("unresolved await in assignment".to_owned()),
                 Expr::Call { .. } => return Err("unresolved call in assignment".to_owned()),
+                Expr::Var(_) if existing == Type::String => {
+                    next_state.insert_symbolic_string(name.clone());
+                }
                 Expr::Var(_) => return Err("unresolved variable in assignment".to_owned()),
                 Expr::Error(_) | Expr::DynamicError(_) => {
                     return Err("new Error cannot be assigned".to_owned());
@@ -717,6 +1665,7 @@ fn process_stmt(
                 cond: path.cond,
                 flow: Flow::Normal,
                 return_value: None,
+                return_span: None,
             });
         }
         Stmt::AssignIndex { name, index, value } => {
@@ -783,6 +1732,7 @@ fn process_stmt(
                 cond: path.cond,
                 flow: Flow::Normal,
                 return_value: None,
+                return_span: None,
             });
         }
         Stmt::If { cond, then_branch, else_branch } => {
@@ -806,130 +1756,194 @@ fn process_stmt(
             out.extend(restore_scope(then_paths, &outer_names));
             out.extend(restore_scope(else_paths, &outer_names));
         }
-        Stmt::While { cond, invariant, decreases, body } => {
+        Stmt::While {
+            cond,
+            decreases,
+            span,
+            invariant_spans,
+            invariant_clauses,
+            decreases_span,
+            first_var,
+            body,
+        } => {
+            let loop_span = *span;
+            let decreases_span = decreases_span.unwrap_or(loop_span);
             let state = path.state.clone();
-            let condition = eval_bool(cond, &state, &mut path.cond, ctx)?;
-            let condition = condition.to_formula()?;
-            let invariant_expr = invariant.clone().unwrap_or(BoolExpr::True);
-            let invariant_formula =
-                eval_bool(&invariant_expr, &state, &mut path.cond, ctx)?.to_formula()?;
-            ctx.add_obligation(
-                "loop-entry",
-                &path.cond,
-                invariant_formula.clone(),
-                ctx.function.line,
-            );
-            let measure_before = if ctx.total {
-                let Some(measure) = decreases else {
-                    return Err("total loop needs @decreases".to_owned());
-                };
-                Some(eval_num(measure, &state, &mut path.cond, ctx)?)
+            let invariant_expr = invariant_clauses
+                .iter()
+                .map(|(clause, _)| clause.clone())
+                .reduce(BoolExpr::and)
+                .unwrap_or(BoolExpr::True);
+            let mut entry_invariant = Formula::True;
+            if invariant_clauses.is_empty() {
+                let formula =
+                    eval_bool(&invariant_expr, &state, &mut path.cond, ctx)?.to_formula()?;
+                let fallback = invariant_spans.first().copied().unwrap_or(loop_span);
+                ctx.add_obligation("loop-entry", &path.cond, formula.clone(), fallback);
+                entry_invariant = formula;
+            } else {
+                for (clause, clause_span) in invariant_clauses {
+                    let mut clause_cond = path.cond.clone();
+                    let formula = eval_bool(clause, &state, &mut clause_cond, ctx)?.to_formula()?;
+                    ctx.add_obligation("loop-entry", &clause_cond, formula.clone(), *clause_span);
+                    entry_invariant = Formula::and(entry_invariant, formula);
+                }
+            }
+            let mut entry_cond = path.cond.clone();
+            entry_cond.push(entry_invariant.clone());
+            let entry_measure = if let Some(measure) = decreases {
+                Some(eval_num(measure, &state, &mut entry_cond, ctx)?)
+            } else if ctx.total {
+                return Err("total loop needs @decreases".to_owned());
             } else {
                 None
             };
-            if let Some(measure_before) = &measure_before {
-                let measure_lin = measure_before.to_lin()?;
-                let mut entry_cond = path.cond.clone();
-                entry_cond.push(invariant_formula.clone());
-                entry_cond.push(condition.clone());
+            if first_var.is_none()
+                && let Some(measure) = &entry_measure
+            {
+                let measure_lin = measure.to_lin()?;
                 ctx.add_obligation(
                     "loop-measure-nonnegative",
                     &entry_cond,
                     Formula::le(Lin::zero(), measure_lin),
-                    ctx.function.line,
+                    decreases_span,
                 );
             }
             let outer_names: BTreeSet<String> = path.state.types.keys().cloned().collect();
-            let mut body_path = path.clone();
-            body_path.cond.push(invariant_formula);
-            body_path.cond.push(condition);
-            let body_paths = process_stmts(body, vec![body_path], ctx)?;
             let mut break_paths = Vec::new();
             let mut throw_paths = Vec::new();
             let mut return_paths = Vec::new();
-            for mut body_path in body_paths {
-                if let Flow::Throw(_) = body_path.flow {
-                    throw_paths.push(body_path);
-                    continue;
-                }
-                if body_path.flow == Flow::Return {
-                    return_paths.push(body_path);
-                    continue;
-                }
-                let body_state = body_path.state.clone();
-                let invariant_after =
-                    eval_bool(&invariant_expr, &body_state, &mut body_path.cond, ctx)?
-                        .to_formula()?;
-                ctx.add_obligation(
-                    "loop-invariant",
-                    &body_path.cond,
-                    invariant_after.clone(),
-                    ctx.function.line,
-                );
-                if body_path.flow == Flow::Break {
-                    body_path.cond.push(invariant_after);
-                    break_paths.push(body_path);
-                    continue;
-                }
-                if let Some(measure_before) = &measure_before {
-                    let Some(measure) = decreases else {
-                        return Err("total loop needs @decreases".to_owned());
-                    };
-                    let measure_after = eval_num(measure, &body_state, &mut body_path.cond, ctx)?;
-                    let before_lin = measure_before.to_lin()?;
-                    let after_lin = measure_after.to_lin()?;
+            let mut first_can_continue = false;
+
+            if first_var.is_some() {
+                // A lowered `do` loop enters the body unconditionally on its
+                // first iteration. Check that iteration from the actual entry
+                // state; later iterations use the arbitrary loop head below.
+                let mut first_cond = path.cond.clone();
+                first_cond.push(entry_invariant);
+                let first_measure = entry_measure;
+                if let Some(first_measure) = &first_measure {
+                    let measure_lin = first_measure.to_lin()?;
                     ctx.add_obligation(
-                        "loop-decreases",
-                        &body_path.cond,
-                        Formula::lt(after_lin, before_lin),
-                        ctx.function.line,
+                        "loop-measure-nonnegative",
+                        &first_cond,
+                        Formula::le(Lin::zero(), measure_lin),
+                        decreases_span,
                     );
                 }
+                let first_path = Path {
+                    state: state.clone(),
+                    cond: first_cond,
+                    flow: Flow::Normal,
+                    return_value: None,
+                    return_span: None,
+                };
+                let (first_breaks, first_throws, first_returns, can_continue) = run_loop_iteration(
+                    body,
+                    first_path,
+                    &invariant_expr,
+                    invariant_clauses,
+                    first_measure.as_ref(),
+                    decreases.as_deref(),
+                    invariant_spans,
+                    loop_span,
+                    decreases_span,
+                    ctx,
+                )?;
+                break_paths.extend(first_breaks);
+                throw_paths.extend(first_throws);
+                return_paths.extend(first_returns);
+                first_can_continue = can_continue;
+            }
+
+            // The inductive step starts from an arbitrary loop head: all
+            // variables the body assigns get fresh values, while the invariant
+            // and the loop guard are assumed. For a `do` loop the first-flag is
+            // already false here, so the guard is the ordinary condition.
+            let run_inductive_step = first_var.is_none() || first_can_continue;
+            if run_inductive_step {
+                let mut body_entry_state = havoc_loop_state(&state, body, ctx)?;
+                if let Some(first_var) = first_var
+                    && body_entry_state.type_of(first_var) == Some(Type::Boolean)
+                {
+                    body_entry_state.bools.insert(first_var.clone(), BoolExpr::False);
+                }
+                let post_loop_state = body_entry_state.clone();
+                let mut body_cond = path.cond.clone();
+                let mut body_invariant = Formula::True;
+                for (clause, _) in invariant_clauses {
+                    let formula =
+                        eval_bool(clause, &body_entry_state, &mut body_cond, ctx)?.to_formula()?;
+                    body_invariant = Formula::and(body_invariant, formula);
+                }
+                body_cond.push(body_invariant);
+                let body_condition =
+                    eval_bool(cond, &body_entry_state, &mut body_cond, ctx)?.to_formula()?;
+                let measure_before = if let Some(measure) = decreases {
+                    Some(eval_num(measure, &body_entry_state, &mut body_cond, ctx)?)
+                } else if ctx.total {
+                    return Err("total loop needs @decreases".to_owned());
+                } else {
+                    None
+                };
+                if let Some(measure_before) = &measure_before {
+                    let measure_lin = measure_before.to_lin()?;
+                    let mut entry_cond = body_cond.clone();
+                    entry_cond.push(body_condition.clone());
+                    ctx.add_obligation(
+                        "loop-measure-nonnegative",
+                        &entry_cond,
+                        Formula::le(Lin::zero(), measure_lin),
+                        decreases_span,
+                    );
+                }
+                let mut body_path = Path {
+                    state: body_entry_state,
+                    cond: body_cond,
+                    flow: Flow::Normal,
+                    return_value: None,
+                    return_span: None,
+                };
+                body_path.cond.push(body_condition);
+                let (body_breaks, body_throws, body_returns, _) = run_loop_iteration(
+                    body,
+                    body_path,
+                    &invariant_expr,
+                    invariant_clauses,
+                    measure_before.as_ref(),
+                    decreases.as_deref(),
+                    invariant_spans,
+                    loop_span,
+                    decreases_span,
+                    ctx,
+                )?;
+                break_paths.extend(body_breaks);
+                throw_paths.extend(body_throws);
+                return_paths.extend(body_returns);
+
+                let havoc_state = post_loop_state;
+                let mut post_cond = path.cond.clone();
+                let mut invariant_after = Formula::True;
+                for (clause, _) in invariant_clauses {
+                    let formula =
+                        eval_bool(clause, &havoc_state, &mut post_cond, ctx)?.to_formula()?;
+                    invariant_after = Formula::and(invariant_after, formula);
+                }
+                post_cond.push(invariant_after);
+                let condition_after =
+                    eval_bool(cond, &havoc_state, &mut post_cond, ctx)?.to_formula()?;
+                post_cond.push(Formula::not(condition_after));
+                out.push(Path {
+                    state: havoc_state,
+                    cond: post_cond,
+                    flow: Flow::Normal,
+                    return_value: None,
+                    return_span: None,
+                });
             }
             let break_paths = restore_scope(break_paths, &outer_names);
             out.extend(restore_scope(throw_paths, &outer_names));
             out.extend(restore_scope(return_paths, &outer_names));
-            let assigned = assigned_vars(body);
-            let mut havoc_state = path.state.clone();
-            for name in assigned {
-                let Some(ty) = path.state.type_of(&name) else {
-                    continue;
-                };
-                let fresh = ctx.fresh("loop");
-                match ty {
-                    Type::Number => havoc_state.insert_num(name, NumExpr::Var(fresh)),
-                    Type::Boolean => havoc_state.insert_bool(name, BoolExpr::Var(fresh)),
-                    Type::Void => return Err(format!("void variable {name} in loop")),
-                    Type::NumberArray => {
-                        return Err(format!(
-                            "array variable {name} assigned in loop is not supported"
-                        ));
-                    }
-                    Type::StringArray => {
-                        return Err(format!(
-                            "string array variable {name} assigned in loop is not supported"
-                        ));
-                    }
-                    Type::String => {
-                        return Err(format!(
-                            "string variable {name} assigned in loop is not supported"
-                        ));
-                    }
-                }
-            }
-            let mut post_cond = path.cond;
-            let invariant_after =
-                eval_bool(&invariant_expr, &havoc_state, &mut post_cond, ctx)?.to_formula()?;
-            post_cond.push(invariant_after);
-            let condition_after =
-                eval_bool(cond, &havoc_state, &mut post_cond, ctx)?.to_formula()?;
-            post_cond.push(Formula::not(condition_after));
-            out.push(Path {
-                state: havoc_state,
-                cond: post_cond,
-                flow: Flow::Normal,
-                return_value: None,
-            });
             for mut break_path in break_paths {
                 break_path.flow = Flow::Normal;
                 out.push(break_path);
@@ -960,10 +1974,11 @@ fn process_stmt(
                         .collect::<Result<_, _>>()?
                 }
                 Type::String => {
-                    let Some(string) = path.state.string_of(iterable) else {
-                        return Err(format!("unbound string variable {iterable}"));
-                    };
-                    string.chars().map(|ch| ForOfSource::String(ch.to_string())).collect()
+                    let string = concrete_string_of(&path.state, iterable)?;
+                    crate::js_string::code_point_strings(&string)
+                        .into_iter()
+                        .map(ForOfSource::String)
+                        .collect()
                 }
                 other => {
                     return Err(format!(
@@ -1009,7 +2024,27 @@ fn process_stmt(
                             path.state.insert_string(name.clone(), string.clone());
                         }
                     }
-                    next.extend(restore_scope(process_stmts(body, vec![path], ctx)?, &outer_names));
+                    let mut continuing = Vec::new();
+                    let mut breaking = Vec::new();
+                    for mut body_path in process_stmts(body, vec![path], ctx)? {
+                        match body_path.flow {
+                            Flow::Break => {
+                                body_path.flow = Flow::Normal;
+                                breaking.push(body_path);
+                            }
+                            Flow::Continue => {
+                                body_path.flow = Flow::Normal;
+                                continuing.push(body_path);
+                            }
+                            Flow::Normal | Flow::Throw(_) | Flow::Return => {
+                                continuing.push(body_path);
+                            }
+                        }
+                    }
+                    if !breaking.is_empty() {
+                        finished.extend(restore_scope(breaking, &outer_names));
+                    }
+                    next.extend(restore_scope(continuing, &outer_names));
                 }
                 if next.len() > 256 {
                     return Err("too many symbolic paths".to_owned());
@@ -1019,7 +2054,7 @@ fn process_stmt(
             finished.extend(current);
             out.extend(finished);
         }
-        Stmt::Return(expression) => {
+        Stmt::Return(expression, span) => {
             let state = path.state.clone();
             let (result, result_type) = match expression {
                 Some(expression) => {
@@ -1044,7 +2079,9 @@ fn process_stmt(
                         return Err("unresolved call in return value".to_owned());
                     }
                     Expr::Var(_) => {
-                        return Err("unresolved variable in return value".to_owned());
+                        if result_type != Type::String {
+                            return Err("unresolved variable in return value".to_owned());
+                        }
                     }
                     Expr::Array(_) => {
                         return Err("array return values are not supported".to_owned());
@@ -1056,7 +2093,9 @@ fn process_stmt(
                         return Err("unresolved string array index in return value".to_owned());
                     }
                     Expr::String(_) => {
-                        return Err("string return values are not supported".to_owned());
+                        if result_type != Type::String {
+                            return Err("string return values are not supported".to_owned());
+                        }
                     }
                     Expr::StringConcat { .. } => {
                         return Err("unresolved string concatenation in return value".to_owned());
@@ -1074,6 +2113,7 @@ fn process_stmt(
             }
             path.flow = Flow::Return;
             path.return_value = result;
+            path.return_span = Some(*span);
             out.push(path);
         }
         Stmt::Throw(expression) => {
@@ -1084,7 +2124,10 @@ fn process_stmt(
         }
         Stmt::Try { try_block, catch_param, catch_block, finally_block } => {
             let outer_names: BTreeSet<String> = path.state.types.keys().cloned().collect();
-            let try_paths = process_stmts(try_block, vec![path], ctx)?;
+            ctx.try_depth += 1;
+            let try_result = process_stmts(try_block, vec![path], ctx);
+            ctx.try_depth -= 1;
+            let try_paths = try_result?;
             let try_paths = restore_scope(try_paths, &outer_names);
             let mut after_try = Vec::new();
             for mut try_path in try_paths {
@@ -1117,7 +2160,10 @@ fn process_stmt(
                                     | Type::String => {}
                                 }
                             }
-                            let catch_paths = process_stmts(catch_block, vec![try_path], ctx)?;
+                            ctx.try_depth += 1;
+                            let catch_result = process_stmts(catch_block, vec![try_path], ctx);
+                            ctx.try_depth -= 1;
+                            let catch_paths = catch_result?;
                             after_try.extend(restore_scope(catch_paths, &outer_names));
                         } else {
                             after_try.push(try_path);
@@ -1134,28 +2180,32 @@ fn process_stmt(
                 for path in after_try {
                     let original_flow = path.flow;
                     let original_return_value = path.return_value.clone();
+                    let original_return_span = path.return_span;
                     let mut finally_path = path;
                     finally_path.flow = Flow::Normal;
                     finally_path.return_value = None;
+                    finally_path.return_span = None;
                     let finally_paths = process_stmts(finally_block, vec![finally_path], ctx)?;
+                    let finally_paths = restore_scope(finally_paths, &outer_names);
                     for mut finally_path in finally_paths {
                         if finally_path.flow == Flow::Normal {
                             finally_path.flow = original_flow;
                             finally_path.return_value.clone_from(&original_return_value);
+                            finally_path.return_span = original_return_span;
                         }
                         out.push(finally_path);
                     }
                 }
             }
         }
-        Stmt::Assert(formula) => {
+        Stmt::Assert(formula, span) => {
             let state = path.state.clone();
             let formula = eval_bool(formula, &state, &mut path.cond, ctx)?.to_formula()?;
-            ctx.add_obligation("assert", &path.cond, formula.clone(), ctx.function.line);
+            ctx.add_obligation("assert", &path.cond, formula.clone(), *span);
             path.cond.push(formula);
             out.push(path);
         }
-        Stmt::Assume(formula) => {
+        Stmt::Assume(formula, _) => {
             let state = path.state.clone();
             let formula = eval_bool(formula, &state, &mut path.cond, ctx)?.to_formula()?;
             ctx.add_axiom(format!("assume: {formula}"));
@@ -1193,6 +2243,7 @@ fn restore_scope(paths: Vec<Path>, outer_names: &BTreeSet<String>) -> Vec<Path> 
             path.state.arrays.retain(|name, _| outer_names.contains(name));
             path.state.string_arrays.retain(|name, _| outer_names.contains(name));
             path.state.strings.retain(|name, _| outer_names.contains(name));
+            path.state.symbolic_strings.retain(|name| outer_names.contains(name));
             path.state.types.retain(|name, _| outer_names.contains(name));
             path
         })
@@ -1238,6 +2289,9 @@ fn eval_expr_inner(
                     .ok_or_else(|| format!("unbound boolean variable {name}")),
                 Type::NumberArray => Err(format!("array variable {name} used as a value")),
                 Type::StringArray => Err(format!("string array variable {name} used as a value")),
+                Type::String if state.symbolic_strings.contains(name) => {
+                    Ok((Expr::Var(name.clone()), Type::String))
+                }
                 Type::String => state
                     .strings
                     .get(name)
@@ -1255,7 +2309,7 @@ fn eval_expr_inner(
             let boolean = eval_bool_inner(boolean, awaited, state, cond, ctx)?;
             Ok((Expr::Bool(boolean), Type::Boolean))
         }
-        Expr::Call { name, args } => eval_call(name, args, awaited, state, cond, ctx),
+        Expr::Call { name, args, span } => eval_call(name, args, awaited, *span, state, cond, ctx),
         Expr::Array(elements) => {
             let mut values = Vec::with_capacity(elements.len());
             for element in elements {
@@ -1290,10 +2344,7 @@ fn eval_expr_inner(
         }
         Expr::StringSplit { object, separator, limit } => {
             let object_value = eval_string_expr(object, state, cond, ctx)?;
-            let mut args = Vec::new();
-            if let Some(separator) = separator {
-                args.push(Expr::StringValue(Box::new(separator.clone())));
-            }
+            let mut args = vec![Expr::StringValue(Box::new(separator.clone()))];
             if let Some(limit) = limit {
                 args.push(Expr::Num(limit.clone()));
             }
@@ -1350,9 +2401,7 @@ fn eval_expr_inner(
                     Ok((Expr::Num(array[*index].clone()), Type::Number))
                 }
                 Type::String => {
-                    let Some(string) = state.string_of(name) else {
-                        return Err(format!("unbound string variable {name}"));
-                    };
+                    let string = concrete_string_of(state, name)?;
                     if !string.is_ascii() {
                         return Err(format!(
                             "string indexing is only supported for ASCII strings ({name})"
@@ -1417,7 +2466,10 @@ fn eval_num_inner(
             let left = eval_num(left, state, cond, ctx)?;
             let right = eval_num(right, state, cond, ctx)?;
             if let (NumExpr::Const(a), NumExpr::Const(b)) = (&left, &right) {
-                return Ok(NumExpr::Const(a + b));
+                return a
+                    .checked_add(*b)
+                    .map(NumExpr::Const)
+                    .ok_or_else(|| "arithmetic overflow".to_owned());
             }
             Ok(NumExpr::add(left, right))
         }
@@ -1425,7 +2477,10 @@ fn eval_num_inner(
             let left = eval_num(left, state, cond, ctx)?;
             let right = eval_num(right, state, cond, ctx)?;
             if let (NumExpr::Const(a), NumExpr::Const(b)) = (&left, &right) {
-                return Ok(NumExpr::Const(a - b));
+                return a
+                    .checked_sub(*b)
+                    .map(NumExpr::Const)
+                    .ok_or_else(|| "arithmetic overflow".to_owned());
             }
             Ok(NumExpr::sub(left, right))
         }
@@ -1433,11 +2488,19 @@ fn eval_num_inner(
             let left = eval_num(left, state, cond, ctx)?;
             let right = eval_num(right, state, cond, ctx)?;
             if let (NumExpr::Const(a), NumExpr::Const(b)) = (&left, &right) {
-                return Ok(NumExpr::Const(a * b));
+                return a
+                    .checked_mul(*b)
+                    .map(NumExpr::Const)
+                    .ok_or_else(|| "arithmetic overflow".to_owned());
             }
             Ok(NumExpr::mul(left, right))
         }
-        NumExpr::Div(left, right) => {
+        NumExpr::Div { left, right, span } => {
+            if ctx.try_depth > 0 && !ctx.check_panics {
+                return Err(
+                    "division inside a try statement requires @never_panics or @total".to_owned()
+                );
+            }
             let left = eval_num(left, state, cond, ctx)?;
             let right = eval_num(right, state, cond, ctx)?;
             if ctx.check_panics {
@@ -1446,24 +2509,33 @@ fn eval_num_inner(
                     Formula::lt(right_lin.clone(), Lin::zero()),
                     Formula::lt(Lin::zero(), right_lin),
                 );
-                ctx.add_obligation("division-by-zero", cond.as_slice(), nonzero, ctx.function.line);
+                ctx.add_obligation("division-by-zero", cond.as_slice(), nonzero, *span);
             }
-            if let (NumExpr::Const(a), NumExpr::Const(b)) = (&left, &right)
-                && *b != 0
-            {
-                return Ok(NumExpr::Const(a / b));
+            if let (NumExpr::Const(a), NumExpr::Const(b)) = (&left, &right) {
+                if *b != 0 && a.checked_div(*b).is_none() {
+                    return Err("arithmetic overflow".to_owned());
+                }
+                if *b != 0
+                    && a.checked_rem(*b) == Some(0)
+                    && let Some(quotient) = a.checked_div(*b)
+                {
+                    return Ok(NumExpr::Const(quotient));
+                }
             }
-            Ok(NumExpr::div(left, right))
+            Ok(NumExpr::div_at(left, right, *span))
         }
         NumExpr::Neg(value) => {
             let value = eval_num(value, state, cond, ctx)?;
             if let NumExpr::Const(value) = &value {
-                return Ok(NumExpr::Const(-value));
+                return value
+                    .checked_neg()
+                    .map(NumExpr::Const)
+                    .ok_or_else(|| "arithmetic overflow".to_owned());
             }
             Ok(NumExpr::neg(value))
         }
-        NumExpr::Call { name, args } => {
-            let (value, ty) = eval_call(name, args, awaited, state, cond, ctx)?;
+        NumExpr::Call { name, args, span } => {
+            let (value, ty) = eval_call(name, args, awaited, *span, state, cond, ctx)?;
             match (value, ty) {
                 (Expr::Num(number), Type::Number) => Ok(number),
                 _ => Err(format!("function {name} does not return a number")),
@@ -1490,7 +2562,7 @@ fn eval_num_inner(
                 return Ok(NumExpr::Const(length));
             }
             if let Some(string) = state.string_of(name) {
-                let length = i128::try_from(string.encode_utf16().count())
+                let length = i128::try_from(crate::js_string::utf16_length(string))
                     .map_err(|_| "string length overflow".to_owned())?;
                 return Ok(NumExpr::Const(length));
             }
@@ -1499,11 +2571,16 @@ fn eval_num_inner(
                     .map_err(|_| "string array length overflow".to_owned())?;
                 return Ok(NumExpr::Const(length));
             }
+            if state.symbolic_strings.contains(name) {
+                return Err(format!(
+                    "string parameter {name} is symbolic; inspecting its value is not supported"
+                ));
+            }
             Err(format!("unbound array or string variable {name}"))
         }
         NumExpr::StringLength(expression) => {
             let value = eval_string_expr(expression, state, cond, ctx)?;
-            let length = i128::try_from(value.encode_utf16().count())
+            let length = i128::try_from(crate::js_string::utf16_length(&value))
                 .map_err(|_| "string length overflow".to_owned())?;
             Ok(NumExpr::Const(length))
         }
@@ -1555,11 +2632,23 @@ fn eval_bool_inner(
         }
         BoolExpr::And(left, right) => {
             let left = eval_bool(left, state, cond, ctx)?;
+            if bool_expr_has_user_call(right, ctx.program) {
+                return Err(
+                    "calls in the right operand of && are not supported; hoist the call into a statement"
+                        .to_owned(),
+                );
+            }
             let right = eval_bool(right, state, cond, ctx)?;
             Ok(BoolExpr::and(left, right))
         }
         BoolExpr::Or(left, right) => {
             let left = eval_bool(left, state, cond, ctx)?;
+            if bool_expr_has_user_call(right, ctx.program) {
+                return Err(
+                    "calls in the right operand of || are not supported; hoist the call into a statement"
+                        .to_owned(),
+                );
+            }
             let right = eval_bool(right, state, cond, ctx)?;
             Ok(BoolExpr::or(left, right))
         }
@@ -1581,7 +2670,11 @@ fn eval_bool_inner(
         BoolExpr::StringEq { left, right } => {
             let left = eval_string_expr(left, state, cond, ctx)?;
             let right = eval_string_expr(right, state, cond, ctx)?;
-            Ok(if left == right { BoolExpr::True } else { BoolExpr::False })
+            Ok(if crate::js_string::strings_equal(&left, &right) {
+                BoolExpr::True
+            } else {
+                BoolExpr::False
+            })
         }
         BoolExpr::StringMethod { object, method, args } => {
             let object_value = eval_string_expr(object, state, cond, ctx)?;
@@ -1599,14 +2692,23 @@ fn eval_bool_inner(
                 _ => Err(format!("string method {method} does not return a boolean")),
             }
         }
-        BoolExpr::Call { name, args } => {
-            let (value, ty) = eval_call(name, args, awaited, state, cond, ctx)?;
+        BoolExpr::Call { name, args, span } => {
+            let (value, ty) = eval_call(name, args, awaited, *span, state, cond, ctx)?;
             match (value, ty) {
                 (Expr::Bool(boolean), Type::Boolean) => Ok(boolean),
                 _ => Err(format!("function {name} does not return a boolean")),
             }
         }
     }
+}
+
+fn concrete_string_of(state: &State, name: &str) -> Result<String, String> {
+    if state.symbolic_strings.contains(name) {
+        return Err(format!(
+            "string parameter {name} is symbolic; inspecting its value is not supported"
+        ));
+    }
+    state.string_of(name).cloned().ok_or_else(|| format!("unbound string variable {name}"))
 }
 
 fn eval_string_expr(
@@ -1618,9 +2720,7 @@ fn eval_string_expr(
     match expression {
         StringExpr::Await(inner) => eval_string_expr(inner, state, cond, ctx),
         StringExpr::Const(value) => Ok(value.clone()),
-        StringExpr::Var(name) => {
-            state.string_of(name).cloned().ok_or_else(|| format!("unbound string variable {name}"))
-        }
+        StringExpr::Var(name) => concrete_string_of(state, name),
         StringExpr::Concat(left, right) => {
             let left = eval_string_expr(left, state, cond, ctx)?;
             let right = eval_string_expr(right, state, cond, ctx)?;
@@ -1640,9 +2740,7 @@ fn eval_string_expr(
                 }
                 return eval_string_expr(&array[*index], state, cond, ctx);
             }
-            let Some(string) = state.string_of(name) else {
-                return Err(format!("unbound string variable {name}"));
-            };
+            let string = concrete_string_of(state, name)?;
             if !string.is_ascii() {
                 return Err(format!(
                     "string indexing is only supported for ASCII strings ({name})"
@@ -1735,9 +2833,7 @@ fn eval_string_method(
     cond: &mut Vec<Formula>,
     ctx: &mut VcContext<'_>,
 ) -> Result<(Expr, Type), String> {
-    let Some(string) = state.string_of(object).cloned() else {
-        return Err(format!("unbound string variable {object}"));
-    };
+    let string = concrete_string_of(state, object)?;
     eval_string_method_value(&string, object, method, args, state, cond, ctx)
 }
 
@@ -1976,12 +3072,8 @@ fn eval_string_method_value(
             Ok((Expr::String(result), Type::String))
         }
         "split" => {
-            check_arity(args, 0, 2, method)?;
-            let separator = if args.is_empty() {
-                None
-            } else {
-                Some(string_arg(args, 0, state, cond, ctx, method)?)
-            };
+            check_arity(args, 1, 2, method)?;
+            let separator = string_arg(args, 0, state, cond, ctx, method)?;
             let limit = if args.len() == 2 {
                 let limit = number_arg(args, 1, state, cond, ctx, method)?;
                 if limit < 0 {
@@ -1994,12 +3086,10 @@ fn eval_string_method_value(
             } else {
                 None
             };
-            let mut parts: Vec<String> = match separator {
-                None => vec![string.to_owned()],
-                Some(separator) if separator.is_empty() => {
-                    string.chars().map(|character| character.to_string()).collect()
-                }
-                Some(separator) => string.split(&separator).map(str::to_owned).collect(),
+            let mut parts: Vec<String> = if separator.is_empty() {
+                string.chars().map(|character| character.to_string()).collect()
+            } else {
+                string.split(&separator).map(str::to_owned).collect()
             };
             if let Some(limit) = limit {
                 parts.truncate(limit);
@@ -2021,6 +3111,9 @@ fn eval_string_method_value(
             } else {
                 " ".to_owned()
             };
+            if !pad.is_ascii() {
+                return Err("string method padStart padding must be ASCII".to_owned());
+            }
             let target = target as usize;
             if string.len() >= target || pad.is_empty() {
                 return Ok((Expr::String(string.to_owned()), Type::String));
@@ -2047,6 +3140,9 @@ fn eval_string_method_value(
             } else {
                 " ".to_owned()
             };
+            if !pad.is_ascii() {
+                return Err("string method padEnd padding must be ASCII".to_owned());
+            }
             let target = target as usize;
             if string.len() >= target || pad.is_empty() {
                 return Ok((Expr::String(string.to_owned()), Type::String));
@@ -2079,12 +3175,13 @@ fn eval_string_method_value(
         "localeCompare" => {
             check_arity(args, 1, 1, method)?;
             let other = string_arg(args, 0, state, cond, ctx, method)?;
-            let value = match string.cmp(&other) {
-                Ordering::Less => -1,
-                Ordering::Equal => 0,
-                Ordering::Greater => 1,
-            };
-            Ok((Expr::Num(NumExpr::Const(value)), Type::Number))
+            if crate::js_string::strings_equal(string, &other) {
+                return Ok((Expr::Num(NumExpr::Const(0)), Type::Number));
+            }
+            // `localeCompare` is locale-dependent for unequal strings, so do
+            // not bake in an ordering; keep its result symbolic.
+            let fresh = ctx.fresh("localeCompare");
+            Ok((Expr::Num(NumExpr::Var(fresh)), Type::Number))
         }
         "normalize" => {
             check_arity(args, 0, 1, method)?;
@@ -2196,6 +3293,7 @@ fn eval_call(
     name: &str,
     args: &[Expr],
     awaited: bool,
+    span: SourceSpan,
     state: &State,
     cond: &mut Vec<Formula>,
     ctx: &mut VcContext<'_>,
@@ -2280,6 +3378,11 @@ fn eval_call(
         .find(|function| function.name == name)
         .cloned()
         .ok_or_else(|| format!("call to unknown function {name}"))?;
+    if ctx.try_depth > 0 {
+        return Err(format!(
+            "call to {name} inside a try statement may throw and is not supported; inline the call or move it outside try"
+        ));
+    }
     if callee.is_async && !awaited {
         return Err(format!("call to async function {name} must be awaited"));
     }
@@ -2326,22 +3429,20 @@ fn eval_call(
                 return Err(format!("string array parameter in {name} is not supported"));
             }
             Type::String => {
-                return Err(format!("string parameter in {name} is not supported"));
+                if !matches!(value, Expr::String(_) | Expr::Var(_)) {
+                    return Err(format!("expected a string argument for {name}"));
+                }
             }
         }
     }
     let callee_trusted = callee.trusted;
-    let callee_declared =
-        callee.verified || !callee.requires.is_empty() || !callee.ensures.is_empty();
+    let callee_declared = is_declared(&callee);
     let callee_unverified = !callee_trusted && !callee_declared;
     if ctx.total {
-        if callee.name == ctx.function.name {
-            return Err("recursive total functions are not yet supported".to_owned());
-        }
         if callee_unverified {
             return Err(format!("total function calls unverified function {name}"));
         }
-        if !callee.total && !callee_trusted {
+        if !callee.total {
             return Err(format!("total function calls non-total function {name}"));
         }
     }
@@ -2349,7 +3450,7 @@ fn eval_call(
         if callee_unverified {
             return Err(format!("never_panics function calls unverified function {name}"));
         }
-        if !callee.never_panics && !callee.total && !callee_trusted {
+        if !callee.never_panics && !callee.total {
             return Err(format!("never_panics function calls function {name} that may panic"));
         }
     }
@@ -2362,9 +3463,15 @@ fn eval_call(
         }
         ctx.add_warning(format!("call to unverified function {name}; no contract is assumed"));
     }
-    for requires in &callee.requires {
+    for (index, requires) in callee.requires.iter().enumerate() {
         let formula = requires.subst(&nums, &bools).to_formula()?;
-        ctx.add_obligation("call-requires", cond.as_slice(), formula, ctx.function.line);
+        ctx.add_obligation_with_clause(
+            "call-requires",
+            cond.as_slice(),
+            formula,
+            span,
+            callee.requires_spans.get(index).copied(),
+        );
     }
     if callee.return_type == Type::Void {
         if !callee.ensures.is_empty() {
@@ -2382,15 +3489,14 @@ fn eval_call(
         Type::Boolean => {
             ens_bools.insert("result".to_owned(), BoolExpr::Var(fresh.clone()));
         }
-        Type::Void => {}
+        // Contracts cannot name string results (formulas have no string
+        // variables), so there is no result substitution to install.
+        Type::Void | Type::String => {}
         Type::NumberArray => {
             return Err(format!("array return type in {name} is not supported"));
         }
         Type::StringArray => {
             return Err(format!("string array return type in {name} is not supported"));
-        }
-        Type::String => {
-            return Err(format!("string return type in {name} is not supported"));
         }
     }
     for ensures in &callee.ensures {
@@ -2403,7 +3509,7 @@ fn eval_call(
         Type::Void => Ok((Expr::Bool(BoolExpr::True), Type::Void)),
         Type::NumberArray => Err(format!("array return type in {name} is not supported")),
         Type::StringArray => Err(format!("string array return type in {name} is not supported")),
-        Type::String => Err(format!("string return type in {name} is not supported")),
+        Type::String => Ok((Expr::Var(fresh), Type::String)),
     }
 }
 
@@ -2671,10 +3777,10 @@ fn assigned_vars(stmts: &[Stmt]) -> BTreeSet<String> {
             Stmt::Block(stmts) => {
                 names.extend(assigned_vars(stmts));
             }
-            Stmt::Return(_)
+            Stmt::Return(..)
             | Stmt::Throw(_)
-            | Stmt::Assert(_)
-            | Stmt::Assume(_)
+            | Stmt::Assert(..)
+            | Stmt::Assume(..)
             | Stmt::Expr(_)
             | Stmt::Break
             | Stmt::Continue => {}
@@ -2697,9 +3803,9 @@ pub(crate) fn collect_calls(stmts: &[Stmt]) -> BTreeSet<String> {
                 calls.extend(collect_calls(then_branch));
                 calls.extend(collect_calls(else_branch));
             }
-            Stmt::While { cond, invariant, decreases, body } => {
+            Stmt::While { cond, decreases, invariant_clauses, first_var: _, body, .. } => {
                 collect_calls_bool(cond, &mut calls);
-                if let Some(invariant) = invariant {
+                for (invariant, _) in invariant_clauses {
                     collect_calls_bool(invariant, &mut calls);
                 }
                 if let Some(decreases) = decreases {
@@ -2720,13 +3826,15 @@ pub(crate) fn collect_calls(stmts: &[Stmt]) -> BTreeSet<String> {
             Stmt::Block(stmts) => {
                 calls.extend(collect_calls(stmts));
             }
-            Stmt::Return(Some(expression)) | Stmt::Expr(expression) | Stmt::Throw(expression) => {
+            Stmt::Return(Some(expression), _)
+            | Stmt::Expr(expression)
+            | Stmt::Throw(expression) => {
                 collect_calls_expr(expression, &mut calls);
             }
-            Stmt::Assert(formula) | Stmt::Assume(formula) => {
+            Stmt::Assert(formula, _) | Stmt::Assume(formula, _) => {
                 collect_calls_bool(formula, &mut calls);
             }
-            Stmt::Break | Stmt::Continue | Stmt::Return(None) => {}
+            Stmt::Break | Stmt::Continue | Stmt::Return(None, _) => {}
         }
     }
     calls
@@ -2735,7 +3843,7 @@ pub(crate) fn collect_calls(stmts: &[Stmt]) -> BTreeSet<String> {
 fn collect_calls_expr(expression: &Expr, calls: &mut BTreeSet<String>) {
     match expression {
         Expr::Await(inner) => collect_calls_expr(inner, calls),
-        Expr::Call { name, args } => {
+        Expr::Call { name, args, .. } => {
             calls.insert(name.clone());
             for argument in args {
                 collect_calls_expr(argument, calls);
@@ -2759,9 +3867,7 @@ fn collect_calls_expr(expression: &Expr, calls: &mut BTreeSet<String>) {
         }
         Expr::StringSplit { object, separator, limit } => {
             collect_calls_string_expr(object, calls);
-            if let Some(separator) = separator {
-                collect_calls_string_expr(separator, calls);
-            }
+            collect_calls_string_expr(separator, calls);
             if let Some(limit) = limit {
                 collect_calls_num(limit, calls);
             }
@@ -2787,12 +3893,12 @@ fn collect_calls_num(expression: &NumExpr, calls: &mut BTreeSet<String>) {
         NumExpr::Add(left, right)
         | NumExpr::Sub(left, right)
         | NumExpr::Mul(left, right)
-        | NumExpr::Div(left, right) => {
+        | NumExpr::Div { left, right, .. } => {
             collect_calls_num(left, calls);
             collect_calls_num(right, calls);
         }
         NumExpr::Await(value) | NumExpr::Neg(value) => collect_calls_num(value, calls),
-        NumExpr::Call { name, args } => {
+        NumExpr::Call { name, args, .. } => {
             calls.insert(name.clone());
             for argument in args {
                 collect_calls_expr(argument, calls);
@@ -2826,7 +3932,7 @@ fn collect_calls_bool(expression: &BoolExpr, calls: &mut BTreeSet<String>) {
             collect_calls_num(left, calls);
             collect_calls_num(right, calls);
         }
-        BoolExpr::Call { name, args } => {
+        BoolExpr::Call { name, args, .. } => {
             calls.insert(name.clone());
             for argument in args {
                 collect_calls_expr(argument, calls);

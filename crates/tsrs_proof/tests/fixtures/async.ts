@@ -26,10 +26,10 @@ function identity(x: number): number {
 // @requires x >= 0
 // @ensures result == x + 4
 // @never_panics
-async function wrappedCalls(x: number): number {
+async function wrappedCalls(x: number): Promise<number> {
   await pause();
   let n = await (increment(x));
-  n = await (increment(n) as number);
+  n = (await increment(n)) as number;
   n = await increment(n)!;
   return await await increment(await identity(n));
 }
@@ -44,7 +44,7 @@ async function magnitude(x: number): Promise<number> {
 // @requires x > 0
 // @ensures result
 // @total
-async function checkPositive(x: number): boolean {
+async function checkPositive(x: number): Promise<boolean> {
   return (await positive(x)) && !(await false);
 }
 
@@ -96,8 +96,8 @@ async function numericSwitch(): Promise<number> {
 // @total
 async function countUp(): Promise<number> {
   let i = 0;
-  // @invariant i >= 0 && i <= 2
-  // @decreases 2 - i
+  // @invariant i == 0 || i == 1 || i == 2
+  // @decreases 3 - i
   while (await (i < 2)) {
     i += await 1;
   }

@@ -30,9 +30,286 @@ fn proof_cli_emits_javascript_with_runtime_checks() {
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
     let javascript = std::fs::read_to_string(&output_path).expect("read emitted JavaScript");
     let _ = std::fs::remove_file(&output_path);
+    assert!(javascript.contains("\"use strict\";"), "{javascript}");
     assert!(javascript.contains("function abs(x)"));
     assert!(javascript.contains("precondition failed in abs"));
     assert!(javascript.contains("postcondition failed in abs"));
     assert!(javascript.contains("function __div(a, b)"));
     assert!(javascript.contains("loop invariant failed at entry in sum"));
+}
+
+#[test]
+fn proof_cli_rejects_type_errors_with_the_normal_checker() {
+    let input_path =
+        std::env::temp_dir().join(format!("tsrs-proof-type-error-{}.ts", std::process::id()));
+    std::fs::write(&input_path, "function f(): number { return \"x\"; }\n")
+        .expect("write invalid TypeScript");
+    let output = Command::new(env!("CARGO_BIN_EXE_tsrs"))
+        .arg("--proof")
+        .arg(&input_path)
+        .output()
+        .expect("run tsrs --proof");
+    let _ = std::fs::remove_file(&input_path);
+    assert!(!output.status.success(), "type error should fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("error TS"), "stderr: {stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("proof mode:"), "proof should not run after a type error: {stdout}");
+}
+
+#[test]
+fn proof_cli_does_not_emit_javascript_on_proof_failure() {
+    let input_path =
+        std::env::temp_dir().join(format!("tsrs-proof-failure-{}.ts", std::process::id()));
+    let output_path =
+        std::env::temp_dir().join(format!("tsrs-proof-failure-{}.js", std::process::id()));
+    let _ = std::fs::remove_file(&output_path);
+    std::fs::write(&input_path, "// @ensures result == 0\nfunction f(): number { return 1; }\n")
+        .expect("write failing proof");
+    let output = Command::new(env!("CARGO_BIN_EXE_tsrs"))
+        .arg("--proof")
+        .arg("--proof-emit-js")
+        .arg(&output_path)
+        .arg(&input_path)
+        .output()
+        .expect("run tsrs --proof --proof-emit-js");
+    let _ = std::fs::remove_file(&input_path);
+    assert!(!output.status.success(), "proof failure should fail");
+    assert!(!output_path.exists(), "failed verification must not write JavaScript");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("wrote "), "stdout: {stdout}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("not emitting JavaScript because verification failed"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn proof_cli_accepts_compiler_options_and_project_paths() {
+    let input_path =
+        std::env::temp_dir().join(format!("tsrs-proof-options-{}.ts", std::process::id()));
+    std::fs::write(
+        &input_path,
+        "// @verified\n// @ensures result == 1\nfunction f(): number { return 1; }\n",
+    )
+    .expect("write valid proof input");
+    let output = Command::new(env!("CARGO_BIN_EXE_tsrs"))
+        .arg("--proof")
+        .arg("--proof-target")
+        .arg("es2020")
+        .arg("--proof-module=es2020")
+        .arg("--proof-lib")
+        .arg("es2020")
+        .arg("--proof-file-path")
+        .arg("src/nested/app.ts")
+        .arg(&input_path)
+        .output()
+        .expect("run tsrs --proof with options");
+    let _ = std::fs::remove_file(&input_path);
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("f: Verified"), "{stdout}");
+}
+
+#[test]
+fn proof_cli_validates_compiler_options() {
+    let input_path =
+        std::env::temp_dir().join(format!("tsrs-proof-options-invalid-{}.ts", std::process::id()));
+    std::fs::write(&input_path, "function f(): number { return 1; }\n").expect("write proof input");
+    let target = Command::new(env!("CARGO_BIN_EXE_tsrs"))
+        .arg("--proof")
+        .arg("--proof-target")
+        .arg("not-a-target")
+        .arg(&input_path)
+        .output()
+        .expect("run tsrs --proof with invalid target");
+    assert!(!target.status.success(), "invalid target should fail");
+    let stderr = String::from_utf8_lossy(&target.stderr);
+    assert!(stderr.contains("unknown proof compiler target"), "stderr: {stderr}");
+    let path = Command::new(env!("CARGO_BIN_EXE_tsrs"))
+        .arg("--proof")
+        .arg("--proof-file-path")
+        .arg("../escape.ts")
+        .arg(&input_path)
+        .output()
+        .expect("run tsrs --proof with unsafe path");
+    let _ = std::fs::remove_file(&input_path);
+    assert!(!path.status.success(), "unsafe project path should fail");
+    let stderr = String::from_utf8_lossy(&path.stderr);
+    assert!(stderr.contains("project-relative path"), "stderr: {stderr}");
+}
+
+#[test]
+fn proof_cli_strict_flag_controls_checker_strictness() {
+    let input_path =
+        std::env::temp_dir().join(format!("tsrs-proof-strict-{}.ts", std::process::id()));
+    std::fs::write(&input_path, "function f(x) { return x; }\n")
+        .expect("write untyped parameter source");
+    let strict = Command::new(env!("CARGO_BIN_EXE_tsrs"))
+        .arg("--proof")
+        .arg(&input_path)
+        .output()
+        .expect("run strict proof check");
+    assert!(!strict.status.success(), "strict checker should reject untyped parameter");
+    let strict_stderr = String::from_utf8_lossy(&strict.stderr);
+    assert!(strict_stderr.contains("error TS"), "stderr: {strict_stderr}");
+    let relaxed = Command::new(env!("CARGO_BIN_EXE_tsrs"))
+        .arg("--proof")
+        .arg("--proof-no-strict")
+        .arg(&input_path)
+        .output()
+        .expect("run relaxed proof check");
+    let _ = std::fs::remove_file(&input_path);
+    assert!(!relaxed.status.success(), "proof lowering still requires typed parameters");
+    let relaxed_stderr = String::from_utf8_lossy(&relaxed.stderr);
+    assert!(!relaxed_stderr.contains("error TS"), "stderr: {relaxed_stderr}");
+    assert!(relaxed_stderr.contains("needs a type annotation"), "stderr: {relaxed_stderr}");
+}
+
+#[test]
+fn proof_cli_saves_and_replays_certificates() {
+    let base = std::env::temp_dir().join(format!("tsrs-proof-cert-{}", std::process::id()));
+    let input_path = base.with_extension("ts");
+    let cert_path = base.with_extension("json");
+    let source = "// @verified\n// @ensures result == 1\nfunction f(): number { return 1; }\nfunction unused(): number { return 2; }\n";
+    std::fs::write(&input_path, source).expect("write certificate input");
+    let _ = std::fs::remove_file(&cert_path);
+    let save = Command::new(env!("CARGO_BIN_EXE_tsrs"))
+        .arg("--proof")
+        .arg("--proof-save-certificates")
+        .arg(&cert_path)
+        .arg(&input_path)
+        .output()
+        .expect("run certificate save");
+    assert!(save.status.success(), "stderr: {}", String::from_utf8_lossy(&save.stderr));
+    let save_stdout = String::from_utf8_lossy(&save.stdout);
+    assert!(save_stdout.contains("wrote certificates"), "{save_stdout}");
+    let json = std::fs::read_to_string(&cert_path).expect("read certificate file");
+    assert!(json.contains("\"function\":\"f\""), "{json}");
+    let replay = Command::new(env!("CARGO_BIN_EXE_tsrs"))
+        .arg("--proof")
+        .arg("--proof-replay-certificates")
+        .arg(&cert_path)
+        .arg(&input_path)
+        .output()
+        .expect("run certificate replay");
+    assert!(replay.status.success(), "stderr: {}", String::from_utf8_lossy(&replay.stderr));
+    let replay_stdout = String::from_utf8_lossy(&replay.stdout);
+    assert!(replay_stdout.contains("certificate f: replayed"), "{replay_stdout}");
+    assert!(replay_stdout.contains("certificate unused: not certified"), "{replay_stdout}");
+    std::fs::write(
+        &input_path,
+        "// @verified\n// @ensures result == 1\nfunction f(): number { let x = 1; return 1; }\n",
+    )
+    .expect("write changed input");
+    let stale = Command::new(env!("CARGO_BIN_EXE_tsrs"))
+        .arg("--proof")
+        .arg("--proof-replay-certificates")
+        .arg(&cert_path)
+        .arg(&input_path)
+        .output()
+        .expect("run stale certificate replay");
+    let _ = std::fs::remove_file(&input_path);
+    let _ = std::fs::remove_file(&cert_path);
+    assert!(!stale.status.success(), "stale certificate should fail");
+    let stale_stderr = String::from_utf8_lossy(&stale.stderr);
+    assert!(stale_stderr.contains("certificate replay failed"), "stderr: {stale_stderr}");
+}
+
+#[test]
+fn proof_cli_verifies_a_multi_file_project() {
+    let root = std::env::temp_dir().join(format!("tsrs-proof-project-{}", std::process::id()));
+    std::fs::create_dir_all(&root).expect("create project dir");
+    let lib = root.join("lib.ts");
+    let entry = root.join("entry.ts");
+    std::fs::write(
+        &lib,
+        "// @verified\n// @ensures result == x + x\nexport function double(x: number): number { return x + x; }\n",
+    )
+    .expect("write lib");
+    std::fs::write(
+        &entry,
+        "import { double as twice } from \"./lib\";\n// @verified\n// @ensures result == 4\nexport function main(): number { return twice(2); }\n",
+    )
+    .expect("write entry");
+    let output = Command::new(env!("CARGO_BIN_EXE_tsrs"))
+        .arg("--proof")
+        .arg("--proof-project-root")
+        .arg(&root)
+        .arg(&entry)
+        .arg(&lib)
+        .output()
+        .expect("run project proof");
+    let _ = std::fs::remove_file(&entry);
+    let _ = std::fs::remove_file(&lib);
+    let _ = std::fs::remove_dir(&root);
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("main: Verified"), "{stdout}");
+    assert!(stdout.contains("double: Verified"), "{stdout}");
+}
+
+#[test]
+fn proof_cli_project_emits_and_replays_certificates() {
+    let root = std::env::temp_dir().join(format!("tsrs-proof-project-cert-{}", std::process::id()));
+    std::fs::create_dir_all(&root).expect("create project dir");
+    let lib = root.join("lib.ts");
+    let entry = root.join("entry.ts");
+    let output_js = root.join("bundle.mjs");
+    let certs = root.join("certs.json");
+    std::fs::write(
+        &lib,
+        "// @verified\n// @ensures result == x + x\nexport function double(x: number): number { return x + x; }\n",
+    )
+    .expect("write lib");
+    std::fs::write(
+        &entry,
+        "import { double as twice } from \"./lib\";\n// @verified\n// @ensures result == 4\nexport function main(): number { return twice(2); }\n",
+    )
+    .expect("write entry");
+    let emit = Command::new(env!("CARGO_BIN_EXE_tsrs"))
+        .arg("--proof")
+        .arg("--proof-project-root")
+        .arg(&root)
+        .arg("--proof-emit-js")
+        .arg(&output_js)
+        .arg(&entry)
+        .arg(&lib)
+        .output()
+        .expect("run project emit");
+    assert!(emit.status.success(), "stderr: {}", String::from_utf8_lossy(&emit.stderr));
+    let javascript = std::fs::read_to_string(&output_js).expect("read project bundle");
+    assert!(javascript.contains("postcondition failed in main"), "{javascript}");
+    let save = Command::new(env!("CARGO_BIN_EXE_tsrs"))
+        .arg("--proof")
+        .arg("--proof-project-root")
+        .arg(&root)
+        .arg("--proof-save-certificates")
+        .arg(&certs)
+        .arg(&entry)
+        .arg(&lib)
+        .output()
+        .expect("run project certificate save");
+    assert!(save.status.success(), "stderr: {}", String::from_utf8_lossy(&save.stderr));
+    let replay = Command::new(env!("CARGO_BIN_EXE_tsrs"))
+        .arg("--proof")
+        .arg("--proof-project-root")
+        .arg(&root)
+        .arg("--proof-replay-certificates")
+        .arg(&certs)
+        .arg(&entry)
+        .arg(&lib)
+        .output()
+        .expect("run project certificate replay");
+    let stdout = String::from_utf8_lossy(&replay.stdout);
+    let stderr = String::from_utf8_lossy(&replay.stderr);
+    let _ = std::fs::remove_file(&lib);
+    let _ = std::fs::remove_file(&entry);
+    let _ = std::fs::remove_file(&output_js);
+    let _ = std::fs::remove_file(&certs);
+    let _ = std::fs::remove_dir(&root);
+    assert!(replay.status.success(), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.contains("certificate main: replayed"), "{stdout}");
+    assert!(stdout.contains("certificate double: replayed"), "{stdout}");
 }

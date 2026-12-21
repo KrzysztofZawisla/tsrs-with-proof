@@ -9,7 +9,10 @@
 //!
 //! JSDoc-style blocks (`/** ... */`) are accepted as well.
 
-use crate::ir::{BoolExpr, CmpOp, Expr, NumExpr};
+use tsrs_ast::{Kind, Node, SourceFile};
+use tsrs_core::P;
+
+use crate::ir::{BoolExpr, CmpOp, Expr, NumExpr, SourceSpan};
 
 /// The kind of a contract annotation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,79 +35,243 @@ pub struct Annotation {
     pub kind: AnnotationKind,
     pub text: String,
     pub line: u32,
+    pub span: SourceSpan,
+    pub text_start: u32,
 }
 
-/// Parse all annotations from a source file.
-pub fn parse_annotations(source: &str) -> Vec<Annotation> {
+/// Annotations in the leading comment trivia of `node`.
+pub(crate) fn annotations_for_node(file: P<SourceFile>, node: P<Node>) -> Vec<Annotation> {
+    let text = file.text();
+    let position = node.pos().source_offset().unwrap_or(0);
+    let first_code = tsrs_scanner::get_token_pos_of_node(node, file, false).max(position);
+    let line_starts = tsrs_scanner::get_ecma_line_starts(&*file);
     let mut annotations = Vec::new();
-    for (index, line) in source.lines().enumerate() {
-        let line_number = (index + 1) as u32;
-        let line = line.strip_prefix('\u{FEFF}').unwrap_or(line);
-        let trimmed = line.trim();
-        let rest = if let Some(rest) = trimmed.strip_prefix("//") {
-            rest.trim()
-        } else if let Some(rest) = trimmed.strip_prefix("/*") {
-            rest.trim().strip_suffix("*/").unwrap_or(rest.trim()).trim()
-        } else if let Some(rest) = trimmed.strip_prefix('*') {
-            rest.trim().strip_suffix("*/").unwrap_or(rest.trim()).trim()
-        } else {
+    for (kind, start, end) in leading_comment_ranges(text, position, first_code) {
+        let (line, _) = tsrs_core::position_to_line_and_byte_offset(start, line_starts);
+        let line_start = line_starts.get(line).copied().unwrap_or(0) as usize;
+        let prefix = &text[line_start..start as usize];
+        if !prefix_is_trivia(prefix) {
             continue;
-        };
-        let Some(rest) = rest.strip_prefix('@') else {
-            continue;
-        };
-        let mut parts = rest.splitn(2, char::is_whitespace);
-        let tag = parts.next().unwrap_or("");
-        let text = parts.next().unwrap_or("").trim();
-        let kind = match tag {
-            "requires" => AnnotationKind::Requires,
-            "ensures" => AnnotationKind::Ensures,
-            "invariant" => AnnotationKind::Invariant,
-            "decreases" => AnnotationKind::Decreases,
-            "trusted" => AnnotationKind::Trusted,
-            "verified" => AnnotationKind::Verified,
-            "total" => AnnotationKind::Total,
-            "never_panics" => AnnotationKind::NeverPanics,
-            "assert" => AnnotationKind::Assert,
-            "assume" => AnnotationKind::Assume,
-            _ => continue,
-        };
-        annotations.push(Annotation { kind, text: text.to_owned(), line: line_number });
-    }
-    annotations
-}
-
-/// Return the annotations in the contiguous comment block immediately before
-/// `line` (1-based).
-pub fn annotations_before(source: &str, annotations: &[Annotation], line: u32) -> Vec<Annotation> {
-    let lines: Vec<&str> = source.lines().collect();
-    let mut block_start = line;
-    while block_start > 1 {
-        let previous = block_start - 1;
-        let Some(text) = lines.get((previous - 1) as usize) else {
-            break;
-        };
-        let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-        if is_comment_or_blank(text) {
-            block_start = previous;
-        } else {
-            break;
+        }
+        let comment = &text[start as usize..end as usize];
+        match kind {
+            Kind::SingleLineCommentTrivia => {
+                if let Some(rest) = comment.strip_prefix("//") {
+                    let trimmed = rest.trim();
+                    if let Some(mut annotation) = parse_annotation(trimmed) {
+                        let content_start = start as usize
+                            + 2
+                            + (trimmed.as_ptr() as usize - rest.as_ptr() as usize);
+                        annotation.span = span_at(
+                            file,
+                            content_start as u32,
+                            (content_start + trimmed.len()) as u32,
+                        );
+                        annotation.text_start =
+                            (content_start + annotation_text_offset(trimmed)) as u32;
+                        annotation.line = annotation.span.line;
+                        annotations.push(annotation);
+                    }
+                }
+            }
+            Kind::MultiLineCommentTrivia => {
+                let inner = comment.strip_prefix("/*").unwrap_or(comment);
+                let inner = inner.strip_suffix("*/").unwrap_or(inner);
+                let inner_start = (start as usize + 2) as u32;
+                for raw_line in source_lines(inner) {
+                    let raw_offset = raw_line.as_ptr() as usize - inner.as_ptr() as usize;
+                    let trimmed = raw_line.trim();
+                    let trimmed_offset =
+                        raw_offset + (trimmed.as_ptr() as usize - raw_line.as_ptr() as usize);
+                    let content = trimmed.strip_prefix('*').map_or(trimmed, str::trim_start);
+                    let content_offset =
+                        trimmed_offset + (content.as_ptr() as usize - trimmed.as_ptr() as usize);
+                    if let Some(mut annotation) = parse_annotation(content) {
+                        annotation.span = span_at(
+                            file,
+                            inner_start + content_offset as u32,
+                            inner_start + content_offset as u32 + content.len() as u32,
+                        );
+                        annotation.text_start = inner_start
+                            + content_offset as u32
+                            + annotation_text_offset(content) as u32;
+                        annotation.line = annotation.span.line;
+                        annotations.push(annotation);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     annotations
-        .iter()
-        .filter(|annotation| annotation.line >= block_start && annotation.line < line)
-        .cloned()
-        .collect()
 }
 
-fn is_comment_or_blank(line: &str) -> bool {
-    let trimmed = line.trim();
-    trimmed.is_empty()
-        || trimmed.starts_with("//")
-        || trimmed.starts_with("/*")
-        || trimmed.starts_with('*')
-        || trimmed.ends_with("*/")
+/// Comment ranges in the leading trivia between `start` and the first code token.
+///
+/// The scanner's own leading-comment iterator does not start collecting after
+/// U+2028/U+2029, so this small scanner operates only on the trivia range.
+fn leading_comment_ranges(text: &str, start: u32, end: u32) -> Vec<(Kind, u32, u32)> {
+    let bytes = text.as_bytes();
+    let mut index = (start as usize).min(bytes.len());
+    let end = (end as usize).min(bytes.len());
+    let mut ranges = Vec::new();
+    while index < end {
+        let character = text[index..].chars().next().unwrap_or('\0');
+        if character.is_whitespace() || character == '\u{FEFF}' {
+            index += character.len_utf8();
+            continue;
+        }
+        if text[index..].starts_with("//") {
+            let range_start = index;
+            index += 2;
+            while index < end {
+                let character = text[index..].chars().next().unwrap_or('\0');
+                if matches!(character, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                    break;
+                }
+                index += character.len_utf8();
+            }
+            ranges.push((Kind::SingleLineCommentTrivia, range_start as u32, index as u32));
+            continue;
+        }
+        if text[index..].starts_with("/*") {
+            let range_start = index;
+            index += 2;
+            if let Some(offset) = text[index..end].find("*/") {
+                index += offset + 2;
+            } else {
+                index = end;
+            }
+            ranges.push((Kind::MultiLineCommentTrivia, range_start as u32, index as u32));
+            continue;
+        }
+        break;
+    }
+    ranges
+}
+
+fn prefix_is_trivia(prefix: &str) -> bool {
+    let mut index = 0;
+    while index < prefix.len() {
+        let character = prefix[index..].chars().next().unwrap_or('\0');
+        if character.is_whitespace() || character == '\u{FEFF}' {
+            index += character.len_utf8();
+            continue;
+        }
+        if prefix[index..].starts_with("/*") {
+            let Some(offset) = prefix[index + 2..].find("*/") else {
+                return false;
+            };
+            index += 2 + offset + 2;
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+fn span_at(file: P<SourceFile>, start: u32, end: u32) -> SourceSpan {
+    let (line, character) =
+        tsrs_scanner::get_ecma_line_and_utf16_character_of_position(&*file, start);
+    SourceSpan { start, end, line: line as u32 + 1, column: character + 1 }
+}
+
+fn parse_annotation(rest: &str) -> Option<Annotation> {
+    let rest = rest.trim().strip_prefix('@')?;
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let tag = parts.next().unwrap_or("");
+    let text = parts.next().unwrap_or("").trim();
+    let kind = match tag {
+        "requires" => AnnotationKind::Requires,
+        "ensures" => AnnotationKind::Ensures,
+        "invariant" => AnnotationKind::Invariant,
+        "decreases" => AnnotationKind::Decreases,
+        "trusted" => AnnotationKind::Trusted,
+        "verified" => AnnotationKind::Verified,
+        "total" => AnnotationKind::Total,
+        "never_panics" => AnnotationKind::NeverPanics,
+        "assert" => AnnotationKind::Assert,
+        "assume" => AnnotationKind::Assume,
+        _ => return None,
+    };
+    Some(Annotation {
+        kind,
+        text: text.to_owned(),
+        line: 0,
+        span: SourceSpan::default(),
+        text_start: 0,
+    })
+}
+
+fn annotation_text_offset(content: &str) -> usize {
+    let rest = content.strip_prefix('@').unwrap_or(content);
+    let tag_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let after_tag = &rest[tag_end..];
+    let trimmed = after_tag.trim_start();
+    1 + tag_end + (after_tag.len() - trimmed.len())
+}
+
+/// Split source text using ECMAScript line terminators.
+fn source_lines(source: &str) -> Vec<&str> {
+    let bytes = source.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\r' {
+            lines.push(&source[start..index]);
+            index += if index + 1 < bytes.len() && bytes[index + 1] == b'\n' { 2 } else { 1 };
+            start = index;
+        } else if bytes[index] == b'\n' {
+            lines.push(&source[start..index]);
+            index += 1;
+            start = index;
+        } else if bytes[index] == 0xE2
+            && index + 2 < bytes.len()
+            && bytes[index + 1] == 0x80
+            && matches!(bytes[index + 2], 0xA8 | 0xA9)
+        {
+            lines.push(&source[start..index]);
+            index += 3;
+            start = index;
+        } else {
+            index += 1;
+        }
+    }
+    if start < bytes.len() {
+        lines.push(&source[start..]);
+    }
+    lines
+}
+
+/// One-based line number containing `offset`, counting all ECMAScript line terminators.
+pub fn line_number_at(source: &str, offset: u32) -> u32 {
+    let bytes = source.as_bytes();
+    let end = (offset as usize).min(bytes.len());
+    let mut line: u32 = 1;
+    let mut index = 0;
+    while index < end {
+        if bytes[index] == b'\r' {
+            line = line.saturating_add(1);
+            index += 1;
+            if index < end && bytes[index] == b'\n' {
+                index += 1;
+            }
+        } else if bytes[index] == b'\n' {
+            line = line.saturating_add(1);
+            index += 1;
+        } else if bytes[index] == 0xE2
+            && index + 2 < end
+            && bytes[index + 1] == 0x80
+            && matches!(bytes[index + 2], 0xA8 | 0xA9)
+        {
+            line = line.saturating_add(1);
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    line
 }
 
 /// Parse a formula annotation.

@@ -3,9 +3,11 @@
 `tsrs --proof` is an experimental verification mode for a small TypeScript
 subset.  It is inspired by Rattle's combination of contracts, proof
 obligations, a small trusted kernel and a verified backend, but it is a first
-vertical slice: it verifies the subset's IR and a tiny bytecode backend, and
-emits JavaScript with runtime contract checks; it does not verify the
-TypeScript compiler, the emitted JavaScript, or a JavaScript engine.
+vertical slice: it verifies the subset's IR and a tiny bytecode backend,
+generates instrumented TypeScript with runtime contract checks, and emits
+JavaScript through the normal `tsrs` emitter.  The normal `tsrs` checker
+validates both the input and the instrumented TypeScript.  It does not verify
+the TypeScript compiler, the emitted JavaScript, or a JavaScript engine.
 
 It is not part of TypeScript conformance and is not a production verification
 tool.
@@ -13,7 +15,13 @@ tool.
 ## Usage
 
 ```sh
-tsrs --proof [--proof-mode gradual|strict|off] [--proof-emit-js out.js] file.ts...
+tsrs --proof [--proof-mode gradual|strict|off] [--proof-emit-js out.js]
+             [--proof-strict|--proof-no-strict] [--proof-target target]
+             [--proof-module module] [--proof-lib lib,...]
+             [--proof-file-path relative.ts]
+             [--proof-project-root dir]
+             [--proof-save-certificates certs.json]
+             [--proof-replay-certificates certs.json] file.ts...
 ```
 
 `--proof-mode`:
@@ -25,17 +33,94 @@ tsrs --proof [--proof-mode gradual|strict|off] [--proof-emit-js out.js] file.ts.
   functions are errors.
 * `off`: do not verify; report every function as unverified.
 
-The command exits non-zero if a file cannot be lowered, a proof obligation
-fails, or a function is rejected in strict mode.
+The command exits non-zero if the normal checker reports a TypeScript error,
+a file cannot be lowered, a proof obligation fails, or a function is rejected
+in strict mode.
 
 `--proof-emit-js out.js` writes JavaScript for the verified subset with
-runtime checks.  It expects exactly one input file.  The emitted JavaScript is
-a separate prototype emitter, not the normal `tsrs` emitter; normal TypeScript
-compilation is unchanged.
+runtime checks.  It expects exactly one input file.  The proof front end emits
+instrumented TypeScript, the normal `tsrs` checker validates it, and the
+normal `tsrs` emitter produces the JavaScript; normal TypeScript compilation
+is unchanged.
+`--proof-save-certificates certs.json` writes JSON certificates for every
+verified function of one input file. `--proof-replay-certificates certs.json`
+checks those certificates against the checked/lowered program with
+`replay_certificate` and no proof search; trusted or uncertified functions are
+reported as not certified and skipped. Both options expect exactly one input
+file.
+`--proof-project-root dir` verifies all input files as one project. Paths are
+the inputs' paths relative to `dir`, the first input is the entry, and relative
+named imports/exports, aliased imports, default exports/imports and re-export
+chains are resolved to canonical function symbols before verification. Project
+files may import each other cyclically as long as the resulting call graph is
+not recursive; actual recursive calls are still rejected. Namespace imports,
+`export *` and bare package specifiers are rejected. The CLI project mode
+supports verification reports, `--proof-emit-js` bundles and certificate
+save/replay flags; a project bundle clears per-file export modifiers, emits
+all flattened functions, and re-exports the entry module's named/default
+exports under their source names.
+
+The normal checker runs before lowering in the public verification APIs
+(`verify_source`, `verify_file`, `verify_source_with_program` and
+`tsrs --proof`), so the input must be valid TypeScript. The raw
+`lower_source`/`verify_program` entry points are the proof front end used by
+internal tests; they are not the public verification API. The lowering also
+rejects the former prototype extensions: shorthand async return types,
+type annotations on `for-of` loop variables and zero-argument `split`.
+
+The checked pipeline lowers the `SourceFile` from the same compiler program
+that type-checked the input, so checker and lowering share one source
+identity and use the compiler's decoded file text (including BOM stripping).
+Checker diagnostics report UTF-16 columns. `verify_source_diagnostics`
+returns checker and lowering failures as categorized `ProofDiagnostic`s, and
+`proof_diagnostics` exposes proof-stage failures from a report. The default
+compiler options are unchanged (`strict: true`, `target: esnext`,
+`module: esnext`, `lib: ["esnext"]`, virtual file `input.ts`). They can be
+selected with `--proof-strict`/`--proof-no-strict`, `--proof-target`,
+`--proof-module`, `--proof-lib` and `--proof-file-path`, or the
+`ProofCompilerOptions` argument of `check_source_with_options`,
+`with_checked_source_options`, `emit_js_with_options`,
+`verify_source_with_options`, `verify_file_with_options` and
+`verify_source_diagnostics_with_options`. Targets and modules are validated
+against the supported option set, and `file_path` must be a safe
+project-relative path under the virtual `/proof` project root. The same
+selected options are used for the instrumented TypeScript check and emit.
+Instrumentation is assembled as synthetic TypeScript AST nodes through
+`NodeFactory` and printed with the standard compiler printer, rather than by
+assembling source text. Runtime contract/loop/assertion checks, the division
+helper, private implementation wrappers, typed parameters and locals, async
+return types, synthetic `assume:` comments and bundle export declarations are
+AST nodes; the printed TypeScript is still checked and emitted by the normal
+pipeline.
+Multi-file projects use `ProjectFile` with `verify_project`,
+`verify_project_with_program` or `verify_project_diagnostics`;
+`compiler::with_checked_project_sources` type-checks every project file in one
+compiler program and maps checker diagnostics to project paths, and
+`lower::lower_module_source_files` flattens functions into one program with
+canonical names. `verify_project_outcome` returns the program, report and entry
+export mapping; `emit_project_js` emits an instrumented JavaScript bundle with
+the entry module's exports and runtime checks. Duplicate local names in
+different modules receive distinct
+canonical symbols, calls through import aliases resolve to those symbols, and
+trusted dependency IR is bound by canonical identity in certificates. The
+flattened bundle does not preserve filesystem module boundaries; it is meant
+for verification, certificate replay and single-file instrumented execution.
+The subset has no module-level state or initialization effects, so flattening
+preserves semantics; an emission-only name remap prevents local bindings from
+capturing called module functions, and export declarations are built as AST
+nodes. Per-file module output is deferred until broader module semantics
+justify a separate multi-file output contract.
+Each obligation carries a `SourceSpan` (byte offsets plus a one-based line and
+UTF-16 column) and reports expose `line`, `column` and `span`; the text report
+prints `line:column`. Call-precondition and postcondition obligations keep the
+call/return location as their primary span and record the originating
+`@requires`/`@ensures` annotation in `clause_span`.
 
 ## Annotations
 
-Annotations are comments immediately before a function, loop or statement:
+Annotations are comments immediately before the first code of a function, loop
+or statement. Only that node receives them; another statement or declaration
+on the same line, or across a line containing code, does not inherit them:
 
 ```ts
 // @requires x >= 0
@@ -53,39 +138,73 @@ function abs(x: number): number {
 | --- | --- | --- |
 | `@requires <formula>` | function | precondition, assumed in the body and proved at call sites |
 | `@ensures <formula>` | function | postcondition, proved at every `return`; `result` is the return value and `old(x)` is the parameter's entry value |
-| `@invariant <formula>` | before `while` | loop invariant; multiple annotations are conjoined |
-| `@decreases <num-expr>` | before `while` | termination measure; required for `@total` loops |
+| `@invariant <formula>` | before a loop | loop invariant; each annotation is checked separately at its own span and the conjunction is derived from those clauses |
+| `@decreases <num-expr>` | before a loop | termination measure; checked whenever present, and required for `@total` loops. It must decrease by at least 1 each iteration and remain nonnegative |
 | `@assert <formula>` | before a statement | proof obligation; the formula is assumed afterwards |
 | `@assume <formula>` | before a statement | adds an assumption and records an axiom |
 | `@trusted` | function | the body is not checked; the contract is an axiom |
 | `@verified` | function | verify the function even without contracts |
-| `@total` | function | termination and no-panic obligations |
-| `@never_panics` | function | no-panic obligations (division by zero in the subset) |
+| `@total` | function | termination and no-panic obligations; a standalone `@total` function is verified, and a `@total` caller requires an explicit `@total` on its callees |
+| `@never_panics` | function | no-panic obligations (division by zero in the subset); a standalone `@never_panics` function is verified, and a `@never_panics` caller requires `@never_panics` or `@total` on its callees |
 
 Formulas use `true`, `false`, integer literals, variables, `result`, `old(x)`,
 `+`, `-`, `*`, `/`, comparisons, `&&`, `||`, `!`, `=>` and `<=>`.
 
+Contract formulas may name only parameters, `result` (in `@ensures`) and
+`old(param)` (in `@ensures`). Local variables and unknown names, `result` in
+`@requires`, `old(...)` in `@requires`, and type-mismatched variables are
+rejected at lowering. If a parameter is assigned in the function body, a bare
+reference to it in `@ensures` is rejected; write `old(param)` for its entry
+value. `@decreases` is a loop annotation; a function-level `@decreases` is
+rejected. Boolean equality uses `==`/`!=` (or `<=>`); for example,
+`@ensures result == old(flag)` works for boolean parameters and results.
+
+Annotations belong to the first code statement or declaration on a line.
+Whitespace, line comments and multiline block comments may separate them from
+that node, and all ECMAScript line terminators (`\n`, `\r`, `\r\n`, U+2028 and
+U+2029) are recognised. Annotations are not inherited by later code on the
+same line or by statements after executable code.
+Comment ownership scans the leading trivia between a node and its first code
+token, so template-literal data, regular expressions and string contents are
+never treated as annotations. Adjacent block/JSDoc comments, non-breaking-space
+indentation, escaped line separators in strings and all ECMAScript line
+separators (including U+2028/U+2029 between code and comment) are handled.
+
 ## Supported subset
 
-The current front end accepts:
+The public verification API accepts valid TypeScript from the following
+subset:
 
-* top-level function declarations (including `export function`) with
-  `number`, `boolean` or `void` parameters and return types; a UTF-8 BOM is
-  tolerated;
-* `async function` and `export async function` with the same parameters.
-  The return annotation can be `Promise<T>` or the prototype's shorthand
-  `T` for `number`, `boolean` or `void`. In either spelling the function
-  returns a Promise in JavaScript and `result` denotes the resolved value;
+* top-level function declarations only (including `export function` and named
+  `export default function`) with
+  `number`, `boolean` or `string` parameters and `number`, `boolean`, `void`
+  or `string` return types; a UTF-8 BOM is
+  tolerated. Other top-level statements, anonymous `export default function`
+  declarations and multiple default exports are rejected.
+  Identifiers named `Error`, `Math` or `this` are reserved for the built-in
+  model; other identifiers, including names beginning with `__`, are accepted,
+  and generated helper, temporary and label names are allocated hygienically
+  to avoid them;
+* `async function`, `export async function` and named
+  `export default async function` with the same parameters.
+  The return annotation is `Promise<T>` for `number`, `boolean`, `void` or `string`;
+  both the normal checker and the lowering reject the shorthand `T`. The
+  function returns a Promise in JavaScript and `result` denotes the resolved
+  value;
 * `await` inside async functions, including in arguments, arithmetic,
   conditions, switch cases, string operations, array elements, top-level
   conditionals, `return` and `throw`. Every async call must have its own
   direct `await`. Parentheses, type assertions and non-null assertions are
-  transparent, so `await (f() as number)`, `await f()!` and
-  `await await f()` are accepted. Use `(await f()) + 1` for arithmetic.
+  transparent to the raw lowering, so `await (f() as number)`,
+  `await f()!` and `await await f()` are accepted there; the normal checker
+  requires valid TypeScript, so public APIs need `(await f()) as number` when
+  `f` returns `Promise<number>`. Use `(await f()) + 1` for arithmetic.
   In `await (f() + 1)` the addition would use a Promise, so lowering fails.
   An array access can await the local receiver or literal index, as in
   `(await a)[await 0]`. Dynamic indices remain unsupported;
-* `let`/`const` declarations with an initializer, assignment, `if`/`else`,
+* `let`/`const` declarations with an initializer (block lexical bindings are
+  predeclared, so using a name before its declaration is rejected as TDZ),
+  assignment, `if`/`else`,
   `while`, classic `for`, `do`, `return`, direct function calls, `@assert` and
   `@assume`;
 * prefix/postfix `++`/`--` as statements;
@@ -138,11 +257,16 @@ The current front end accepts:
   the iteration). Whole-array reassignment of `number[]` remains unsupported;
   string loop variables support string equality/concatenation, `.length`,
   indexing, string methods and `switch`; `break`/`continue` in both forms
-  are supported via generated flags. Both forms reject mixed string/number
+  are supported (direct loop transfers use generated flags, while transfers
+  through `try`/`finally` in a variable-iterable loop use native control flow).
+  Both forms reject mixed string/number
   elements, boolean elements, element assignment to the iterable array
-  inside the loop and loop annotations;
+  inside the loop, loop annotations and a type annotation on the loop
+  variable;
 * local string variables (`let s = "abc"`), string literals, `.length`
   (UTF-16 code units), string assignment and conditional string initializers,
+  including escaped lone surrogates and surrogate pairs (`.length` counts code
+  units, while string `for-of` iterates code points),
   string equality/inequality between string expressions (variables, literals,
   method results, indexing, concatenation), string concatenation between
   string expressions (variables, literals, method results, indexing, nested
@@ -166,10 +290,13 @@ The current front end accepts:
   indices count from the end, and out-of-bounds indices are reported (JavaScript
   returns `undefined` there); `startsWith`/`endsWith`/`includes`/`indexOf`/
   `lastIndexOf` take 1-2 arguments with an optional constant numeric position
-  clamped to `[0, length]`, and empty-search semantics match JavaScript; string-
-  `split` takes 0-2 arguments: an optional string separator (including a string
+  clamped to `[0, length]`, and empty-search semantics match JavaScript;
+  `localeCompare` returns 0 for identical strings and an unconstrained
+  symbolic number for unequal strings (locale ordering is not modeled);
+  string-
+  `split` takes 1-2 arguments: a required string separator (including a string
   variable) and an optional constant non-negative limit (at most 1000); no
-  separator returns `[s]`, an empty separator splits into ASCII characters, and
+  separator is rejected, an empty separator splits into ASCII characters, and
   limit 0 returns `[]`; `split` works on string expressions (string literals,
   string variables, string method results, string indexing and nested `split`),
   e.g. `"a,b".split(",")`, `s.toUpperCase().split(",")` and
@@ -230,19 +357,57 @@ The current front end accepts:
   are rejected;
 * numeric and boolean expressions with linear arithmetic, comparisons,
   boolean operators and direct calls;
-* `@invariant` and `@decreases` on `while` loops.
+* `@invariant` and `@decreases` on `while`, `for` and `do` loops. Measures are
+  checked whenever present and must decrease by at least 1 and stay
+  nonnegative; for example,
+  `while (i < n)` with `// @decreases n + 1 - i` leaves the measure
+  nonnegative after the last iteration.
 
-It rejects duplicate function names, generators (including async generators), Promise parameters
-and locals, Promise return types on synchronous functions, nested Promises,
+String parameters are symbolic. A function may assign them, pass them to
+another string parameter, and return them (including as `Promise<string>`);
+operations that inspect a symbolic string's value (`.length`, equality,
+indexing, methods, `for-of`, `switch`) are rejected during verification.
+Contracts cannot mention string parameters or string results because formulas
+have no string sort.
+
+It rejects duplicate function names, top-level non-function statements,
+anonymous or duplicate `export default` functions, user identifiers named
+`Error`, `Math` or `this`, invalid contract
+formulas (local or unknown names, wrong types, `result`/`old` in `@requires`,
+bare reassigned parameters in `@ensures`, function-level `@decreases`),
+generators (including async generators),
+shorthand async return types, type annotations on `for-of` loop variables,
+zero-argument `split`, default, optional and rest parameters, Promise parameters and
+locals, Promise return types on
+synchronous functions, nested Promises,
 async calls without a direct `await`, and `await` or `for await` outside
-async functions. These lowering checks apply even to `@trusted` bodies and
-in `off` mode. It also rejects `for-in` loops, mixed string/number or boolean
+async functions. Verification rejects recursive calls in verified or
+contract-bearing functions (direct and mutual); `@trusted` recursion is
+allowed because its body is unchanged and its contract is an axiom. These
+lowering checks apply even to `@trusted` bodies and in `off` mode. Until
+path-sensitive short-circuit and exceptional-call
+modeling are implemented, calls to user-defined functions in the right
+operand of `&&`/`||` and inside `try` statements are rejected; hoist the call
+into a statement or move it outside the `try`. Division inside `try` is
+rejected unless the function has `@never_panics` or `@total`, because a
+division panic could enter `catch`. It also rejects `break`/`continue` inside a
+`try` in a literal (unrolled) `for-of` loop, `continue` inside a `try` in a
+classic `for` loop, `break` inside a `try` in a `switch` case, unary `+` on
+non-number operands, integer constant-folding overflow (including division),
+case-level lexical declarations in `switch` clauses (wrap the clause in a
+block instead), classic `for` loops where `continue` would execute an
+incrementor through a body declaration shadowing its target, and non-ASCII
+`padStart`/`padEnd` padding. Variable-iterable
+`for-of` loops
+model `break`/`continue` through `try`/`finally` with native control flow. It
+also rejects `for-in` loops,
+mixed string/number or boolean
 elements in either form of `for-of`, element assignment to the iterable
 array inside the loop, loop annotations on either form,
 `try` without `catch` or `finally`, classes,
 destructuring, nested conditional expressions, method calls other than the
 supported `Math.*` built-ins and string methods, property access other than the
-supported `Math` constants and `.length`, string parameters/returns, string
+supported `Math` constants and `.length`, string
 plus number, non-ASCII string indexing, string literal indexing, dynamic string
 indices, string index assignment, unsupported string methods, nested methods on
 non-string expressions, `.length` on non-string expressions, string switch
@@ -258,8 +423,8 @@ index, extra arguments to `startsWith`/`endsWith`/`includes`/
   to `concat`, non-ASCII `concat`, string variables assigned in loops, `new Error`
   with a non-string expression, string array parameters/returns/assignment in
   loops/element assignment in loops/non-string element assignment/copy/dynamic
-  indexing, `split` with more than 2
-  arguments, non-string separator, non-constant/negative/too-large limit or
+  indexing, `split` with no separator or more than 2 arguments, non-string
+  separator, non-constant/negative/too-large limit or
   non-ASCII input, split result indexing with a non-constant or out-of-bounds
   index, strings in contracts,
 objects, arrays beyond the fixed-size numeric/string local-array subset,
@@ -281,15 +446,50 @@ The `tsrs_proof` crate has a small kernel:
   checks that a non-negative linear combination of the hypotheses and the
   negated goal derives a contradiction;
 * `check` is the trusted checker; `prove` is an untrusted search that returns
-  a proof term, and `prove_checked` checks it.
+  a proof term, and `prove_checked` checks it and requires its conclusion to
+  equal the requested goal.
+
+`prove_checked_term` additionally returns the checked proof term.
+`vc::certificate_for_function` collects the proof terms into a replayable
+`FunctionCertificate` for a verified function, and `vc::replay_certificate`
+regenerates that function's obligations without proof search and checks each
+supplied proof against the regenerated context and goal. Issuance requires the
+function and its declared dependencies to verify, records trusted callees as
+assumptions and includes certificates for verified declared dependencies. A
+certificate also binds the verification mode, the function IR and the full IR
+of each trusted callee. Replay validates the function IR, mode, trusted
+contracts, obligation spans and dependency lists recursively.
+Missing or reordered obligations, changed contexts or goals, tampered proof
+terms, a changed function IR and failed or changed dependencies are rejected.
+`FunctionCertificate::to_json`/`from_json` and
+`certificates_to_json`/`certificates_from_json` persist batches as JSON;
+parsing is not verification, so a loaded certificate must still be replayed
+against the current program and mode. `ProgramCertificate` flattens
+certificate dependency trees to one entry per function, eliminating shared
+subgraphs; `from_certificates`, `to_json`/`from_json` and `replay_all` provide
+the deduplicated program-level format used by the certificate CLI flags.
 
 Verification conditions are generated by symbolic execution.  Each path
 carries a list of assumptions. An `if` follows a known constant condition
 directly and splits paths for a symbolic condition. A `while` checks the invariant
-at entry and after the body, havocs assigned variables after the loop, and
-checks the measure for `@total`.  Calls to verified or trusted functions
+at entry; the body is verified from an arbitrary loop-head state with the
+invariant and guard assumed (so the invariant must be inductive), checks the
+invariant and measure after each normal or `continue` path, and assumes the
+invariant plus the negated guard after the loop. A lowered `do` loop also
+verifies its first iteration from the actual entry state; later iterations use
+the arbitrary head. Every loop with a measure checks that the measure is
+nonnegative at actual entry before the guard is examined, as well as after
+each iteration. Measures are checked whenever `@decreases` is present, and
+`@total` requires every loop to have one. Calls to verified or trusted functions
 produce `requires` obligations and assume `ensures`; calls to unverified
 functions are allowed in gradual mode with a warning and no assumed facts.
+Each `@invariant` clause produces its own loop-entry and loop-invariant
+obligation at that annotation's span. Call preconditions point at the call
+expression, division obligations at the division expression, assertion
+obligations at the assertion, and `ensures` obligations at the active return
+statement (including a `return` in `finally` that overrides an earlier return).
+Multiple divisions inside one annotation formula are mapped to their individual
+slash offsets.
 
 The verifier treats `await` as identity on the underlying value, including
 plain values and synchronous call results. An awaited call checks the
@@ -330,18 +530,36 @@ report appears as `core <function>: verified=true ...` in the CLI output.
 boundary:
 
 * `@requires` is checked at function entry;
-* `@ensures` is checked at every `return`, with `result` bound to the returned
-  value and `old(x)` bound to the parameter's entry value;
-* `@invariant` is checked at loop entry and after every iteration;
-* `@decreases` is checked after every iteration;
+* `@ensures` is checked after the implementation returns, including after any
+  `finally` blocks, with `result` bound to the returned value and `old(x)`
+  bound to the parameter's entry value. Functions with postconditions are
+  emitted as a wrapper around an implementation function so the check sees
+  the final return value;
+* `@invariant` is checked at loop entry and after every iteration; `break`
+  checks it at loop exit after any enclosing `finally` blocks, and `continue`
+  runs the post-iteration checks before the next iteration;
+* `@decreases` is checked at entry and after every iteration (including
+  `continue`): the measure must remain nonnegative, the new measure must be at
+  most the old measure minus 1, and it must also be strictly smaller so a
+  floating-point stall cannot loop forever;
 * `@assert` is checked at the statement;
-* division uses a `__div` helper that throws on a zero divisor;
+* division uses a fresh division helper (by default `__div`, suffixed when
+  needed to avoid a user identifier) that throws on a zero divisor;
 * `@assume` is emitted as a comment (it is a trusted assumption);
 * `@trusted` functions still get runtime checks for their contracts.
 
-The emitter preserves `async function`, parenthesized `await` expressions
-and `for await` over variables. Loops over plain literals use the unrolled form.
-Throwing a contract error inside an async function rejects its Promise.
+`--proof-emit-js` writes no JavaScript when verification reports a failure.
+
+The generated TypeScript preserves `export` and `export default` modifiers,
+`async function`, parenthesized `await` expressions and `for await` over
+variables. Loops over
+plain literals use the unrolled form. Throwing a contract error inside an async
+function rejects its Promise. The normal `tsrs` checker validates the generated
+TypeScript before the normal `tsrs` emitter writes the JavaScript.
+Generated implementation helpers, `old(...)`/result temporaries, loop
+measure/label names and lowering temporaries avoid every identifier occurring
+in the program, so source names such as `__result`, `__div`, `__tsrs_impl_g`,
+`__tsrs_measure_1` or `__tsrs_loop_1` cannot capture or shadow generated code.
 
 This is the runtime half of gradual verification: a function whose proof
 succeeds is checked statically, and the emitted JavaScript still checks its
@@ -357,7 +575,9 @@ The proof is about the IR produced by the front end.  The trusted base is:
 * the symbolic-execution engine and its path enumeration;
 * the proof kernel and the linear-arithmetic model;
 * the core compiler and the symbolic bytecode interpreter used for translation
-  validation.
+  validation;
+* the normal `tsrs` checker and emitter used for the instrumented TypeScript
+  and the emitted JavaScript.
 
 The emitted JavaScript, its runtime checks, the JavaScript engine, the
 operating system and the hardware are outside this prototype.  In particular,
@@ -412,7 +632,7 @@ The integration fixtures under `crates/tsrs_proof/tests/fixtures/` cover:
   variables, string literals, nested loops, `break`/`continue`/`return`,
   `try`/`finally`, `switch`, `@assert`/`@assume`, and snapshot semantics for
   reassigned iterables;
-* `async.ts`: both async return spellings, awaited contracts, arithmetic,
+* `async.ts`: `Promise<T>` async returns, awaited contracts, arithmetic,
   boolean and string expressions, `Math`, arrays, switch cases, conditional
   expressions, throws, and nested `for await` loops with control flow,
   `try`/`finally`, assertions and reassigned iterables.

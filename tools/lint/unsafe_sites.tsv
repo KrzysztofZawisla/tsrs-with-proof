@@ -462,6 +462,7 @@ crates/tsrs_testrunner/src/options.rs	new_option	leak	ownership		keep	test runne
 crates/tsrs_testrunner/src/types_dump.rs	run	leak	ownership		keep	test runner, bench or wasm one-shot; process lifetime
 crates/tsrs_vfs/src/internal/internal.rs	decode_bytes	block	logic	simdutf8 validated every byte, and s has not been modified since validation.	keep	from_utf8_unchecked after validation, or deliberate WTF-8
 crates/tsrs_vfs/src/osvfs/os.rs	is_reserved_name	block	boundary	`p` is a NUL-terminated UTF-16 string that outlives the call, which only reads it.	keep	OS, FFI or allocator call
+crates/tsrs_proof/src/compiler.rs	ProgramGuard::drop	block	ownership	the guard owns a one-shot program created by `new_program`;	keep	private RAII owner frees the one-shot compiler program after diagnostics and emitted text are materialized
 crates/tsrs_wasm/src/host.rs	(file)	extern	boundary		keep	OS, FFI or allocator call
 crates/tsrs_wasm/src/host.rs	call	block	boundary	the host reads `arg.len()` bytes at `arg.as_ptr()` during the call and keeps no reference to them.	keep	OS, FFI or allocator call
 crates/tsrs_wasm/src/host.rs	call	block	boundary	the host staged exactly `n` bytes for this call; `fs_take` copies them into `out`, which has `n` bytes.	keep	OS, FFI or allocator call
