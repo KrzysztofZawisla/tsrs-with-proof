@@ -305,7 +305,7 @@ fn as_bool(expression: Expr) -> Result<BoolExpr, String> {
         Expr::Num(NumExpr::Var(name)) | Expr::Var(name) => Ok(BoolExpr::Var(name)),
         Expr::Num(_) => Err("expected a boolean expression".to_owned()),
         Expr::Call { .. } => Err("calls are not allowed in contracts".to_owned()),
-        Expr::Array(_) | Expr::StringArray(_) | Expr::StringSplit { .. } => {
+        Expr::Array(_) | Expr::BoolArray(_) | Expr::StringArray(_) | Expr::StringSplit { .. } => {
             Err("arrays are not allowed in contracts".to_owned())
         }
         Expr::String(_)
@@ -326,7 +326,7 @@ fn as_num(expression: Expr) -> Result<NumExpr, String> {
         Expr::Var(name) => Ok(NumExpr::Var(name)),
         Expr::Bool(_) => Err("expected a numeric expression".to_owned()),
         Expr::Call { .. } => Err("calls are not allowed in contracts".to_owned()),
-        Expr::Array(_) | Expr::StringArray(_) | Expr::StringSplit { .. } => {
+        Expr::Array(_) | Expr::BoolArray(_) | Expr::StringArray(_) | Expr::StringSplit { .. } => {
             Err("arrays are not allowed in contracts".to_owned())
         }
         Expr::String(_)

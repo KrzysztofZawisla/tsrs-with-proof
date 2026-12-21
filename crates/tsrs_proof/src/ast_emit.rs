@@ -17,7 +17,8 @@ use tsrs_printer::emitcontext::{EmitContext, new_emit_context};
 use tsrs_printer::{PrintHandlers, PrinterOptions, new_printer};
 
 use crate::ir::{
-    BoolExpr, CmpOp, Expr, Function, NumExpr, Program, StaticOperand, Stmt, StringExpr, Type,
+    BoolExpr, CmpOp, Expr, Function, NumExpr, Program, ScalarLiteral, StaticOperand, Stmt,
+    StringExpr, Type,
 };
 use crate::names::NameAllocator;
 use crate::vc::collect_calls;
@@ -129,7 +130,7 @@ fn collect_expr_bindings(expression: &Expr, bindings: &mut BTreeSet<String>) {
                 collect_expr_bindings(argument, bindings);
             }
         }
-        Expr::Array(elements) => {
+        Expr::Array(elements) | Expr::BoolArray(elements) => {
             for element in elements {
                 collect_expr_bindings(element, bindings);
             }
@@ -174,6 +175,11 @@ fn collect_num_bindings(expression: &NumExpr, bindings: &mut BTreeSet<String>) {
             }
         }
         NumExpr::StringLength(value) => collect_string_bindings(value, bindings),
+        NumExpr::Ite { cond, then_value, else_value } => {
+            collect_bool_bindings(cond, bindings);
+            collect_num_bindings(then_value, bindings);
+            collect_num_bindings(else_value, bindings);
+        }
         NumExpr::Const(_) | NumExpr::Var(_) | NumExpr::Index { .. } | NumExpr::Length { .. } => {}
     }
 }
@@ -207,7 +213,12 @@ fn collect_bool_bindings(expression: &BoolExpr, bindings: &mut BTreeSet<String>)
                 collect_expr_bindings(argument, bindings);
             }
         }
-        BoolExpr::True | BoolExpr::False | BoolExpr::Var(_) => {}
+        BoolExpr::Ite { cond, then_value, else_value } => {
+            collect_bool_bindings(cond, bindings);
+            collect_bool_bindings(then_value, bindings);
+            collect_bool_bindings(else_value, bindings);
+        }
+        BoolExpr::ArrayIndex { .. } | BoolExpr::True | BoolExpr::False | BoolExpr::Var(_) => {}
     }
 }
 
@@ -257,6 +268,9 @@ fn ts_type(factory: &NodeFactory, ty: Type) -> P<Node> {
         Type::StringArray => {
             factory.new_array_type_node(factory.new_keyword_type_node(Kind::StringKeyword))
         }
+        Type::BooleanArray => {
+            factory.new_array_type_node(factory.new_keyword_type_node(Kind::BooleanKeyword))
+        }
     }
 }
 
@@ -293,6 +307,17 @@ impl AstEmitter {
 
     fn number(&self, text: &str) -> P<Node> {
         self.factory.new_numeric_literal(alloc_str(text), TokenFlags::None)
+    }
+
+    fn scalar_literal(&self, literal: &ScalarLiteral) -> P<Node> {
+        match literal {
+            ScalarLiteral::Number(value) => self.number(&value.to_string()),
+            ScalarLiteral::Boolean(true) => self.factory.new_keyword_expression(Kind::TrueKeyword),
+            ScalarLiteral::Boolean(false) => {
+                self.factory.new_keyword_expression(Kind::FalseKeyword)
+            }
+            ScalarLiteral::String(value) => self.string(value),
+        }
     }
 
     fn list(&self, nodes: Vec<P<Node>>) -> P<NodeList> {
@@ -496,6 +521,18 @@ impl AstEmitter {
                 let call = self.call(self.property(object, method), self.args(args, names)?);
                 if method == "codePointAt" { Ok(self.non_null(call)) } else { Ok(call) }
             }
+            NumExpr::Ite { cond, then_value, else_value } => {
+                let condition = self.bool_expr(cond, names)?;
+                let then_value = self.num_expr(then_value, names)?;
+                let else_value = self.num_expr(else_value, names)?;
+                Ok(self.paren(self.factory.new_conditional_expression(
+                    condition,
+                    self.token(Kind::QuestionToken),
+                    then_value,
+                    self.token(Kind::ColonToken),
+                    else_value,
+                )))
+            }
         }
     }
 
@@ -546,12 +583,29 @@ impl AstEmitter {
                 let right = self.as_type(self.string_expr(right, names)?, Type::String);
                 Ok(self.paren(self.binary(left, Kind::EqualsEqualsEqualsToken, right)))
             }
+            BoolExpr::Ite { cond, then_value, else_value } => {
+                let condition = self.bool_expr(cond, names)?;
+                let then_value = self.bool_expr(then_value, names)?;
+                let else_value = self.bool_expr(else_value, names)?;
+                Ok(self.paren(self.factory.new_conditional_expression(
+                    condition,
+                    self.token(Kind::QuestionToken),
+                    then_value,
+                    self.token(Kind::ColonToken),
+                    else_value,
+                )))
+            }
             BoolExpr::StringMethod { object, method, args } => {
                 let object = self.string_expr(object, names)?;
                 Ok(self.call(self.property(object, method), self.args(args, names)?))
             }
             BoolExpr::Call { name, args, .. } => {
                 Ok(self.call(self.callee(&self.emission_name(name)), self.args(args, names)?))
+            }
+            BoolExpr::ArrayIndex { name, index } => {
+                let object = self.static_node(name);
+                let index = self.static_node(index);
+                Ok(self.element(object, index))
             }
         }
     }
@@ -577,6 +631,13 @@ impl AstEmitter {
                 }
             }
             Expr::Array(elements) => {
+                let elements = elements
+                    .iter()
+                    .map(|element| self.expr(element, names))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(self.factory.new_array_literal_expression(self.list(elements), false))
+            }
+            Expr::BoolArray(elements) => {
                 let elements = elements
                     .iter()
                     .map(|element| self.expr(element, names))
@@ -980,7 +1041,7 @@ impl AstEmitter {
                     self.id(&param.name),
                     None,
                     Some(ts_type(&self.factory, param.ty)),
-                    None,
+                    param.default.as_ref().map(|default| self.scalar_literal(default)),
                 )
             })
             .collect::<Vec<_>>();
@@ -1062,7 +1123,7 @@ impl AstEmitter {
                     self.id(&param.name),
                     None,
                     Some(ts_type(&self.factory, param.ty)),
-                    None,
+                    param.default.as_ref().map(|default| self.scalar_literal(default)),
                 )
             })
             .collect::<Vec<_>>();

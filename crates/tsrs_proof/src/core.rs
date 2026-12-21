@@ -976,6 +976,11 @@ pub fn from_function(function: &Function) -> Result<CoreProgram, CoreError> {
                 "string arrays are not in the core subset".to_owned(),
             ));
         }
+        Type::BooleanArray => {
+            return Err(CoreError::Unsupported(
+                "boolean arrays are not in the core subset".to_owned(),
+            ));
+        }
         Type::String => {
             return Err(CoreError::Unsupported("strings are not in the core subset".to_owned()));
         }
@@ -983,6 +988,11 @@ pub fn from_function(function: &Function) -> Result<CoreProgram, CoreError> {
     let mut params = Vec::new();
     let mut env = BTreeMap::new();
     for param in &function.params {
+        if param.default.is_some() {
+            return Err(CoreError::Unsupported(
+                "default parameters are not in the core subset".to_owned(),
+            ));
+        }
         let ty = match param.ty {
             Type::Number => CoreType::Int,
             Type::Boolean => CoreType::Bool,
@@ -997,6 +1007,11 @@ pub fn from_function(function: &Function) -> Result<CoreProgram, CoreError> {
             Type::StringArray => {
                 return Err(CoreError::Unsupported(
                     "string arrays are not in the core subset".to_owned(),
+                ));
+            }
+            Type::BooleanArray => {
+                return Err(CoreError::Unsupported(
+                    "boolean arrays are not in the core subset".to_owned(),
                 ));
             }
             Type::String => {
@@ -1089,7 +1104,7 @@ fn lower_expr_to_core(expression: &Expr) -> Result<CoreExpr, CoreError> {
         Expr::Call { .. } => {
             Err(CoreError::Unsupported("calls are not in the core subset".to_owned()))
         }
-        Expr::Array(_) => {
+        Expr::Array(_) | Expr::BoolArray(_) => {
             Err(CoreError::Unsupported("arrays are not in the core subset".to_owned()))
         }
         Expr::StringArray(_) | Expr::StringSplit { .. } => {
@@ -1158,6 +1173,9 @@ fn lower_num_to_core(expression: &NumExpr) -> Result<CoreExpr, CoreError> {
         NumExpr::StringLength(_) | NumExpr::StringMethod { .. } => {
             Err(CoreError::Unsupported("strings are not in the core subset".to_owned()))
         }
+        NumExpr::Ite { .. } => {
+            Err(CoreError::Unsupported("conditionals are not in the core subset".to_owned()))
+        }
     }
 }
 
@@ -1211,6 +1229,12 @@ fn lower_bool_to_core(expression: &BoolExpr) -> Result<CoreExpr, CoreError> {
         }
         BoolExpr::StringEq { .. } | BoolExpr::StringMethod { .. } => {
             Err(CoreError::Unsupported("strings are not in the core subset".to_owned()))
+        }
+        BoolExpr::ArrayIndex { .. } => {
+            Err(CoreError::Unsupported("arrays are not in the core subset".to_owned()))
+        }
+        BoolExpr::Ite { .. } => {
+            Err(CoreError::Unsupported("conditionals are not in the core subset".to_owned()))
         }
     }
 }

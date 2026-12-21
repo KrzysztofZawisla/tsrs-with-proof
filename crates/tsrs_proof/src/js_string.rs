@@ -54,6 +54,11 @@ pub fn utf16_units(text: &str) -> Vec<u16> {
     units
 }
 
+/// One UTF-16 code unit at `index` as a cooked JavaScript string.
+pub fn code_unit_string(text: &str, index: usize) -> Option<String> {
+    utf16_units(text).get(index).map(|unit| encode_js_string_rune(u32::from(*unit)))
+}
+
 /// JavaScript string equality on cooked strings.
 pub fn strings_equal(left: &str, right: &str) -> bool {
     utf16_units(left) == utf16_units(right)

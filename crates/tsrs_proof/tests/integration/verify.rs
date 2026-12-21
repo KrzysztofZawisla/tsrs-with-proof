@@ -483,15 +483,12 @@ fn conditional_initializer_without_type_is_rejected() {
 }
 
 #[test]
-fn nested_conditional_expression_is_rejected() {
+fn nested_conditional_expression_verifies() {
     let source =
         "// @verified\nfunction f(x: number): number { let y = (x > 0 ? 1 : 0) + 1; return y; }\n";
-    let error = verify_source("cond.ts", source, Mode::Gradual)
-        .expect_err("nested conditional should be rejected");
-    assert!(
-        error.contains("conditional expressions are only supported at the top level"),
-        "{error}"
-    );
+    let report =
+        verify_source("cond.ts", source, Mode::Gradual).expect("nested conditional should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions[0].errors);
 }
 
 #[test]
@@ -1164,25 +1161,17 @@ fn string_index_out_of_bounds_is_reported() {
         function
             .errors
             .iter()
-            .any(|error| error.contains("string index 3 out of bounds for s (length 3)")),
+            .any(|error| error.contains("string index 3 out of bounds for s (UTF-16 length 3)")),
         "{:?}",
         function.errors
     );
 }
 
 #[test]
-fn string_index_non_ascii_is_reported() {
-    let source = "// @verified\nfunction f(): number { let s = \"đź€\"; let c: string = s[0]; return 0; }\n";
+fn string_index_non_ascii_uses_utf16_units() {
+    let source = "// @verified\n// @ensures result == 55357\nfunction f(): number { let c: string = \"\\uD83D\\uDE00\"[0]; return c.charCodeAt(0); }\n";
     let report = verify_source("string.ts", source, Mode::Gradual).expect("program should lower");
-    let function = &report.functions[0];
-    assert!(
-        function
-            .errors
-            .iter()
-            .any(|error| error.contains("string indexing is only supported for ASCII strings (s)")),
-        "{:?}",
-        function.errors
-    );
+    assert!(!report.has_failures(), "{:?}", report.functions[0].errors);
 }
 
 #[test]
@@ -1202,11 +1191,12 @@ fn string_index_number_type_is_reported() {
 }
 
 #[test]
-fn string_literal_index_is_rejected() {
-    let source = "// @verified\nfunction f(): number { let c = \"abc\"[1]; return 0; }\n";
-    let error = verify_source("string.ts", source, Mode::Gradual)
-        .expect_err("string literal indexing should be rejected");
-    assert!(error.contains("index access target must be an identifier"), "{error}");
+fn string_literal_index_verifies() {
+    let source =
+        "// @verified\nfunction f(): number { let c: string = \"abc\"[1]; return c.length; }\n";
+    let report = verify_source("string.ts", source, Mode::Gradual)
+        .expect("string literal indexing should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions[0].errors);
 }
 
 #[test]
@@ -1854,7 +1844,7 @@ fn switch_string_case_conditional_is_rejected() {
     let error = verify_source("switch.ts", source, Mode::Gradual)
         .expect_err("conditional switch case should be rejected");
     assert!(
-        error.contains("conditional expressions are only supported at the top level"),
+        error.contains("conditional expressions with string branches are not supported"),
         "{error}"
     );
 }
@@ -2005,7 +1995,7 @@ fn switch_conditional_expression_is_rejected() {
     let error = verify_source("switch.ts", source, Mode::Gradual)
         .expect_err("conditional switch expression should be rejected");
     assert!(
-        error.contains("conditional expressions are only supported at the top level"),
+        error.contains("conditional expressions with string branches are not supported"),
         "{error}"
     );
 }
@@ -2490,17 +2480,10 @@ fn string_method_substr_non_ascii_is_reported() {
 }
 
 #[test]
-fn string_method_code_point_at_non_ascii_is_reported() {
-    let source =
-        "// @verified\nfunction f(): number { let s = \"đź€\"; return s.codePointAt(0); }\n";
+fn string_method_code_point_at_uses_utf16_surrogate_pairs() {
+    let source = "// @verified\n// @ensures result == 128512\nfunction f(): number { let s = \"\\uD83D\\uDE00\"; return s.codePointAt(0); }\n";
     let report = verify_source("string.ts", source, Mode::Gradual).expect("program should lower");
-    let function = &report.functions[0];
-    assert!(
-        function.errors.iter().any(|error| error
-            .contains("string method codePointAt is only supported for ASCII strings (s)")),
-        "{:?}",
-        function.errors
-    );
+    assert!(!report.has_failures(), "{:?}", report.functions[0].errors);
 }
 
 #[test]
@@ -3171,7 +3154,7 @@ fn string_method_concat_conditional_is_rejected() {
     let error = verify_source("string.ts", source, Mode::Gradual)
         .expect_err("conditional concat argument should be rejected");
     assert!(
-        error.contains("conditional expressions are only supported at the top level"),
+        error.contains("conditional expressions with string branches are not supported"),
         "{error}"
     );
 }
@@ -3249,7 +3232,7 @@ fn string_method_normalize_form_conditional_is_rejected() {
     let error = verify_source("string.ts", source, Mode::Gradual)
         .expect_err("conditional normalization form should be rejected");
     assert!(
-        error.contains("conditional expressions are only supported at the top level"),
+        error.contains("conditional expressions with string branches are not supported"),
         "{error}"
     );
 }
@@ -3431,7 +3414,7 @@ fn string_method_replace_conditional_replacement_is_rejected() {
     let error = verify_source("string.ts", source, Mode::Gradual)
         .expect_err("conditional replacement should be rejected");
     assert!(
-        error.contains("conditional expressions are only supported at the top level"),
+        error.contains("conditional expressions with string branches are not supported"),
         "{error}"
     );
 }
@@ -3442,7 +3425,7 @@ fn string_method_replace_all_conditional_replacement_is_rejected() {
     let error = verify_source("string.ts", source, Mode::Gradual)
         .expect_err("conditional replacement should be rejected");
     assert!(
-        error.contains("conditional expressions are only supported at the top level"),
+        error.contains("conditional expressions with string branches are not supported"),
         "{error}"
     );
 }
@@ -4065,7 +4048,7 @@ fn string_split_separator_conditional_is_rejected() {
     let error = verify_source("string.ts", source, Mode::Gradual)
         .expect_err("conditional split separator should be rejected");
     assert!(
-        error.contains("conditional expressions are only supported at the top level"),
+        error.contains("conditional expressions with string branches are not supported"),
         "{error}"
     );
 }
@@ -4196,14 +4179,11 @@ fn string_split_separator_number_method_is_reported() {
 }
 
 #[test]
-fn string_split_limit_conditional_is_rejected() {
+fn string_split_limit_conditional_is_rejected_at_verification() {
     let source = "// @verified\nfunction f(flag: boolean): number { let s = \"a,b\"; let parts: string[] = s.split(\",\", flag ? 1 : 2); return 0; }\n";
-    let error = verify_source("string.ts", source, Mode::Gradual)
-        .expect_err("conditional split limit should be rejected");
-    assert!(
-        error.contains("conditional expressions are only supported at the top level"),
-        "{error}"
-    );
+    let report = verify_source("string.ts", source, Mode::Gradual)
+        .expect("conditional numeric split limit should lower");
+    assert!(report.has_failures(), "{:?}", report.functions[0].errors);
 }
 
 #[test]
@@ -4808,15 +4788,18 @@ fn for_of_string_mixed_elements_are_rejected() {
     let source = "// @verified\nfunction f(): number { let count = 0; for (const x of [\"a\", 1]) { count = count + 1; } return count; }\n";
     let error = verify_source("forof.ts", source, Mode::Gradual)
         .expect_err("mixed string/number for-of elements should be rejected");
-    assert!(error.contains("for-of array elements must be numbers or strings"), "{error}");
+    assert!(
+        error.contains("for-of array elements must be numbers, booleans or strings"),
+        "{error}"
+    );
 }
 
 #[test]
-fn for_of_string_boolean_elements_are_rejected() {
-    let source = "// @verified\nfunction f(): number { let count = 0; for (const x of [\"a\", true]) { count = count + 1; } return count; }\n";
-    let error = verify_source("forof.ts", source, Mode::Gradual)
-        .expect_err("boolean for-of element should be rejected");
-    assert!(error.contains("for-of array elements must be numbers or strings"), "{error}");
+fn for_of_boolean_elements_verify() {
+    let source = "// @verified\nfunction f(): number { let count = 0; for (const x of [true, false]) { count = count + 1; } return count; }\n";
+    let report = verify_source("forof.ts", source, Mode::Gradual)
+        .expect("boolean for-of elements should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions[0].errors);
 }
 
 #[test]
@@ -5099,7 +5082,7 @@ fn for_of_string_loop_variable_switch_conditional_is_rejected() {
     let error = verify_source("forof.ts", source, Mode::Gradual)
         .expect_err("conditional switch case should be rejected");
     assert!(
-        error.contains("conditional expressions are only supported at the top level"),
+        error.contains("conditional expressions with string branches are not supported"),
         "{error}"
     );
 }
@@ -5255,7 +5238,7 @@ fn string_split_nested_literal_separator_conditional_is_rejected() {
     let error = verify_source("string.ts", source, Mode::Gradual)
         .expect_err("conditional nested split separator should be rejected");
     assert!(
-        error.contains("conditional expressions are only supported at the top level"),
+        error.contains("conditional expressions with string branches are not supported"),
         "{error}"
     );
 }
@@ -5321,14 +5304,11 @@ fn string_split_nested_literal_separator_number_method_is_reported() {
 }
 
 #[test]
-fn string_split_nested_literal_limit_conditional_is_rejected() {
+fn string_split_nested_literal_limit_conditional_is_rejected_at_verification() {
     let source = "// @verified\nfunction f(flag: boolean): number { let parts: string[] = \"a,b\".split(\",\", flag ? 1 : 2); return 0; }\n";
-    let error = verify_source("string.ts", source, Mode::Gradual)
-        .expect_err("conditional nested split limit should be rejected");
-    assert!(
-        error.contains("conditional expressions are only supported at the top level"),
-        "{error}"
-    );
+    let report = verify_source("string.ts", source, Mode::Gradual)
+        .expect("conditional nested split limit should lower");
+    assert!(report.has_failures(), "{:?}", report.functions[0].errors);
 }
 
 #[test]
@@ -5527,7 +5507,7 @@ fn string_split_result_index_negative_is_rejected() {
     let source = "// @verified\nfunction f(): number { if (\"a,b\".split(\",\")[-1] == \"a\") { return 1; } return 0; }\n";
     let error = verify_source("string.ts", source, Mode::Gradual)
         .expect_err("negative split result index should be rejected");
-    assert!(error.contains("unsupported boolean expression ElementAccessExpression"), "{error}");
+    assert!(error.contains("array index must be a numeric literal"), "{error}");
 }
 
 #[test]
@@ -5535,7 +5515,7 @@ fn string_split_result_index_float_is_rejected() {
     let source = "// @verified\nfunction f(): number { if (\"a,b\".split(\",\")[1.5] == \"a\") { return 1; } return 0; }\n";
     let error = verify_source("string.ts", source, Mode::Gradual)
         .expect_err("float split result index should be rejected");
-    assert!(error.contains("unsupported boolean expression ElementAccessExpression"), "{error}");
+    assert!(error.contains("array index must be a non-negative integer"), "{error}");
 }
 
 #[test]
@@ -5543,7 +5523,7 @@ fn string_split_result_index_non_constant_is_rejected() {
     let source = "// @verified\nfunction f(): number { let i = 0; if (\"a,b\".split(\",\")[i] == \"a\") { return 1; } return 0; }\n";
     let error = verify_source("string.ts", source, Mode::Gradual)
         .expect_err("non-constant split result index should be rejected");
-    assert!(error.contains("unsupported boolean expression ElementAccessExpression"), "{error}");
+    assert!(error.contains("array index must be a numeric literal"), "{error}");
 }
 
 #[test]
@@ -5551,7 +5531,7 @@ fn string_split_result_index_expression_is_rejected() {
     let source = "// @verified\nfunction f(): number { if (\"a,b\".split(\",\")[0 + 1] == \"a\") { return 1; } return 0; }\n";
     let error = verify_source("string.ts", source, Mode::Gradual)
         .expect_err("expression split result index should be rejected");
-    assert!(error.contains("unsupported boolean expression ElementAccessExpression"), "{error}");
+    assert!(error.contains("array index must be a numeric literal"), "{error}");
 }
 
 #[test]
@@ -5559,7 +5539,7 @@ fn string_split_result_index_string_is_rejected() {
     let source = "// @verified\nfunction f(): number { if (\"a,b\".split(\",\")[\"0\"] == \"a\") { return 1; } return 0; }\n";
     let error = verify_source("string.ts", source, Mode::Gradual)
         .expect_err("string split result index should be rejected");
-    assert!(error.contains("unsupported boolean expression ElementAccessExpression"), "{error}");
+    assert!(error.contains("array index must be a numeric literal"), "{error}");
 }
 
 #[test]
@@ -5567,7 +5547,7 @@ fn string_split_result_index_boolean_is_rejected() {
     let source = "// @verified\nfunction f(): number { if (\"a,b\".split(\",\")[true] == \"a\") { return 1; } return 0; }\n";
     let error = verify_source("string.ts", source, Mode::Gradual)
         .expect_err("boolean split result index should be rejected");
-    assert!(error.contains("unsupported boolean expression ElementAccessExpression"), "{error}");
+    assert!(error.contains("array index must be a numeric literal"), "{error}");
 }
 
 #[test]
@@ -5575,7 +5555,7 @@ fn string_split_result_index_conditional_is_rejected() {
     let source = "// @verified\nfunction f(flag: boolean): number { if (\"a,b\".split(\",\")[flag ? 0 : 1] == \"a\") { return 1; } return 0; }\n";
     let error = verify_source("string.ts", source, Mode::Gradual)
         .expect_err("conditional split result index should be rejected");
-    assert!(error.contains("unsupported boolean expression ElementAccessExpression"), "{error}");
+    assert!(error.contains("array index must be a numeric literal"), "{error}");
 }
 
 #[test]
@@ -5583,7 +5563,7 @@ fn string_split_result_index_math_is_rejected() {
     let source = "// @verified\nfunction f(): number { if (\"a,b\".split(\",\")[Math.abs(0)] == \"a\") { return 1; } return 0; }\n";
     let error = verify_source("string.ts", source, Mode::Gradual)
         .expect_err("Math split result index should be rejected");
-    assert!(error.contains("unsupported boolean expression ElementAccessExpression"), "{error}");
+    assert!(error.contains("array index must be a numeric literal"), "{error}");
 }
 
 #[test]
@@ -5591,7 +5571,7 @@ fn string_split_result_index_user_call_is_rejected() {
     let source = "// @verified\nfunction g(): number { return 0; }\nfunction f(): number { if (\"a,b\".split(\",\")[g()] == \"a\") { return 1; } return 0; }\n";
     let error = verify_source("string.ts", source, Mode::Gradual)
         .expect_err("user call split result index should be rejected");
-    assert!(error.contains("unsupported boolean expression ElementAccessExpression"), "{error}");
+    assert!(error.contains("array index must be a numeric literal"), "{error}");
 }
 
 #[test]
@@ -5599,7 +5579,7 @@ fn string_split_result_index_length_is_rejected() {
     let source = "// @verified\nfunction f(): number { if (\"a,b\".split(\",\")[\"a,b\".length] == \"a\") { return 1; } return 0; }\n";
     let error = verify_source("string.ts", source, Mode::Gradual)
         .expect_err("length split result index should be rejected");
-    assert!(error.contains("unsupported boolean expression ElementAccessExpression"), "{error}");
+    assert!(error.contains("array index must be a numeric literal"), "{error}");
 }
 
 #[test]
@@ -5646,7 +5626,11 @@ fn string_split_result_index_equality_number_is_reported() {
         "// @verified\nfunction f(): number { if (\"a,b\".split(\",\")[0] == 1) { } return 0; }\n";
     let error = verify_source("string.ts", source, Mode::Gradual)
         .expect_err("string split result equality with number should be rejected");
-    assert!(error.contains("unsupported boolean expression ElementAccessExpression"), "{error}");
+    assert!(
+        error.contains("a string is not a numeric expression")
+            || error.contains("a string is not a boolean expression"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -5654,7 +5638,7 @@ fn string_split_result_index_equality_boolean_is_reported() {
     let source = "// @verified\nfunction f(): number { if (\"a,b\".split(\",\")[0] == true) { } return 0; }\n";
     let error = verify_source("string.ts", source, Mode::Gradual)
         .expect_err("string split result equality with boolean should be rejected");
-    assert!(error.contains("unsupported boolean expression ElementAccessExpression"), "{error}");
+    assert!(error.contains("a string is not a boolean expression"), "{error}");
 }
 
 #[test]
@@ -5772,7 +5756,7 @@ fn string_split_result_index_switch_conditional_is_rejected() {
     let error = verify_source("string.ts", source, Mode::Gradual)
         .expect_err("conditional switch case should be rejected");
     assert!(
-        error.contains("conditional expressions are only supported at the top level"),
+        error.contains("conditional expressions with string branches are not supported"),
         "{error}"
     );
 }
@@ -5861,19 +5845,11 @@ fn for_of_string_variable_index_assignment_is_rejected() {
 }
 
 #[test]
-fn for_of_array_variable_reassignment_is_rejected() {
-    let source = "// @verified\nfunction f(): number { let a: number[] = [1]; for (const x of a) { a = [2]; } return 0; }\n";
+fn for_of_array_variable_reassignment_uses_snapshot() {
+    let source = "// @ensures result == 3\nfunction f(): number { let a: number[] = [1, 2]; let total = 0; for (const x of a) { total += x; a = [100]; } return total; }\n";
     let report = verify_source("forof.ts", source, Mode::Gradual)
         .expect("for-of over an array variable should lower");
-    let function = &report.functions[0];
-    assert!(
-        function
-            .errors
-            .iter()
-            .any(|error| error.contains("array assignment to a is not supported")),
-        "{:?}",
-        function.errors
-    );
+    assert!(!report.has_failures(), "{:?}", report.functions[0].errors);
 }
 
 #[test]
@@ -6124,14 +6100,11 @@ fn array_element_assignment_conditional_loop_is_reported() {
 }
 
 #[test]
-fn array_element_assignment_conditional_nested_is_rejected() {
-    let source = "// @verified\nfunction f(flag: boolean, x: number): number { let a: number[] = [1, 2]; a[0] = flag ? (x > 0 ? 1 : 2) : 3; return 0; }\n";
-    let error = verify_source("array.ts", source, Mode::Gradual)
-        .expect_err("nested conditional element assignment should be rejected");
-    assert!(
-        error.contains("conditional expressions are only supported at the top level"),
-        "{error}"
-    );
+fn array_element_assignment_conditional_nested_verifies() {
+    let source = "// @verified\nfunction f(flag: boolean, x: number): number { let a: number[] = [1, 2]; a[0] = flag ? (x > 0 ? 1 : 2) : 3; return a[0]; }\n";
+    let report = verify_source("array.ts", source, Mode::Gradual)
+        .expect("nested conditional element assignment should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions[0].errors);
 }
 
 #[test]
@@ -6336,15 +6309,19 @@ fn fresh_names_do_not_collide_with_source_variables() {
 }
 
 #[test]
-fn calls_in_short_circuit_right_operand_are_rejected() {
+fn calls_in_short_circuit_right_operand_are_path_sensitive() {
     for operator in ["&&", "||"] {
         let source = format!(
-            "// @trusted\n// @ensures x == 0\nfunction g(x: number): number {{ return x; }}\n// @ensures result == 0\nfunction f(flag: boolean): number {{ let x = 5; if (flag {operator} (g(x) == 0)) {{ return 0; }} return x; }}\n"
+            "// @trusted\n// @ensures x == 0\nfunction g(x: number): number {{ return x; }}\n// @ensures result == 0\nfunction f(flag: boolean): number {{ let x = 0; if (flag {operator} (g(x) == 0)) {{ return 0; }} return x; }}\n"
         );
-        let error = verify_source("short.ts", &source, Mode::Gradual)
-            .expect_err("short-circuit calls should be rejected at lowering");
-        assert!(error.contains("right operand of"), "{operator}: {error}");
+        let report = verify_source("short.ts", &source, Mode::Gradual)
+            .expect("short-circuit calls should lower");
+        assert!(!report.has_failures(), "{operator}: {:?}", report.functions);
     }
+    let skipped = "// @trusted\n// @requires x >= 1\n// @ensures result >= 1\nfunction g(x: number): number { return x; }\n// @verified\n// @ensures result == 0\nfunction f(): number { if (false && g(0) == 1) { return 1; } return 0; }\n";
+    let report =
+        verify_source("short-skip.ts", skipped, Mode::Gradual).expect("skipped call lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
 }
 
 #[test]
@@ -6390,8 +6367,7 @@ fn division_inside_try_requires_a_no_panic_contract() {
     let report = verify_source("try.ts", source, Mode::Gradual).expect("try source should lower");
     assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
     assert!(
-        report.functions[0].errors.iter().any(|error| error
-            .contains("division inside a try statement requires @never_panics or @total")),
+        report.functions[0].errors.iter().any(|error| error.contains("division-by-zero")),
         "{:?}",
         report.functions[0].errors
     );
@@ -6433,17 +6409,14 @@ fn locale_compare_unequal_strings_is_not_folded_lexically() {
 }
 
 #[test]
-fn default_and_optional_parameters_are_rejected() {
-    let default_error = verify_source(
+fn literal_default_parameters_verify_and_optional_rest_are_rejected() {
+    let report = verify_source(
         "params.ts",
-        "function f(x: number = 1): number { return x; }",
+        "// @ensures result == old(x)\nfunction f(x: number = 1): number { return x; }\n",
         Mode::Gradual,
     )
-    .expect_err("default parameter should be rejected");
-    assert!(
-        default_error.contains("default parameter values are not supported"),
-        "{default_error}"
-    );
+    .expect("literal default parameter should verify");
+    assert!(!report.has_failures(), "{:?}", report.functions);
     let optional_error =
         verify_source("params.ts", "function f(x?: number): number { return 1; }", Mode::Gradual)
             .expect_err("optional parameter should be rejected");
@@ -6464,9 +6437,9 @@ fn restricted_calls_are_rejected_even_in_trusted_or_unreachable_code() {
         .expect_err("trusted call inside try should be rejected at lowering");
     assert!(error.contains("inside a try statement"), "{error}");
     let unreachable = "function g(): number { return 1; }\nfunction f(): number { if (false && g() == 1) { return 1; } return 0; }\n";
-    let error = verify_source("unreachable.ts", unreachable, Mode::Gradual)
-        .expect_err("unreachable right-operand call should be rejected at lowering");
-    assert!(error.contains("right operand of"), "{error}");
+    let report = verify_source("unreachable.ts", unreachable, Mode::Gradual)
+        .expect("unreachable right-operand call should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
 }
 
 #[test]
@@ -7786,4 +7759,155 @@ fn recursive_counterexamples_are_rejected() {
     let error = verify_source("async-recursive.ts", async_recursive, Mode::Gradual)
         .expect_err("async recursive source should be rejected");
     assert!(error.contains("async recursive function"), "{error}");
+}
+
+#[test]
+fn switch_case_lexical_declarations_and_literal_string_indexing() {
+    let switch_source = "// @verified\n// @ensures result == 2\nfunction f(x: number): number {\n  switch (x) {\n    case 1: {\n      let y = 2;\n      return y;\n    }\n    default: {\n      let z = 2;\n      return z;\n    }\n  }\n}\n";
+    let report = verify_source("switch.ts", switch_source, Mode::Gradual)
+        .expect("switch source should lower");
+    assert!(!report.has_failures(), "{}", tsrs_proof::verify::format_report(&report));
+
+    let bare_case_source = "// @verified\n// @ensures result == 2\nfunction f(x: number): number {\n  switch (x) {\n    case 1:\n      let y = 2;\n      return y;\n    default:\n      return 2;\n  }\n}\n";
+    let report = verify_source("switch-bare.ts", bare_case_source, Mode::Gradual)
+        .expect("switch source with lexical declaration should lower");
+    assert!(!report.has_failures(), "{}", tsrs_proof::verify::format_report(&report));
+
+    let index_source = "// @verified\n// @ensures result == 1\nfunction f(): number {\n  return \"abc\"[1] == \"b\" ? 1 : 0;\n}\n";
+    let report = verify_source("literal-index.ts", index_source, Mode::Gradual)
+        .expect("literal string indexing should lower");
+    assert!(!report.has_failures(), "{}", tsrs_proof::verify::format_report(&report));
+}
+
+#[test]
+fn nested_and_argument_conditional_expressions_verify() {
+    let source = "// @verified\n// @requires n >= 0\n// @ensures result >= 1\nfunction choose(n: number): number {\n  let x = n >= 0 ? (n == 0 ? 1 : 2) : 3;\n  return x;\n}\n";
+    let report = verify_source("ite.ts", source, Mode::Gradual)
+        .expect("conditional expression source should lower");
+    assert!(!report.has_failures(), "{}", tsrs_proof::verify::format_report(&report));
+
+    let arg_source = "// @requires x >= 1\n// @ensures result >= 1\nfunction helper(x: number): number { return x; }\n// @verified\n// @requires n >= 0\n// @ensures result >= 1\nfunction caller(n: number): number {\n  return helper(n > 0 ? 1 : 2);\n}\n";
+    let report = verify_source("ite-arg.ts", arg_source, Mode::Gradual)
+        .expect("conditional argument source should lower");
+    assert!(!report.has_failures(), "{}", tsrs_proof::verify::format_report(&report));
+}
+
+#[test]
+fn boolean_arrays_snapshot_assignment_length_and_iteration() {
+    let first = "// @verified\n// @ensures result == old(flag)\nfunction first(flag: boolean): boolean {\n  let values: boolean[] = [flag, false];\n  flag = false;\n  return values[0];\n}\n";
+    let report = verify_source("bool-array.ts", first, Mode::Gradual).expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions[0].errors);
+
+    let assignment = "// @verified\n// @ensures result == flag\nfunction f(flag: boolean): boolean {\n  let a: boolean[] = [true, false];\n  a[1] = flag;\n  a[0] = flag ? true : false;\n  return a[1];\n}\n";
+    let report = verify_source("bool-array-assign.ts", assignment, Mode::Gradual)
+        .expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions[0].errors);
+
+    let length = "// @verified\n// @ensures result == 2\nfunction f(): number {\n  let a: boolean[] = [true, false];\n  return a.length;\n}\n";
+    let report =
+        verify_source("bool-array-length.ts", length, Mode::Gradual).expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions[0].errors);
+
+    let iteration = "// @verified\n// @ensures result == 1\nfunction f(): number {\n  let count = 0;\n  for (const v of [true, false]) {\n    if (!v) { continue; }\n    count = count + 1;\n  }\n  return count;\n}\n";
+    let report = verify_source("bool-array-forof.ts", iteration, Mode::Gradual)
+        .expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions[0].errors);
+
+    let variable_iteration = "// @verified\n// @ensures result == 1\nfunction f(): number {\n  let a: boolean[] = [true, false];\n  let count = 0;\n  for (const v of a) {\n    if (v) { count = count + 1; }\n    if (!v) { break; }\n  }\n  return count;\n}\n";
+    let report = verify_source("bool-array-forof-var.ts", variable_iteration, Mode::Gradual)
+        .expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions[0].errors);
+
+    let async_iteration = "// @verified\n// @ensures result == 1\nasync function f(): Promise<number> {\n  let a: boolean[] = [true];\n  for await (const v of a) {\n    if (v) { return 1; }\n  }\n  return 0;\n}\n";
+    let report = verify_source("bool-array-forawait.ts", async_iteration, Mode::Gradual)
+        .expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions[0].errors);
+}
+
+#[test]
+fn boolean_arrays_reject_mixed_elements_and_out_of_bounds_access() {
+    let mixed = "// @verified\nfunction f(): number { let a = [true, 1]; return 0; }\n";
+    let error = verify_source("mixed.ts", mixed, Mode::Gradual)
+        .expect_err("mixed array should be rejected");
+    assert!(error.contains("array elements"), "{error}");
+
+    let out_of_bounds =
+        "// @verified\nfunction f(): number { let a: boolean[] = [true]; return a[1] ? 1 : 0; }\n";
+    let report =
+        verify_source("bounds.ts", out_of_bounds, Mode::Gradual).expect("source should lower");
+    assert!(
+        report.functions[0]
+            .errors
+            .iter()
+            .any(|error| error.contains("boolean array index 1 out of bounds")),
+        "{:?}",
+        report.functions[0].errors
+    );
+}
+
+#[test]
+fn scalar_throw_payloads_flow_through_finally_and_catch() {
+    let preserved = "// @verified\n// @ensures result == old(x)\nfunction f(x: number): number {\n  try {\n    try {\n      throw x;\n    } finally {\n      x = 0;\n    }\n  } catch (e: any) {\n    return e;\n  }\n}\n";
+    let report =
+        verify_source("throw-payload.ts", preserved, Mode::Gradual).expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions[0].errors);
+
+    let false_claim = "// @verified\n// @ensures result == 0\nfunction f(x: number): number {\n  try {\n    try {\n      throw x;\n    } finally {\n      x = 0;\n    }\n  } catch (e: any) {\n    return e;\n  }\n}\n";
+    let report =
+        verify_source("throw-false.ts", false_claim, Mode::Gradual).expect("source should lower");
+    assert!(report.has_failures(), "{:?}", report.functions[0].errors);
+
+    let boolean_payload = "// @verified\n// @ensures result == flag\nfunction f(flag: boolean): boolean {\n  try { throw flag; } catch (e: any) { return e; }\n}\n";
+    let report = verify_source("throw-bool.ts", boolean_payload, Mode::Gradual)
+        .expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions[0].errors);
+
+    let replacement = "// @verified\n// @ensures result == 1\nfunction f(): number {\n  try {\n    try { throw 0; } finally { throw 1; }\n  } catch (e: any) { return e; }\n}\n";
+    let report =
+        verify_source("throw-finally.ts", replacement, Mode::Gradual).expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions[0].errors);
+
+    let override_return = "// @verified\n// @ensures result == 1\nfunction f(): number {\n  try { return 0; } finally { return 1; }\n}\n";
+    let report = verify_source("throw-override.ts", override_return, Mode::Gradual)
+        .expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions[0].errors);
+}
+
+#[test]
+fn literal_default_parameters_expand_calls_and_emit_defaults() {
+    let source = "// @verified\n// @ensures result == old(x)\nfunction identity(x: number = 2): number { return x; }\n// @verified\n// @ensures result == 2\nfunction omitted(): number { return identity(); }\n// @verified\n// @ensures result == 0\nfunction explicit(): number { return identity(0); }\n// @verified\n// @ensures result == flag\nfunction booleanDefault(flag: boolean = true): boolean { return flag; }\n// @verified\nfunction stringDefault(label: string = \"hello\"): string { return label; }\n// @verified\n// @ensures result == 1\nfunction defaultsAtCallSite(): number { return booleanDefault() ? 1 : 0; }\n";
+    let report = verify_source("defaults.ts", source, Mode::Gradual).expect("source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let failing = "// @trusted\n// @requires x > 0\n// @ensures result == x\nfunction positive(x: number = 0): number { return x; }\n// @ensures result == 1\nfunction caller(): number { return positive(); }\n";
+    let report =
+        verify_source("defaults-pre.ts", failing, Mode::Gradual).expect("source should lower");
+    assert!(report.has_failures(), "{:?}", report.functions);
+    assert!(
+        report.functions.iter().any(|function| {
+            function.obligations.iter().any(|obligation| !obligation.proved)
+                || function
+                    .errors
+                    .iter()
+                    .any(|error| error.contains("precondition") || error.contains("requires"))
+        }),
+        "{:?}",
+        report.functions
+    );
+
+    let required_after = verify_source(
+        "params.ts",
+        "function f(x: number = 1, y: number): number { return y; }",
+        Mode::Gradual,
+    )
+    .expect_err("required parameter after default should be rejected");
+    assert!(required_after.contains("after a default parameter"), "{required_after}");
+
+    let non_literal = verify_source(
+        "params.ts",
+        "// @trusted\nfunction g(): number { return 1; }\nfunction f(x: number = g()): number { return x; }",
+        Mode::Gradual,
+    )
+    .expect_err("call default should be rejected");
+    assert!(non_literal.contains("numeric default parameter"), "{non_literal}");
 }

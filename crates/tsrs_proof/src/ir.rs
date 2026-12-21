@@ -24,6 +24,7 @@ pub enum Type {
     Void,
     NumberArray,
     StringArray,
+    BooleanArray,
     String,
 }
 
@@ -61,6 +62,7 @@ pub enum NumExpr {
     Length { name: StaticOperand<String> },
     StringLength(Box<StringExpr>),
     StringMethod { object: Box<StringExpr>, method: String, args: Vec<Expr> },
+    Ite { cond: Box<BoolExpr>, then_value: Box<NumExpr>, else_value: Box<NumExpr> },
 }
 
 impl NumExpr {
@@ -125,6 +127,14 @@ impl NumExpr {
                 method: method.clone(),
                 args: args.clone(),
             },
+            NumExpr::Ite { cond, then_value, else_value } => {
+                let bools = BTreeMap::new();
+                NumExpr::Ite {
+                    cond: Box::new(cond.subst(values, &bools)),
+                    then_value: Box::new(then_value.subst(values)),
+                    else_value: Box::new(else_value.subst(values)),
+                }
+            }
         }
     }
 
@@ -183,6 +193,9 @@ impl NumExpr {
             NumExpr::StringMethod { .. } => {
                 Err("string method calls must be resolved before linear arithmetic".to_owned())
             }
+            NumExpr::Ite { .. } => {
+                Err("conditional expression must be resolved before linear arithmetic".to_owned())
+            }
         }
     }
 }
@@ -225,6 +238,8 @@ pub enum BoolExpr {
     StringEq { left: StringExpr, right: StringExpr },
     StringMethod { object: Box<StringExpr>, method: String, args: Vec<Expr> },
     Call { name: String, args: Vec<Expr>, span: SourceSpan },
+    ArrayIndex { name: StaticOperand<String>, index: StaticOperand<usize> },
+    Ite { cond: Box<BoolExpr>, then_value: Box<BoolExpr>, else_value: Box<BoolExpr> },
 }
 
 impl BoolExpr {
@@ -306,6 +321,14 @@ impl BoolExpr {
                     .collect(),
                 span: *span,
             },
+            BoolExpr::Ite { cond, then_value, else_value } => BoolExpr::Ite {
+                cond: Box::new(cond.subst(nums, bools)),
+                then_value: Box::new(then_value.subst(nums, bools)),
+                else_value: Box::new(else_value.subst(nums, bools)),
+            },
+            BoolExpr::ArrayIndex { name, index } => {
+                BoolExpr::ArrayIndex { name: name.clone(), index: *index }
+            }
         }
     }
 
@@ -381,6 +404,16 @@ impl BoolExpr {
             BoolExpr::StringMethod { .. } => {
                 Err("string method calls must be resolved before formula conversion".to_owned())
             }
+            BoolExpr::Ite { cond, then_value, else_value } => {
+                let cond = cond.to_formula()?;
+                Ok(Formula::or(
+                    Formula::and(cond.clone(), then_value.to_formula()?),
+                    Formula::and(Formula::not(cond), else_value.to_formula()?),
+                ))
+            }
+            BoolExpr::ArrayIndex { .. } => {
+                Err("boolean array element must be resolved before formula conversion".to_owned())
+            }
         }
     }
 }
@@ -394,6 +427,7 @@ pub enum Expr {
     Bool(BoolExpr),
     Call { name: String, args: Vec<Expr>, span: SourceSpan },
     Array(Vec<Expr>),
+    BoolArray(Vec<Expr>),
     StringArray(Vec<StringExpr>),
     String(String),
     StringConcat { left: StringExpr, right: StringExpr },
@@ -432,6 +466,9 @@ impl Expr {
             },
             Expr::Array(elements) => {
                 Expr::Array(elements.iter().map(|element| element.subst(nums, bools)).collect())
+            }
+            Expr::BoolArray(elements) => {
+                Expr::BoolArray(elements.iter().map(|element| element.subst(nums, bools)).collect())
             }
             Expr::StringArray(elements) => Expr::StringArray(elements.clone()),
             Expr::String(value) => Expr::String(value.clone()),
@@ -513,11 +550,20 @@ pub enum Stmt {
     Block(Vec<Stmt>),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScalarLiteral {
+    Number(i128),
+    Boolean(bool),
+    String(String),
+}
+
 /// A function parameter.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Param {
     pub name: String,
     pub ty: Type,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<ScalarLiteral>,
 }
 
 /// A function in the verified subset.

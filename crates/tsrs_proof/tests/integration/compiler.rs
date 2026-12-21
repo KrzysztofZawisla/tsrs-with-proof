@@ -140,8 +140,6 @@ fn direct_lowering_rejects_removed_prototype_extensions() {
     for source in [
         "async function f(): number { return 1; }\n",
         "function f(): number { let a = [1]; for (const x: number of a) { } return 0; }\n",
-        "function f(): number { let s = \"abc\"; let parts = s.split(); return parts.length; }\n",
-        "function f(): number { let parts = \"abc\".split(); return parts.length; }\n",
     ] {
         assert!(lower_source("bad.ts", source).is_err(), "{source}");
     }
@@ -316,6 +314,24 @@ fn instrumented_typescript_uses_the_selected_compiler_options() {
     let javascript = emit_js_with_options("instrument.ts", &typescript, &options)
         .expect("instrumented source should emit with selected options");
     assert!(javascript.contains("postcondition failed in f"), "{javascript}");
+}
+
+#[test]
+fn literal_default_parameters_verify_and_emit_in_wrappers() {
+    let source = "// @verified\n// @ensures result == old(x)\nfunction f(x: number = 2): number { return x; }\n// @verified\n// @ensures result == 2\nfunction g(): number { return f(); }\n";
+    let report = verify_source("defaults.ts", source, Mode::Gradual)
+        .expect("literal default parameters should verify");
+    assert!(!report.has_failures(), "{}", tsrs_proof::verify::format_report(&report));
+    let program = lower_source("defaults.ts", source).expect("source should lower");
+    let typescript = emit_ts(&program).expect("instrumented source should emit");
+    assert!(typescript.contains("x: number = 2"), "{typescript}");
+    let diagnostics =
+        check_source_with_options("defaults.ts", &typescript, &ProofCompilerOptions::default())
+            .expect("instrumented check should run");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let javascript =
+        emit_js("defaults.ts", &typescript).expect("instrumented source should emit JS");
+    assert!(javascript.contains("x = 2"), "{javascript}");
 }
 
 fn project_file(path: &str, source: &str) -> ProjectFile {
@@ -767,4 +783,66 @@ fn star_export_reexports_through_chain_to_entry_export_map() {
         emit_project_js(&files, "entry.ts", Mode::Gradual, &ProofCompilerOptions::default())
             .expect("star export project should emit");
     assert!(javascript.contains("export { inc"), "{javascript}");
+}
+
+#[test]
+fn namespace_reexports_through_barrel_verify_and_emit() {
+    let files = [
+        project_file(
+            "lib.ts",
+            "// @verified\n// @ensures result == x + 1\nexport function inc(x: number): number { return x + 1; }\n// @verified\n// @ensures result == x + 2\nexport function split(x: number): number { return x + 2; }\n",
+        ),
+        project_file(
+            "barrel.ts",
+            "export * as math from \"./lib\";\nexport * as alt from \"./lib\";\n",
+        ),
+        project_file(
+            "entry.ts",
+            "import { math as m, alt } from \"./barrel\";\n// @verified\n// @ensures result == 2\nexport function main(): number { return m.inc(1) + alt.split(1) - 3; }\n",
+        ),
+    ];
+    let outcome =
+        verify_project_outcome(&files, "entry.ts", Mode::Gradual, &ProofCompilerOptions::default())
+            .expect("namespace barrel project should compile");
+    assert!(
+        !outcome.report.has_failures(),
+        "{}",
+        tsrs_proof::verify::format_report(&outcome.report)
+    );
+    let javascript =
+        emit_project_js(&files, "entry.ts", Mode::Gradual, &ProofCompilerOptions::default())
+            .expect("namespace barrel project should emit");
+    assert!(javascript.contains("function main"), "{javascript}");
+    assert!(javascript.contains("function inc"), "{javascript}");
+}
+
+#[test]
+fn namespace_reexport_entry_exports_and_preconditions_are_checked() {
+    let entry_export = [
+        project_file(
+            "lib.ts",
+            "// @verified\nexport function inc(x: number): number { return x + 1; }\n",
+        ),
+        project_file("entry.ts", "export * as math from \"./lib\";\n"),
+    ];
+    let error =
+        verify_project(&entry_export, "entry.ts", Mode::Gradual, &ProofCompilerOptions::default())
+            .expect_err("entry namespace export should be rejected");
+    assert!(error.contains("namespace object, not a function"), "{error}");
+
+    let failing = [
+        project_file(
+            "lib.ts",
+            "// @trusted\n// @requires x > 0\n// @ensures result == x\nexport function positive(x: number): number { return x; }\n",
+        ),
+        project_file("barrel.ts", "export * as math from \"./lib\";\n"),
+        project_file(
+            "entry.ts",
+            "import { math as m } from \"./barrel\";\n// @ensures result == 1\nexport function main(): number { return m.positive(-1); }\n",
+        ),
+    ];
+    let report =
+        verify_project(&failing, "entry.ts", Mode::Gradual, &ProofCompilerOptions::default())
+            .expect("namespace project should verify");
+    assert!(report.has_failures(), "{}", tsrs_proof::verify::format_report(&report));
 }

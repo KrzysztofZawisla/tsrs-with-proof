@@ -54,8 +54,9 @@ file.
 `--proof-project-root dir` verifies all input files as one project. Paths are
 the inputs' paths relative to `dir`, the first input is the entry, and relative
 named imports/exports, aliased imports, default exports/imports, namespace
-imports (`import * as ns`), `export *` and re-export chains are resolved to
-canonical function symbols before verification. Project files may import each
+imports (`import * as ns`), `export *`, `export * as ns` namespace re-export
+barrels and re-export chains are resolved to canonical function symbols before
+verification. Project files may import each
 other cyclically as long as the resulting call graph is not recursive; direct
 and mutual recursive calls are supported when every recursive function has a
 function-level `@decreases` measure (async recursion is rejected). Bare package
@@ -246,17 +247,25 @@ subset:
   (when no case matches, execution starts at `default` and falls through to
   following cases), general fallthrough (a case without
   `break`/`return`/`continue` continues into the next case), and `break` in
-  the middle of a case rejected;
-* `?:` conditional expressions at the top level of a `let`, assignment,
-  `return` or expression statement; a `let` initializer needs a type
-  annotation or branches with known numeric/boolean types;
+  the middle of a case rejected. Restricted bare `let`/`const` declarations
+  directly inside a case or `default` clause are accepted only in a
+  terminating clause when they do not shadow outer bindings, duplicate another
+  clause's declaration, or get referenced from another clause, a case
+  expression or the switch expression; wrap the clause in a block for any
+  other case;
+* `?:` conditional expressions for numeric and boolean branches anywhere an
+  expression is accepted (including nested conditionals, call arguments and
+  array elements), with path-sensitive branch evaluation and guarded branch
+  facts; string/array branches remain rejected;
 * `throw` with an expression from the verified subset or
   `new Error("message")`; a `throw` terminates the current path, so
   `@ensures` applies to normal returns only;
 * `try`/`catch`/`finally` and `try`/`finally`; a caught `throw` of a number or
-  boolean binds the catch parameter to a fresh symbolic value of that type,
-  while `throw new Error(...)` leaves the catch parameter unbound (using it is
-  an error); catch parameters cannot shadow existing variables; `finally`
+  boolean binds the catch parameter to the evaluated scalar payload frozen at
+  the throw site, and `finally` preserves that pending payload when it
+  completes normally (an abrupt `finally` completion replaces it);
+  `throw new Error(...)` leaves the catch parameter unbound (using it is an
+  error); catch parameters cannot shadow existing variables; `finally`
   executes on every path (including `return`, `throw`, `break` and `continue`
   paths); an abrupt completion inside `finally` (`return`, `throw`, `break`,
   `continue`) overrides the pending completion, while normal completion
@@ -275,26 +284,40 @@ subset:
   `Math.LOG2E` (`1 < Math.LOG2E < 2`) and `Math.LOG10E`
   (`0 < Math.LOG10E < 1`);
 * fixed-size numeric arrays (`number[]`): array literals, constant indexing
-  `a[i]`, `.length`, element assignment `a[i] = e` and conditional element
-  assignment `a[i] = flag ? e1 : e2`, and array reads inside loops; arrays
-  are local variables only (no array parameters, returns, copies, dynamic
-  indices or `push`/`pop`);
+  `a[i]`, `.length`, element assignment `a[i] = e`, conditional element
+  assignment `a[i] = flag ? e1 : e2`, fresh whole-array reassignment from a
+  literal (including conditional literals), and array reads inside loops;
+  arrays are local variables only (no array parameters, returns, aliases,
+  dynamic indices or `push`/`pop`);
+* fixed-size local boolean arrays (`boolean[]`): array literals with evaluated
+  boolean elements (including symbolic parameter-derived booleans), constant
+  indexing `a[i]` in boolean contexts, element assignment and conditional
+  element assignment, `.length`, fresh whole-array reassignment from a
+  literal, and `for-of`/`for await` over a literal or local variable with
+  snapshot semantics; boolean arrays are local variables only (no parameters,
+  returns, aliases, dynamic indices or `push`/`pop`);
+* trailing literal default parameters (`function f(x: number = 2)`, with
+  numeric, boolean or string literals) are expanded at call sites, checked
+  against preconditions and emitted as JavaScript defaults; the callee body
+  must still verify for every input; optional parameters, rest parameters,
+  non-literal defaults and required parameters after a default are rejected;
 * `for-of` and, in async functions, `for await (... of ...)` over an array
-  literal (`for (const x of [1, 2, 3])` or a string
-  array literal `for (const x of ["a", "b"])`), a string literal
-  (`for (const c of "abc")`), a local `number[]`/`string[]` variable, or a
-  local string variable. Plain literals are unrolled at lowering. Variable
+  literal (`for (const x of [1, 2, 3])`, a string array literal
+  `for (const x of ["a", "b"])` or a boolean array literal
+  `for (const x of [true, false])`), a string literal
+  (`for (const c of "abc")`), a local `number[]`/`string[]`/`boolean[]`
+  variable, or a local string variable. Plain literals are unrolled at lowering. Variable
   iterables are expanded during symbolic execution from the concrete array or
   string value on each path (the iterable is snapshotted at loop entry, so
-  reassigning a string or `string[]` variable inside the loop does not change
-  the iteration). Whole-array reassignment of `number[]` remains unsupported;
+  reassigning a string, `string[]` or `number[]` variable inside the loop
+  does not change the iteration; numeric whole-array reassignment takes effect
+  for subsequent reads);
   string loop variables support string equality/concatenation, `.length`,
   indexing, string methods and `switch`; `break`/`continue` in both forms
   are supported (direct loop transfers use generated flags, while transfers
   through `try`/`finally` in a variable-iterable loop use native control flow).
-  Both forms reject mixed string/number
-  elements, boolean elements, element assignment to the iterable array
-  inside the loop, loop annotations and a type annotation on the loop
+  Both forms reject mixed-type elements, element assignment to the iterable
+  array inside the loop, loop annotations and a type annotation on the loop
   variable;
 * local string variables (`let s = "abc"`), string literals, `.length`
   (UTF-16 code units), string assignment and conditional string initializers,
@@ -304,12 +327,14 @@ subset:
   method results, indexing, concatenation), string concatenation between
   string expressions (variables, literals, method results, indexing, nested
   concatenation), boolean equality between boolean variables/method results,
-  constant string indexing `s[i]` for ASCII strings (bounds checked, usable in
-  concatenation and equality), and ASCII string methods `charAt`, `at`, `startsWith`,
+  constant string indexing `s[i]` on concrete ASCII and Unicode strings by
+  UTF-16 code unit (bounds checked, usable in
+  concatenation and equality), `charCodeAt`/`codePointAt` with UTF-16 code
+  units (surrogate pairs included), and string methods `charAt`, `at`, `startsWith`,
   `endsWith`, `includes`, `indexOf`, `lastIndexOf`, `toUpperCase`,
   `toLowerCase`, `trim`, `trimStart`, `trimEnd`, `trimLeft`, `trimRight`,
   `substring`, `slice`, `substr`, `repeat`, `concat`, `replace`, `replaceAll`,
-  `split`, `padStart`, `padEnd`, `charCodeAt`, `codePointAt`, `localeCompare`,
+  `split`, `padStart`, `padEnd`, `localeCompare`,
   `normalize`, `toString` and `valueOf` (constant numeric/string arguments;
   `substr` takes 1-2 arguments, `at`/`codePointAt` 1 argument, `trimLeft`/
   `trimRight` 0 arguments; `normalize` takes 0 or 1 constant string argument
@@ -367,7 +392,7 @@ subset:
   checked);
   string
   parameters/returns, string plus number,
-  non-ASCII string indexing, string literal indexing, dynamic string indices,
+  dynamic string indices,
   string index assignment, unsupported string methods, nested methods on
   non-string expressions, `.length` on non-string expressions, `new Error` with
   a non-string expression, string switch cases that are numbers, booleans,
@@ -410,7 +435,7 @@ formulas (local or unknown names, wrong types, `result`/`old` in `@requires`,
 bare reassigned parameters in `@ensures`, invalid or non-numeric function-level `@decreases`),
 generators (including async generators),
 shorthand async return types, type annotations on `for-of` loop variables,
-zero-argument `split`, default, optional and rest parameters, Promise parameters and
+zero-argument `split`, optional and rest parameters, Promise parameters and
 locals, Promise return types on
 synchronous functions, nested Promises,
 async calls without a direct `await`, and `await` or `for await` outside
@@ -423,31 +448,33 @@ component has a function-level `@decreases`; it checks
 hypothesis. Recursive functions without a measure, invalid decreasing calls,
 and async recursive components are rejected. `@trusted` recursion is allowed
 because its body is unchanged and its contract is an axiom. These
-lowering checks apply even to `@trusted` bodies and in `off` mode. Until
-path-sensitive short-circuit and exceptional-call
-modeling are implemented, calls to user-defined functions in the right
-operand of `&&`/`||` and inside `try` statements are rejected; hoist the call
-into a statement or move it outside the `try`. Division inside `try` is
-rejected unless the function has `@never_panics` or `@total`, because a
-division panic could enter `catch`. It also rejects `break`/`continue` inside a
+lowering checks apply even to `@trusted` bodies and in `off` mode. Calls to
+user-defined functions in the right operand of `&&`/`||` are
+evaluated path-sensitively (the right operand is skipped when the left operand
+short-circuits, and its obligations and facts are guarded by the left
+condition); calls inside `try` statements are still rejected unless the call
+is hoisted outside the `try`, because exceptional call modeling is outside
+the subset. Division inside `try` uses the existing `@never_panics`/`@total`
+flag only to decide whether a division-by-zero obligation is generated; for
+other functions inside `try` a local division-by-zero obligation is generated
+and must be proved without `@total`. It also rejects `break`/`continue` inside a
 `try` in a literal (unrolled) `for-of` loop, `continue` inside a `try` in a
 classic `for` loop, `break` inside a `try` in a `switch` case, unary `+` on
 non-number operands, integer constant-folding overflow (including division),
-case-level lexical declarations in `switch` clauses (wrap the clause in a
-block instead), classic `for` loops where `continue` would execute an
+classic `for` loops where `continue` would execute an
 incrementor through a body declaration shadowing its target, and non-ASCII
 `padStart`/`padEnd` padding. Variable-iterable
 `for-of` loops
 model `break`/`continue` through `try`/`finally` with native control flow. It
 also rejects `for-in` loops,
-mixed string/number or boolean
+mixed-type
 elements in either form of `for-of`, element assignment to the iterable
 array inside the loop, loop annotations on either form,
 `try` without `catch` or `finally`, classes,
-destructuring, nested conditional expressions, method calls other than the
+destructuring, conditionals with string/array branches, method calls other than the
 supported `Math.*` built-ins and string methods, property access other than the
 supported `Math` constants and `.length`, string
-plus number, non-ASCII string indexing, string literal indexing, dynamic string
+plus number, dynamic string
 indices, string index assignment, unsupported string methods, nested methods on
 non-string expressions, `.length` on non-string expressions, string switch
 cases that are numbers, booleans, `.length` or boolean/number methods, switch
@@ -466,8 +493,17 @@ index, extra arguments to `startsWith`/`endsWith`/`includes`/
   separator, non-constant/negative/too-large limit or
   non-ASCII input, split result indexing with a non-constant or out-of-bounds
   index, strings in contracts,
-objects, arrays beyond the fixed-size numeric/string local-array subset,
-general asynchronous iterators, I/O and other JavaScript features.
+objects, records/interfaces/classes/generics/type parameters/unions/enums,
+destructuring and tuples, arrays beyond the fixed-size local numeric, boolean
+and string subsets (array parameters/returns/aliases/dynamic indices/push/pop),
+general `for-in`, labels and labeled break/continue, full Promise/async
+iterator/generator/event/scheduler/I/O modeling, bare package imports, full
+runtime module objects, arbitrary thrown objects, IEEE-754/NaN/Infinity and
+JavaScript coercion, nonlinear arithmetic, strings in contract formulas, and
+other JavaScript features. These areas are deliberately left outside the
+verified subset rather than approximated unsoundly: they require heap/identity
+modeling, resumable execution, environment/temporal semantics, or a different
+decision procedure.
 The verified subset treats `number` as a mathematical number in linear
 rational arithmetic. It does not model IEEE-754
 rounding, `NaN` or JavaScript coercion.

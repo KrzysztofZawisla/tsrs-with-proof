@@ -19,8 +19,8 @@ use crate::contracts::{
     Annotation, AnnotationKind, annotations_for_node, line_number_at, parse_formula, parse_num,
 };
 use crate::ir::{
-    BoolExpr, CmpOp, Expr, Function, NumExpr, Param, Program, SourceSpan, StaticOperand, Stmt,
-    StringExpr, Type,
+    BoolExpr, CmpOp, Expr, Function, NumExpr, Param, Program, ScalarLiteral, SourceSpan,
+    StaticOperand, Stmt, StringExpr, Type,
 };
 use crate::names::NameAllocator;
 
@@ -199,6 +199,7 @@ pub fn lower_source_file(file: P<SourceFile>) -> Result<Program, String> {
             *statement,
             &signatures,
             &call_aliases,
+            &BTreeMap::new(),
             is_async_function(*statement),
             false,
         )?;
@@ -252,6 +253,7 @@ struct PendingImport {
 enum PendingExport {
     Function(String),
     Reexport { module: String, export_name: String },
+    Namespace(String),
 }
 
 struct ModuleAnalysis {
@@ -262,6 +264,7 @@ struct ModuleAnalysis {
     namespace_imports: Vec<(String, String)>,
     direct_exports: Vec<(String, String)>,
     reexports: Vec<(String, String, String)>,
+    namespace_exports: Vec<(String, String)>,
     local_exports: Vec<(String, String)>,
     star_exports: Vec<String>,
 }
@@ -391,6 +394,7 @@ fn parse_module_export(
     statement: P<Node>,
     modules: &BTreeSet<String>,
     reexports: &mut Vec<(String, String, String)>,
+    namespace_exports: &mut Vec<(String, String)>,
     local_exports: &mut Vec<(String, String)>,
     star_exports: &mut Vec<String>,
 ) -> Result<(), String> {
@@ -407,7 +411,17 @@ fn parse_module_export(
         return Ok(());
     };
     if clause_node.kind() == Kind::NamespaceExport {
-        return Err(format!("namespace exports are not supported in {path}"));
+        let Some(specifier_node) = declaration.module_specifier else {
+            return Err(format!("namespace export in {path} needs a module specifier"));
+        };
+        let specifier = module_specifier_text(specifier_node, path)?;
+        let target_module = resolve_module_specifier(path, &specifier, modules)?;
+        let name = clause_node.as_namespace_export().name();
+        if name.kind() != Kind::Identifier {
+            return Err(format!("namespace export name in {path} must be an identifier"));
+        }
+        namespace_exports.push((name.as_identifier().text().to_owned(), target_module));
+        return Ok(());
     }
     if clause_node.kind() != Kind::NamedExports {
         return Err(format!("unsupported export declaration in {path}"));
@@ -440,25 +454,73 @@ fn parse_module_export(
     Ok(())
 }
 
+#[derive(Clone)]
+enum ExportResolution {
+    Function(String),
+    Namespace(BTreeMap<String, String>),
+}
+
+fn resolve_namespace_members(
+    module: &str,
+    exports: &BTreeMap<String, BTreeMap<String, PendingExport>>,
+    visiting: &mut BTreeSet<(String, String)>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut members = BTreeMap::new();
+    if let Some(module_exports) = exports.get(module) {
+        for export_name in module_exports.keys() {
+            match resolve_module_export_tag(module, export_name, exports, visiting)? {
+                ExportResolution::Function(canonical) => {
+                    members.insert(export_name.clone(), canonical);
+                }
+                ExportResolution::Namespace(_) => {
+                    return Err(format!(
+                        "nested namespace export {module}:{export_name} is not supported"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(members)
+}
+
+fn resolve_module_export_tag(
+    module: &str,
+    export_name: &str,
+    exports: &BTreeMap<String, BTreeMap<String, PendingExport>>,
+    visiting: &mut BTreeSet<(String, String)>,
+) -> Result<ExportResolution, String> {
+    let key = (module.to_owned(), export_name.to_owned());
+    if !visiting.insert(key.clone()) {
+        return Err(format!("cyclic re-export while resolving {module}:{export_name}"));
+    }
+    let result = match exports.get(module).and_then(|module| module.get(export_name)) {
+        Some(PendingExport::Function(canonical)) => {
+            Ok(ExportResolution::Function(canonical.clone()))
+        }
+        Some(PendingExport::Reexport { module, export_name }) => {
+            resolve_module_export_tag(module, export_name, exports, visiting)
+        }
+        Some(PendingExport::Namespace(target)) => {
+            Ok(ExportResolution::Namespace(resolve_namespace_members(target, exports, visiting)?))
+        }
+        None => Err(format!("module {module} has no exported function {export_name}")),
+    };
+    visiting.remove(&key);
+    result
+}
+
 fn resolve_module_export(
     module: &str,
     export_name: &str,
     exports: &BTreeMap<String, BTreeMap<String, PendingExport>>,
     visiting: &mut BTreeSet<(String, String)>,
 ) -> Result<String, String> {
-    let key = (module.to_owned(), export_name.to_owned());
-    if !visiting.insert(key.clone()) {
-        return Err(format!("cyclic re-export while resolving {module}:{export_name}"));
-    }
-    let result = match exports.get(module).and_then(|module| module.get(export_name)) {
-        Some(PendingExport::Function(canonical)) => Ok(canonical.clone()),
-        Some(PendingExport::Reexport { module, export_name }) => {
-            resolve_module_export(module, export_name, exports, visiting)
+    match resolve_module_export_tag(module, export_name, exports, visiting)? {
+        ExportResolution::Function(canonical) => Ok(canonical),
+        ExportResolution::Namespace(_) => {
+            Err(format!("export {module}:{export_name} is a namespace object, not a function"))
         }
-        None => Err(format!("module {module} has no exported function {export_name}")),
-    };
-    visiting.remove(&key);
-    result
+    }
 }
 
 /// Lower a checked multi-file project with relative named imports and exports.
@@ -491,6 +553,7 @@ pub fn lower_module_project(
         let mut namespace_imports = Vec::new();
         let mut direct_exports = Vec::new();
         let mut reexports = Vec::new();
+        let mut namespace_exports = Vec::new();
         let mut local_exports = Vec::new();
         let mut star_exports = Vec::new();
         for statement in file.statements.nodes() {
@@ -531,6 +594,7 @@ pub fn lower_module_project(
                         *statement,
                         &modules,
                         &mut reexports,
+                        &mut namespace_exports,
                         &mut local_exports,
                         &mut star_exports,
                     )?;
@@ -552,6 +616,7 @@ pub fn lower_module_project(
             namespace_imports,
             direct_exports,
             reexports,
+            namespace_exports,
             local_exports,
             star_exports,
         });
@@ -576,6 +641,14 @@ pub fn lower_module_project(
                         export_name: source_export.clone(),
                     },
                 )
+                .is_some()
+            {
+                return Err(format!("duplicate export {export_name} in {}", analysis.path));
+            }
+        }
+        for (export_name, target_module) in &analysis.namespace_exports {
+            if module_exports
+                .insert(export_name.clone(), PendingExport::Namespace(target_module.clone()))
                 .is_some()
             {
                 return Err(format!("duplicate export {export_name} in {}", analysis.path));
@@ -684,6 +757,7 @@ pub fn lower_module_project(
     let mut canonical_names = BTreeSet::new();
     for analysis in &analyses {
         let mut aliases = BTreeMap::new();
+        let mut module_namespaces = BTreeMap::new();
         for function in &analysis.functions {
             aliases.insert(function.source_name.clone(), function.function.name.clone());
             canonical_names.insert(function.function.name.clone());
@@ -696,16 +770,21 @@ pub fn lower_module_project(
             );
         }
         for import in &analysis.imports {
-            let canonical = resolve_module_export(
+            match resolve_module_export_tag(
                 &import.target_module,
                 &import.export_name,
                 &exports,
                 &mut BTreeSet::new(),
-            )?;
-            aliases.insert(import.local_name.clone(), canonical);
+            )? {
+                ExportResolution::Function(canonical) => {
+                    aliases.insert(import.local_name.clone(), canonical);
+                }
+                ExportResolution::Namespace(members) => {
+                    module_namespaces.insert(import.local_name.clone(), members);
+                }
+            }
         }
         call_aliases_by_module.insert(analysis.path.clone(), aliases);
-        let mut module_namespaces = BTreeMap::new();
         for (local_name, target_module) in &analysis.namespace_imports {
             let mut members = BTreeMap::new();
             if let Some(module_exports) = exports.get(target_module) {
@@ -726,7 +805,14 @@ pub fn lower_module_project(
     for analysis in &analyses {
         let aliases = &call_aliases_by_module[&analysis.path];
         for statement in analysis.file.statements.nodes() {
-            validate_await(*statement, &signatures, aliases, is_async_function(*statement), false)?;
+            validate_await(
+                *statement,
+                &signatures,
+                aliases,
+                &namespaces_by_module[&analysis.path],
+                is_async_function(*statement),
+                false,
+            )?;
         }
     }
     let mut used_identifiers = all_identifiers;
@@ -764,6 +850,7 @@ fn validate_await(
     node: P<Node>,
     functions: &BTreeMap<String, Signature>,
     call_aliases: &BTreeMap<String, String>,
+    namespaces: &BTreeMap<String, BTreeMap<String, String>>,
     is_async: bool,
     directly_awaited: bool,
 ) -> Result<(), String> {
@@ -776,7 +863,7 @@ fn validate_await(
                 node.as_await_expression().expression(),
                 OuterExpressionKinds::Parentheses | OuterExpressionKinds::Assertions,
             );
-            return validate_await(operand, functions, call_aliases, true, true);
+            return validate_await(operand, functions, call_aliases, namespaces, true, true);
         }
         Kind::ForOfStatement
             if !is_async && node.as_for_in_or_of_statement().await_modifier().is_some() =>
@@ -799,13 +886,31 @@ fn validate_await(
                 if functions.get(resolved).is_some_and(|signature| signature.is_async) {
                     return Err(format!("call to async function {name} must be awaited"));
                 }
+            } else if callee.kind() == Kind::PropertyAccessExpression {
+                let access = callee.as_property_access_expression();
+                if access.expression().kind() == Kind::Identifier
+                    && access.name().kind() == Kind::Identifier
+                {
+                    let object = access.expression().as_identifier().text();
+                    let member = access.name().as_identifier().text();
+                    let resolved = namespaces
+                        .get(object)
+                        .and_then(|members| members.get(member))
+                        .cloned()
+                        .unwrap_or_else(|| format!("{object}.{member}"));
+                    if functions.get(&resolved).is_some_and(|signature| signature.is_async) {
+                        return Err(format!(
+                            "call to async function {object}.{member} must be awaited"
+                        ));
+                    }
+                }
             }
         }
         _ => {}
     }
     let mut result = Ok(());
     node.for_each_child(&mut |child| {
-        result = validate_await(child, functions, call_aliases, is_async, false);
+        result = validate_await(child, functions, call_aliases, namespaces, is_async, false);
         result.is_err()
     });
     result
@@ -968,6 +1073,12 @@ fn attach_bool_span(expression: BoolExpr, spans: &mut DivisionSpans<'_>) -> Bool
             args: args.into_iter().map(|arg| attach_expr_span(arg, spans)).collect(),
             span: if call_span == SourceSpan::default() { spans.fallback } else { call_span },
         },
+        BoolExpr::ArrayIndex { name, index } => BoolExpr::ArrayIndex { name, index },
+        BoolExpr::Ite { cond, then_value, else_value } => BoolExpr::Ite {
+            cond: Box::new(attach_bool_span(*cond, spans)),
+            then_value: Box::new(attach_bool_span(*then_value, spans)),
+            else_value: Box::new(attach_bool_span(*else_value, spans)),
+        },
     }
 }
 
@@ -991,6 +1102,11 @@ fn attach_num_span(expression: NumExpr, spans: &mut DivisionSpans<'_>) -> NumExp
             NumExpr::div_at(left, right, span)
         }
         NumExpr::Neg(value) => NumExpr::neg(attach_num_span(*value, spans)),
+        NumExpr::Ite { cond, then_value, else_value } => NumExpr::Ite {
+            cond: Box::new(attach_bool_span(*cond, spans)),
+            then_value: Box::new(attach_num_span(*then_value, spans)),
+            else_value: Box::new(attach_num_span(*else_value, spans)),
+        },
         NumExpr::Call { name, args, span: call_span } => NumExpr::Call {
             name,
             args: args.into_iter().map(|arg| attach_expr_span(arg, spans)).collect(),
@@ -1021,6 +1137,9 @@ fn attach_expr_span(expression: Expr, spans: &mut DivisionSpans<'_>) -> Expr {
             span: if call_span == SourceSpan::default() { spans.fallback } else { call_span },
         },
         Expr::Array(elements) => Expr::Array(
+            elements.into_iter().map(|element| attach_expr_span(element, spans)).collect(),
+        ),
+        Expr::BoolArray(elements) => Expr::BoolArray(
             elements.into_iter().map(|element| attach_expr_span(element, spans)).collect(),
         ),
         Expr::StringArray(elements) => Expr::StringArray(
@@ -1099,6 +1218,11 @@ fn ensure_num_initialized(expression: &NumExpr, types: &Types<'_>) -> Result<(),
             types.ensure_initialized(&name.value)
         }
         NumExpr::StringLength(value) => ensure_string_initialized(value, types),
+        NumExpr::Ite { cond, then_value, else_value } => {
+            ensure_bool_initialized(cond, types)?;
+            ensure_num_initialized(then_value, types)?;
+            ensure_num_initialized(else_value, types)
+        }
     }
 }
 
@@ -1140,6 +1264,12 @@ fn ensure_bool_initialized(expression: &BoolExpr, types: &Types<'_>) -> Result<(
             }
             Ok(())
         }
+        BoolExpr::Ite { cond, then_value, else_value } => {
+            ensure_bool_initialized(cond, types)?;
+            ensure_bool_initialized(then_value, types)?;
+            ensure_bool_initialized(else_value, types)
+        }
+        BoolExpr::ArrayIndex { name, .. } => types.ensure_initialized(&name.value),
     }
 }
 
@@ -1156,7 +1286,7 @@ fn ensure_expr_initialized(expression: &Expr, types: &Types<'_>) -> Result<(), S
             }
             Ok(())
         }
-        Expr::Array(elements) => {
+        Expr::Array(elements) | Expr::BoolArray(elements) => {
             for element in elements {
                 ensure_expr_initialized(element, types)?;
             }
@@ -1277,12 +1407,10 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
         return Err(format!("function {name} has no parameter list"));
     };
     let mut params = Vec::new();
+    let mut seen_default = false;
     for parameter in parameters.nodes() {
         if parameter.kind() != Kind::Parameter {
             return Err(format!("unsupported parameter in {name}"));
-        }
-        if parameter.initializer().is_some() {
-            return Err(format!("default parameter values are not supported in {name}"));
         }
         if parameter.question_token().is_some() {
             return Err(format!("optional parameters are not supported in {name}"));
@@ -1301,7 +1429,18 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
             return Err(format!("parameter {parameter_name} needs a type annotation"));
         };
         let ty = lower_type(type_node)?;
-        params.push(Param { name: parameter_name, ty });
+        let default = if let Some(initializer) = parameter.initializer() {
+            seen_default = true;
+            Some(lower_scalar_literal(initializer, ty)?)
+        } else {
+            if seen_default {
+                return Err(format!(
+                    "required parameter {parameter_name} after a default parameter is not supported in {name}"
+                ));
+            }
+            None
+        };
+        params.push(Param { name: parameter_name, ty, default });
     }
     let Some(type_node) = declaration.type_() else {
         return Err(format!("function {name} needs a return type annotation"));
@@ -1322,10 +1461,13 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
         }
         lower_type(type_node)?
     };
-    if params.iter().any(|param| matches!(param.ty, Type::NumberArray | Type::StringArray)) {
+    if params
+        .iter()
+        .any(|param| matches!(param.ty, Type::NumberArray | Type::StringArray | Type::BooleanArray))
+    {
         return Err(format!("array parameters are not supported in {name}"));
     }
-    if matches!(return_type, Type::NumberArray | Type::StringArray) {
+    if matches!(return_type, Type::NumberArray | Type::StringArray | Type::BooleanArray) {
         return Err(format!("array return types are not supported in {name}"));
     }
     let resolve = |identifier: &str| -> Option<Type> {
@@ -1398,6 +1540,42 @@ fn is_promise_type(node: P<Node>) -> bool {
     name.kind() == Kind::Identifier && name.as_identifier().text() == "Promise"
 }
 
+fn lower_scalar_literal(node: P<Node>, ty: Type) -> Result<ScalarLiteral, String> {
+    match ty {
+        Type::Number => {
+            let (node, negative) = if node.kind() == Kind::PrefixUnaryExpression {
+                let unary = node.as_prefix_unary_expression();
+                if unary.operator() != Kind::MinusToken {
+                    return Err("numeric default parameter must be a numeric literal".to_owned());
+                }
+                (unary.operand(), true)
+            } else {
+                (node, false)
+            };
+            if node.kind() != Kind::NumericLiteral {
+                return Err("numeric default parameter must be a numeric literal".to_owned());
+            }
+            let value =
+                node.as_numeric_literal().text().parse::<i128>().map_err(|_| {
+                    "numeric default parameter must be an integer literal".to_owned()
+                })?;
+            Ok(ScalarLiteral::Number(if negative { -value } else { value }))
+        }
+        Type::Boolean => match node.kind() {
+            Kind::TrueKeyword => Ok(ScalarLiteral::Boolean(true)),
+            Kind::FalseKeyword => Ok(ScalarLiteral::Boolean(false)),
+            _ => Err("boolean default parameter must be true or false".to_owned()),
+        },
+        Type::String => string_literal_value(node)
+            .map(ScalarLiteral::String)
+            .ok_or_else(|| "string default parameter must be a string literal".to_owned()),
+        _ => {
+            Err("default parameter values are only supported for number, boolean and string"
+                .to_owned())
+        }
+    }
+}
+
 fn lower_type(node: P<Node>) -> Result<Type, String> {
     match node.kind() {
         Kind::NumberKeyword => Ok(Type::Number),
@@ -1409,7 +1587,11 @@ fn lower_type(node: P<Node>) -> Result<Type, String> {
             match array.element_type().kind() {
                 Kind::NumberKeyword => Ok(Type::NumberArray),
                 Kind::StringKeyword => Ok(Type::StringArray),
-                _ => Err("only number[] and string[] array types are supported".to_owned()),
+                Kind::BooleanKeyword => Ok(Type::BooleanArray),
+                _ => {
+                    Err("only number[], boolean[] and string[] array types are supported"
+                        .to_owned())
+                }
             }
         }
         Kind::ParenthesizedType => lower_type(node.as_parenthesized_type_node().type_()),
@@ -1435,6 +1617,7 @@ fn infer_expr_type(node: P<Node>, types: &Types<'_>) -> Option<Type> {
             } else if target.kind() == Kind::Identifier {
                 match types.lookup(target.as_identifier().text()) {
                     Some(Type::StringArray | Type::String) => Some(Type::String),
+                    Some(Type::BooleanArray) => Some(Type::Boolean),
                     _ => Some(Type::Number),
                 }
             } else if node_type(target, types) == Some(Type::StringArray) {
@@ -1506,6 +1689,8 @@ fn infer_expr_type(node: P<Node>, types: &Types<'_>) -> Option<Type> {
             let elements = literal.elements().nodes();
             if is_string_array_literal(elements, types) {
                 Some(Type::StringArray)
+            } else if is_boolean_array_literal(elements, types) {
+                Some(Type::BooleanArray)
             } else {
                 Some(Type::NumberArray)
             }
@@ -1783,7 +1968,7 @@ fn lower_variable_declaration_list(node: P<Node>, types: &Types<'_>) -> Result<V
                 Type::Number => Expr::Num(NumExpr::Const(0)),
                 Type::Boolean => Expr::Bool(BoolExpr::False),
                 Type::String => Expr::String(String::new()),
-                Type::NumberArray | Type::StringArray => {
+                Type::NumberArray | Type::StringArray | Type::BooleanArray => {
                     return Err(format!(
                         "conditional initializer for {name} cannot have array type"
                     ));
@@ -2055,14 +2240,20 @@ fn lower_for_of_statement(
             let ty = match expr_type(&element, types) {
                 Some(ty) => ty,
                 None if matches!(element, Expr::Call { .. }) => Type::Number,
-                None => return Err("for-of array elements must be numbers or strings".to_owned()),
+                None => {
+                    return Err(
+                        "for-of array elements must be numbers, booleans or strings".to_owned()
+                    );
+                }
             };
-            if !matches!(ty, Type::Number | Type::String) {
-                return Err("for-of array elements must be numbers or strings".to_owned());
+            if !matches!(ty, Type::Number | Type::Boolean | Type::String) {
+                return Err("for-of array elements must be numbers, booleans or strings".to_owned());
             }
             if let Some(existing) = element_type {
                 if existing != ty {
-                    return Err("for-of array elements must be numbers or strings".to_owned());
+                    return Err(
+                        "for-of array elements must be numbers, booleans or strings".to_owned()
+                    );
                 }
             } else {
                 element_type = Some(ty);
@@ -2080,6 +2271,7 @@ fn lower_for_of_statement(
         let iterable_name = iterable.as_identifier().text().to_owned();
         let ty = match types.lookup(&iterable_name) {
             Some(Type::NumberArray) => Type::Number,
+            Some(Type::BooleanArray) => Type::Boolean,
             Some(Type::StringArray | Type::String) => Type::String,
             _ => {
                 return Err(
@@ -2124,8 +2316,10 @@ fn lower_for_of_statement(
         iterable_awaits = 0;
     }
     if let Some(iterable_name) = variable_iterable {
-        if matches!(types.lookup(&iterable_name), Some(Type::NumberArray | Type::StringArray))
-            && contains_assign_index(&user_body, &iterable_name)
+        if matches!(
+            types.lookup(&iterable_name),
+            Some(Type::NumberArray | Type::StringArray | Type::BooleanArray)
+        ) && contains_assign_index(&user_body, &iterable_name)
         {
             return Err(format!(
                 "assignment to an element of {iterable_name} inside for-of over {iterable_name} is not supported"
@@ -2335,29 +2529,83 @@ fn lower_switch_statement(node: P<Node>, types: &Types<'_>) -> Result<Vec<Stmt>,
     }
     let temp_name = types.fresh(&format!("__tsrs_switch_{}", types.first_code_offset(node)));
     let temp_expr = Expr::Var(temp_name.clone());
+    let switch_identifiers = collect_ast_identifiers(statement.expression());
+    let mut clause_declarations = vec![BTreeSet::new(); clauses.len()];
+    let mut clause_identifiers = vec![BTreeSet::new(); clauses.len()];
+    let mut seen_declarations = BTreeSet::new();
+    for (index, clause) in clauses.iter().enumerate() {
+        let statements = match clause.kind() {
+            Kind::CaseClause => clause.as_case_clause().statements().nodes(),
+            Kind::DefaultClause => clause.as_default_clause().statements().nodes(),
+            _ => continue,
+        };
+        for statement in statements {
+            clause_identifiers[index].extend(collect_ast_identifiers(*statement));
+            if statement.kind() == Kind::VariableStatement {
+                let declaration_list = statement
+                    .as_variable_statement()
+                    .declaration_list()
+                    .as_variable_declaration_list();
+                for declaration in declaration_list.declarations().nodes() {
+                    let name_node = declaration.as_variable_declaration().name();
+                    if name_node.kind() != Kind::Identifier {
+                        return Err(
+                            "lexical declarations inside switch cases must use identifier names; wrap the case body in a block"
+                                .to_owned(),
+                        );
+                    }
+                    let name = name_node.as_identifier().text().to_owned();
+                    if types.lookup(&name).is_some()
+                        || !seen_declarations.insert(name.clone())
+                        || !clause_declarations[index].insert(name)
+                    {
+                        return Err(
+                            "lexical declarations inside switch cases cannot shadow outer or duplicate bindings; wrap the case body in a block"
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for (index, declarations) in clause_declarations.iter().enumerate() {
+        if declarations.is_empty() {
+            continue;
+        }
+        let referenced_outside = declarations.iter().any(|name| {
+            switch_identifiers.contains(name)
+                || clause_identifiers.iter().enumerate().any(|(other_index, identifiers)| {
+                    other_index != index && identifiers.contains(name)
+                })
+        });
+        if referenced_outside {
+            return Err(
+                "lexical declarations inside switch cases cannot be referenced from another clause or case expression; wrap the case body in a block"
+                    .to_owned(),
+            );
+        }
+    }
     types.push_scope();
     let mut parsed = Vec::new();
     let mut seen_default = false;
-    for clause in clauses {
+    for (clause_index, clause) in clauses.iter().enumerate() {
         match clause.kind() {
             Kind::CaseClause => {
                 let case_clause = clause.as_case_clause();
                 let case_expr = lower_expr(case_clause.expression(), types)?;
                 let condition = compare_exprs(temp_expr.clone(), switch_type, case_expr, types)?;
-                for statement in case_clause.statements().nodes() {
-                    if statement.kind() == Kind::VariableStatement {
-                        return Err(
-                            "lexical declarations inside switch cases are not supported; wrap the case body in a block"
-                                .to_owned(),
-                        );
-                    }
-                }
                 let statements = lower_statement_list(case_clause.statements().nodes(), types)?;
                 let (body, terminates) = if statements.is_empty() {
                     (Vec::new(), false)
                 } else {
                     finish_case_body(statements)?
                 };
+                if !clause_declarations[clause_index].is_empty() && !terminates {
+                    return Err(
+                        "lexical declarations inside switch cases must be in a terminating clause; wrap the case body in a block"
+                            .to_owned(),
+                    );
+                }
                 parsed.push(SwitchClause { condition: Some(condition), body, terminates });
             }
             Kind::DefaultClause => {
@@ -2366,20 +2614,18 @@ fn lower_switch_statement(node: P<Node>, types: &Types<'_>) -> Result<Vec<Stmt>,
                 }
                 seen_default = true;
                 let default_clause = clause.as_default_clause();
-                for statement in default_clause.statements().nodes() {
-                    if statement.kind() == Kind::VariableStatement {
-                        return Err(
-                            "lexical declarations inside switch cases are not supported; wrap the case body in a block"
-                                .to_owned(),
-                        );
-                    }
-                }
                 let statements = lower_statement_list(default_clause.statements().nodes(), types)?;
                 let (body, terminates) = if statements.is_empty() {
                     (Vec::new(), false)
                 } else {
                     finish_case_body(statements)?
                 };
+                if !clause_declarations[clause_index].is_empty() && !terminates {
+                    return Err(
+                        "lexical declarations inside switch cases must be in a terminating clause; wrap the case body in a block"
+                            .to_owned(),
+                    );
+                }
                 parsed.push(SwitchClause { condition: None, body, terminates });
             }
             other => return Err(format!("unsupported switch clause {other:?}")),
@@ -2410,6 +2656,21 @@ fn lower_switch_statement(node: P<Node>, types: &Types<'_>) -> Result<Vec<Stmt>,
     result.extend(else_branch);
     types.pop_scope();
     Ok(vec![Stmt::Block(result)])
+}
+
+fn collect_ast_identifiers(node: P<Node>) -> BTreeSet<String> {
+    fn visit(node: P<Node>, identifiers: &mut BTreeSet<String>) {
+        if node.kind() == Kind::Identifier {
+            identifiers.insert(node.as_identifier().text().to_owned());
+        }
+        node.for_each_child(&mut |child| {
+            visit(child, identifiers);
+            false
+        });
+    }
+    let mut identifiers = BTreeSet::new();
+    visit(node, &mut identifiers);
+    identifiers
 }
 
 fn lower_statement_list(nodes: &[P<Node>], types: &Types<'_>) -> Result<Vec<Stmt>, String> {
@@ -2587,10 +2848,11 @@ fn is_user_call(name: &str, signatures: &BTreeMap<String, Signature>) -> bool {
     signatures.contains_key(name)
 }
 
+#[expect(dead_code, reason = "retained for structural call-dependency validation")]
 fn user_call_in_bool(expression: &BoolExpr, signatures: &BTreeMap<String, Signature>) -> bool {
     match expression {
         BoolExpr::Await(value) | BoolExpr::Not(value) => user_call_in_bool(value, signatures),
-        BoolExpr::True | BoolExpr::False | BoolExpr::Var(_) => false,
+        BoolExpr::True | BoolExpr::False | BoolExpr::Var(_) | BoolExpr::ArrayIndex { .. } => false,
         BoolExpr::And(left, right)
         | BoolExpr::Or(left, right)
         | BoolExpr::Implies(left, right)
@@ -2611,9 +2873,15 @@ fn user_call_in_bool(expression: &BoolExpr, signatures: &BTreeMap<String, Signat
             is_user_call(name, signatures)
                 || args.iter().any(|argument| user_call_in_expr(argument, signatures))
         }
+        BoolExpr::Ite { cond, then_value, else_value } => {
+            user_call_in_bool(cond, signatures)
+                || user_call_in_bool(then_value, signatures)
+                || user_call_in_bool(else_value, signatures)
+        }
     }
 }
 
+#[expect(dead_code, reason = "retained for structural call-dependency validation")]
 fn user_call_in_num(expression: &NumExpr, signatures: &BTreeMap<String, Signature>) -> bool {
     match expression {
         NumExpr::Await(value) | NumExpr::Neg(value) => user_call_in_num(value, signatures),
@@ -2635,9 +2903,15 @@ fn user_call_in_num(expression: &NumExpr, signatures: &BTreeMap<String, Signatur
             user_call_in_string(object, signatures)
                 || args.iter().any(|argument| user_call_in_expr(argument, signatures))
         }
+        NumExpr::Ite { cond, then_value, else_value } => {
+            user_call_in_bool(cond, signatures)
+                || user_call_in_num(then_value, signatures)
+                || user_call_in_num(else_value, signatures)
+        }
     }
 }
 
+#[expect(dead_code, reason = "retained for structural call-dependency validation")]
 fn user_call_in_string(expression: &StringExpr, signatures: &BTreeMap<String, Signature>) -> bool {
     match expression {
         StringExpr::Await(value) => user_call_in_string(value, signatures),
@@ -2653,6 +2927,7 @@ fn user_call_in_string(expression: &StringExpr, signatures: &BTreeMap<String, Si
     }
 }
 
+#[expect(dead_code, reason = "retained for structural call-dependency validation")]
 fn user_call_in_expr(expression: &Expr, signatures: &BTreeMap<String, Signature>) -> bool {
     match expression {
         Expr::Await(value) => user_call_in_expr(value, signatures),
@@ -2664,6 +2939,9 @@ fn user_call_in_expr(expression: &Expr, signatures: &BTreeMap<String, Signature>
                 || args.iter().any(|argument| user_call_in_expr(argument, signatures))
         }
         Expr::Array(elements) => {
+            elements.iter().any(|element| user_call_in_expr(element, signatures))
+        }
+        Expr::BoolArray(elements) => {
             elements.iter().any(|element| user_call_in_expr(element, signatures))
         }
         Expr::StringArray(elements) => {
@@ -2705,7 +2983,7 @@ fn validate_restricted_call_expr(
             }
             Ok(())
         }
-        Expr::Array(elements) => {
+        Expr::Array(elements) | Expr::BoolArray(elements) => {
             for element in elements {
                 validate_restricted_call_expr(element, signatures, in_try)?;
             }
@@ -2776,6 +3054,11 @@ fn validate_restricted_call_num(
             }
             Ok(())
         }
+        NumExpr::Ite { cond, then_value, else_value } => {
+            validate_restricted_call_bool(cond, signatures, in_try)?;
+            validate_restricted_call_num(then_value, signatures, in_try)?;
+            validate_restricted_call_num(else_value, signatures, in_try)
+        }
     }
 }
 
@@ -2788,18 +3071,11 @@ fn validate_restricted_call_bool(
         BoolExpr::Await(value) | BoolExpr::Not(value) => {
             validate_restricted_call_bool(value, signatures, in_try)
         }
-        BoolExpr::True | BoolExpr::False | BoolExpr::Var(_) => Ok(()),
-        BoolExpr::And(left, right) | BoolExpr::Or(left, right) => {
-            let operator = if matches!(expression, BoolExpr::And(_, _)) { "&&" } else { "||" };
-            validate_restricted_call_bool(left, signatures, in_try)?;
-            if user_call_in_bool(right, signatures) {
-                return Err(format!(
-                    "calls in the right operand of {operator} are not supported; hoist the call into a statement"
-                ));
-            }
-            validate_restricted_call_bool(right, signatures, in_try)
-        }
-        BoolExpr::Implies(left, right) | BoolExpr::Iff(left, right) => {
+        BoolExpr::True | BoolExpr::False | BoolExpr::Var(_) | BoolExpr::ArrayIndex { .. } => Ok(()),
+        BoolExpr::And(left, right)
+        | BoolExpr::Or(left, right)
+        | BoolExpr::Implies(left, right)
+        | BoolExpr::Iff(left, right) => {
             validate_restricted_call_bool(left, signatures, in_try)?;
             validate_restricted_call_bool(right, signatures, in_try)
         }
@@ -2828,6 +3104,11 @@ fn validate_restricted_call_bool(
                 validate_restricted_call_expr(argument, signatures, in_try)?;
             }
             Ok(())
+        }
+        BoolExpr::Ite { cond, then_value, else_value } => {
+            validate_restricted_call_bool(cond, signatures, in_try)?;
+            validate_restricted_call_bool(then_value, signatures, in_try)?;
+            validate_restricted_call_bool(else_value, signatures, in_try)
         }
     }
 }
@@ -3067,11 +3348,50 @@ fn is_string_array_literal(elements: &[P<Node>], types: &Types<'_>) -> bool {
         })
 }
 
+fn is_boolean_array_literal(elements: &[P<Node>], types: &Types<'_>) -> bool {
+    !elements.is_empty()
+        && elements.iter().all(|element| {
+            node_type(*element, types).or_else(|| infer_expr_type(*element, types))
+                == Some(Type::Boolean)
+        })
+}
+
+fn lower_conditional_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
+    let conditional = node.as_conditional_expression();
+    let cond = lower_bool_expr(conditional.condition(), types)?;
+    let then_value = lower_expr(conditional.when_true(), types)?;
+    let else_value = lower_expr(conditional.when_false(), types)?;
+    let then_type = expr_type(&then_value, types);
+    let else_type = expr_type(&else_value, types);
+    let ty = match (then_type, else_type) {
+        (Some(left), Some(right)) if left == right => left,
+        _ => {
+            return Err("conditional expression branches must have matching known types".to_owned());
+        }
+    };
+    match ty {
+        Type::Number => Ok(Expr::Num(NumExpr::Ite {
+            cond: Box::new(cond),
+            then_value: Box::new(expr_to_num(then_value)?),
+            else_value: Box::new(expr_to_num(else_value)?),
+        })),
+        Type::Boolean => Ok(Expr::Bool(BoolExpr::Ite {
+            cond: Box::new(cond),
+            then_value: Box::new(expr_to_bool(then_value)?),
+            else_value: Box::new(expr_to_bool(else_value)?),
+        })),
+        Type::String => {
+            Err("conditional expressions with string branches are not supported".to_owned())
+        }
+        other => Err(format!("conditional expression with {other:?} branches is not supported")),
+    }
+}
+
 fn lower_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
     match node.kind() {
-        Kind::AwaitExpression => Ok(Expr::Await(Box::new(lower_expr(
-            node.as_await_expression().expression(), types,
-        )?))),
+        Kind::AwaitExpression => {
+            Ok(Expr::Await(Box::new(lower_expr(node.as_await_expression().expression(), types)?)))
+        }
         Kind::NumericLiteral => {
             let text = node.as_numeric_literal().text();
             let value =
@@ -3130,7 +3450,9 @@ fn lower_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
                         }
                         if method == "split" {
                             if args.is_empty() || args.len() > 2 {
-                                return Err("string method split expects 1 to 2 arguments".to_owned());
+                                return Err(
+                                    "string method split expects 1 to 2 arguments".to_owned()
+                                );
                             }
                             let separator = expr_to_string_expr(&args[0]).ok_or_else(|| {
                                 "string method split expects a string argument".to_owned()
@@ -3170,9 +3492,12 @@ fn lower_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
                         return Err(format!("unsupported string method {method}"));
                     }
                 }
-                if object.kind() == Kind::Identifier
-                    && property.kind() == Kind::Identifier
-                    && property.as_identifier().text() == "split"
+            }
+            if callee.kind() == Kind::PropertyAccessExpression {
+                let access = callee.as_property_access_expression();
+                if access.expression().kind() == Kind::Identifier
+                    && access.name().kind() == Kind::Identifier
+                    && access.name().as_identifier().text() == "split"
                     && call.arguments().nodes().is_empty()
                 {
                     return Err("string method split expects 1 to 2 arguments".to_owned());
@@ -3199,6 +3524,14 @@ fn lower_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
                 }
                 return Ok(Expr::StringArray(elements));
             }
+            if is_boolean_array_literal(nodes, types) {
+                let mut elements = Vec::new();
+                for element in nodes {
+                    let boolean = lower_bool_expr(*element, types)?;
+                    elements.push(Expr::Bool(boolean));
+                }
+                return Ok(Expr::BoolArray(elements));
+            }
             let mut elements = Vec::new();
             for element in nodes {
                 let element = lower_expr(*element, types)?;
@@ -3213,7 +3546,25 @@ fn lower_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
             let access = node.as_element_access_expression();
             let array = access.expression();
             let index = array_index(access.argument_expression())?;
+            if array.kind() == Kind::StringLiteral {
+                if index.awaits > 0 {
+                    return Err("awaited string literal indexing is not supported".to_owned());
+                }
+                let value = string_literal_value(array)
+                    .ok_or_else(|| "invalid string literal".to_owned())?;
+                let Some(indexed) = crate::js_string::code_unit_string(&value, index.value) else {
+                    return Err(format!(
+                        "string literal index {} out of bounds (UTF-16 length {})",
+                        index.value,
+                        crate::js_string::utf16_length(&value)
+                    ));
+                };
+                return Ok(Expr::String(indexed));
+            }
             if let Some(name) = local_operand(array) {
+                if types.lookup(&name.value) == Some(Type::BooleanArray) {
+                    return Ok(Expr::Bool(BoolExpr::ArrayIndex { name, index }));
+                }
                 return Ok(Expr::Index { name, index });
             }
             let array_value = lower_expr(array, types)?;
@@ -3231,19 +3582,14 @@ fn lower_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
                 let property_name = property.as_identifier().text();
                 if object_name == "Math" {
                     match property_name {
-                        "PI" | "E" | "SQRT2" | "SQRT1_2" | "LN2" | "LN10" | "LOG2E"
-                        | "LOG10E" => {
-                            return Ok(Expr::Num(NumExpr::Var(format!(
-                                "Math.{property_name}"
-                            ))));
+                        "PI" | "E" | "SQRT2" | "SQRT1_2" | "LN2" | "LN10" | "LOG2E" | "LOG10E" => {
+                            return Ok(Expr::Num(NumExpr::Var(format!("Math.{property_name}"))));
                         }
                         _ => {}
                     }
                 }
             }
-            if property.kind() == Kind::Identifier
-                && property.as_identifier().text() == "length"
-            {
+            if property.kind() == Kind::Identifier && property.as_identifier().text() == "length" {
                 if let Some(name) = local_operand(object) {
                     return Ok(Expr::Num(NumExpr::Length { name }));
                 }
@@ -3251,15 +3597,13 @@ fn lower_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
                     return Ok(Expr::Num(NumExpr::StringLength(Box::new(string_expr))));
                 }
             }
-            Err(
-                "only Math constants and array .length property access are supported".to_owned(),
-            )
+            Err("only Math constants and array .length property access are supported".to_owned())
         }
         Kind::AsExpression => lower_expr(node.as_as_expression().expression(), types),
         Kind::SatisfiesExpression => lower_expr(node.as_satisfies_expression().expression(), types),
         Kind::NonNullExpression => lower_expr(node.as_non_null_expression().expression(), types),
         Kind::TypeAssertionExpression => lower_expr(node.as_type_assertion().expression(), types),
-        Kind::ConditionalExpression => Err("conditional expressions are only supported at the top level of a let, assignment, return or expression statement".to_owned()),
+        Kind::ConditionalExpression => lower_conditional_expr(node, types),
         Kind::NewExpression => lower_new_error(node, types),
         other => Err(format!("unsupported expression {other:?}")),
     }
@@ -3615,6 +3959,14 @@ fn lower_string_expr(node: P<Node>, types: &Types<'_>) -> Option<StringExpr> {
             let access = node.as_element_access_expression();
             let target = access.expression();
             let index = array_index(access.argument_expression()).ok()?;
+            if target.kind() == Kind::StringLiteral {
+                if index.awaits > 0 {
+                    return None;
+                }
+                let value = string_literal_value(target)?;
+                return crate::js_string::code_unit_string(&value, index.value)
+                    .map(StringExpr::Const);
+            }
             if let Some(name) = local_operand(target) {
                 return Some(StringExpr::Index { name, index });
             }
@@ -3665,7 +4017,8 @@ fn lower_string_expr(node: P<Node>, types: &Types<'_>) -> Option<StringExpr> {
 fn lower_bool_expr(node: P<Node>, types: &Types<'_>) -> Result<BoolExpr, String> {
     match node.kind() {
         Kind::AwaitExpression => Ok(BoolExpr::Await(Box::new(lower_bool_expr(
-            node.as_await_expression().expression(), types,
+            node.as_await_expression().expression(),
+            types,
         )?))),
         Kind::TrueKeyword => Ok(BoolExpr::True),
         Kind::FalseKeyword => Ok(BoolExpr::False),
@@ -3711,7 +4064,7 @@ fn lower_bool_expr(node: P<Node>, types: &Types<'_>) -> Result<BoolExpr, String>
                 other => Err(format!("unsupported boolean binary operator {other:?}")),
             }
         }
-        Kind::CallExpression => {
+        Kind::CallExpression | Kind::ElementAccessExpression | Kind::ConditionalExpression => {
             let expression = lower_expr(node, types)?;
             expr_to_bool(expression)
         }
@@ -3719,11 +4072,12 @@ fn lower_bool_expr(node: P<Node>, types: &Types<'_>) -> Result<BoolExpr, String>
         Kind::SatisfiesExpression => {
             lower_bool_expr(node.as_satisfies_expression().expression(), types)
         }
-        Kind::NonNullExpression => lower_bool_expr(node.as_non_null_expression().expression(), types),
+        Kind::NonNullExpression => {
+            lower_bool_expr(node.as_non_null_expression().expression(), types)
+        }
         Kind::TypeAssertionExpression => {
             lower_bool_expr(node.as_type_assertion().expression(), types)
         }
-        Kind::ConditionalExpression => Err("conditional expressions are only supported at the top level of a let, assignment, return or expression statement".to_owned()),
         other => Err(format!("unsupported boolean expression {other:?}")),
     }
 }
@@ -3731,7 +4085,8 @@ fn lower_bool_expr(node: P<Node>, types: &Types<'_>) -> Result<BoolExpr, String>
 fn lower_num_expr(node: P<Node>, types: &Types<'_>) -> Result<NumExpr, String> {
     match node.kind() {
         Kind::AwaitExpression => Ok(NumExpr::Await(Box::new(lower_num_expr(
-            node.as_await_expression().expression(), types,
+            node.as_await_expression().expression(),
+            types,
         )?))),
         Kind::NumericLiteral => {
             let text = node.as_numeric_literal().text();
@@ -3789,7 +4144,8 @@ fn lower_num_expr(node: P<Node>, types: &Types<'_>) -> Result<NumExpr, String> {
         }
         Kind::CallExpression
         | Kind::ElementAccessExpression
-        | Kind::PropertyAccessExpression => {
+        | Kind::PropertyAccessExpression
+        | Kind::ConditionalExpression => {
             let expression = lower_expr(node, types)?;
             expr_to_num(expression)
         }
@@ -3797,11 +4153,12 @@ fn lower_num_expr(node: P<Node>, types: &Types<'_>) -> Result<NumExpr, String> {
         Kind::SatisfiesExpression => {
             lower_num_expr(node.as_satisfies_expression().expression(), types)
         }
-        Kind::NonNullExpression => lower_num_expr(node.as_non_null_expression().expression(), types),
+        Kind::NonNullExpression => {
+            lower_num_expr(node.as_non_null_expression().expression(), types)
+        }
         Kind::TypeAssertionExpression => {
             lower_num_expr(node.as_type_assertion().expression(), types)
         }
-        Kind::ConditionalExpression => Err("conditional expressions are only supported at the top level of a let, assignment, return or expression statement".to_owned()),
         other => Err(format!("unsupported numeric expression {other:?}")),
     }
 }
@@ -3821,7 +4178,9 @@ fn expr_to_bool(expression: Expr) -> Result<BoolExpr, String> {
             Ok(BoolExpr::Call { name, args, span })
         }
         Expr::Num(_) => Err("expected a boolean expression".to_owned()),
-        Expr::Array(_) => Err("an array is not a boolean expression".to_owned()),
+        Expr::Array(_) | Expr::BoolArray(_) => {
+            Err("an array is not a boolean expression".to_owned())
+        }
         Expr::StringArray(_) | Expr::StringSplit { .. } => {
             Err("a string array is not a boolean expression".to_owned())
         }
@@ -3851,7 +4210,9 @@ fn expr_to_num(expression: Expr) -> Result<NumExpr, String> {
             Ok(NumExpr::Call { name, args, span })
         }
         Expr::Bool(_) => Err("expected a numeric expression".to_owned()),
-        Expr::Array(_) => Err("an array is not a numeric expression".to_owned()),
+        Expr::Array(_) | Expr::BoolArray(_) => {
+            Err("an array is not a numeric expression".to_owned())
+        }
         Expr::StringArray(_) | Expr::StringSplit { .. } => {
             Err("a string array is not a numeric expression".to_owned())
         }
@@ -3896,6 +4257,7 @@ fn expr_to_string_expr(expression: &Expr) -> Option<StringExpr> {
         Expr::Num(_)
         | Expr::Bool(_)
         | Expr::Array(_)
+        | Expr::BoolArray(_)
         | Expr::StringArray(_)
         | Expr::StringSplit { .. }
         | Expr::DynamicError(_)
@@ -3950,6 +4312,7 @@ fn is_definitely_string_expr(expression: &Expr) -> bool {
         | Expr::Num(_)
         | Expr::Bool(_)
         | Expr::Array(_)
+        | Expr::BoolArray(_)
         | Expr::StringArray(_)
         | Expr::StringSplit { .. }
         | Expr::Index { .. }
@@ -3968,10 +4331,12 @@ fn expr_type(expression: &Expr, types: &Types<'_>) -> Option<Type> {
         Expr::Num(_) => Some(Type::Number),
         Expr::Bool(_) => Some(Type::Boolean),
         Expr::Array(_) => Some(Type::NumberArray),
+        Expr::BoolArray(_) => Some(Type::BooleanArray),
         Expr::StringArray(_) | Expr::StringSplit { .. } => Some(Type::StringArray),
         Expr::Index { name, .. } => match types.lookup(&name.value) {
             Some(Type::String | Type::StringArray) => Some(Type::String),
             Some(Type::NumberArray) => Some(Type::Number),
+            Some(Type::BooleanArray) => Some(Type::Boolean),
             _ => None,
         },
         Expr::Call { name, .. } => {
@@ -4092,6 +4457,7 @@ fn node_type(node: P<Node>, types: &Types<'_>) -> Option<Type> {
                 match types.lookup(target.as_identifier().text()) {
                     Some(Type::String | Type::StringArray) => Some(Type::String),
                     Some(Type::NumberArray) => Some(Type::Number),
+                    Some(Type::BooleanArray) => Some(Type::Boolean),
                     _ => None,
                 }
             } else if node_type(target, types) == Some(Type::StringArray) {
@@ -4126,6 +4492,8 @@ fn node_type(node: P<Node>, types: &Types<'_>) -> Option<Type> {
             let elements = literal.elements().nodes();
             if is_string_array_literal(elements, types) {
                 Some(Type::StringArray)
+            } else if is_boolean_array_literal(elements, types) {
+                Some(Type::BooleanArray)
             } else {
                 Some(Type::NumberArray)
             }
