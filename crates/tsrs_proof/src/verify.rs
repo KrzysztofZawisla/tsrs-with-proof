@@ -123,11 +123,13 @@ pub fn proof_diagnostics(report: &ProgramReport) -> Vec<ProofDiagnostic> {
             if !obligation.proved {
                 let detail =
                     obligation.error.as_deref().map_or(String::new(), |error| format!(": {error}"));
+                let clause = clause_location(function, obligation)
+                    .map_or(String::new(), |location| format!("; clause at {location}"));
                 diagnostics.push(ProofDiagnostic {
                     kind: DiagnosticKind::Proof,
                     message: match &function.module_path {
                         Some(path) => format!(
-                            "{}:{}:{}: {} obligation failed: {}{detail}",
+                            "{}:{}:{}: {} obligation failed: {}{clause}{detail}",
                             path,
                             obligation.line,
                             obligation.column,
@@ -135,7 +137,7 @@ pub fn proof_diagnostics(report: &ProgramReport) -> Vec<ProofDiagnostic> {
                             obligation.goal
                         ),
                         None => format!(
-                            "{}:{}:{}: {} obligation failed: {}{detail}",
+                            "{}:{}:{}: {} obligation failed: {}{clause}{detail}",
                             function.name,
                             obligation.line,
                             obligation.column,
@@ -307,10 +309,12 @@ pub fn format_report(report: &ProgramReport) -> String {
         let _ = writeln!(out, "{label}: {:?}", function.status);
         for obligation in &function.obligations {
             let status = if obligation.proved { "ok" } else { "FAILED" };
+            let clause = clause_location(function, obligation)
+                .map_or(String::new(), |location| format!("; clause at {location}"));
             if let Some(path) = &function.module_path {
                 let _ = writeln!(
                     out,
-                    "  {} [{}] {}:{}:{}: {}",
+                    "  {} [{}] {}:{}:{}: {}{clause}",
                     obligation.name,
                     status,
                     path,
@@ -321,7 +325,7 @@ pub fn format_report(report: &ProgramReport) -> String {
             } else {
                 let _ = writeln!(
                     out,
-                    "  {} [{}] line {}:{}: {}",
+                    "  {} [{}] line {}:{}: {}{clause}",
                     obligation.name, status, obligation.line, obligation.column, obligation.goal
                 );
             }
@@ -374,6 +378,17 @@ fn function_report_label(function: &crate::vc::FunctionReport) -> String {
             _ => format!("{path}:{}", function.name),
         },
         None => function.name.clone(),
+    }
+}
+
+fn clause_location(
+    function: &crate::vc::FunctionReport,
+    obligation: &crate::vc::ObligationReport,
+) -> Option<String> {
+    let clause_span = obligation.clause_span?;
+    match obligation.clause_module_path.as_deref().or(function.module_path.as_deref()) {
+        Some(path) => Some(format!("{path}:{}:{}", clause_span.line, clause_span.column)),
+        None => Some(format!("line {}:{}", clause_span.line, clause_span.column)),
     }
 }
 

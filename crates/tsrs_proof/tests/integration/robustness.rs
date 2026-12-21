@@ -1,9 +1,9 @@
 use tsrs_proof::compiler::ProofCompilerOptions;
-use tsrs_proof::kernel::{Formula, KernelError, Lin, Proof, Rat, check};
+use tsrs_proof::kernel::{Formula, KernelError, Lin, Proof, Rat, check, validate_formula};
 use tsrs_proof::lower::lower_source;
 use tsrs_proof::vc::{
     FunctionCertificate, MAX_CERTIFICATE_JSON_BYTES, Mode, ProgramCertificate,
-    certificate_for_function, certificates_from_json,
+    certificate_for_function, certificates_from_json, replay_certificate,
 };
 use tsrs_proof::verify::{ProjectFile, verify_project_with_program};
 
@@ -159,4 +159,78 @@ fn program_certificate_rejects_duplicate_and_missing_dependencies() {
     wrong_type["functions"] = serde_json::Value::from("not an array");
     assert!(ProgramCertificate::from_json(&wrong_type.to_string()).is_err());
     assert!(ProgramCertificate::from_json("{").is_err());
+}
+
+#[test]
+fn direct_api_formula_and_proof_work_limits_are_bounded() {
+    let mut deep = Formula::True;
+    for _ in 0..500 {
+        deep = Formula::And(Box::new(deep), Box::new(Formula::True));
+    }
+    assert!(matches!(validate_formula(&deep), Err(KernelError::FormulaTooDeep)));
+    assert!(matches!(
+        check(std::slice::from_ref(&deep), &Proof::TrueIntro),
+        Err(KernelError::FormulaTooDeep)
+    ));
+
+    let mut level = vec![Formula::True; 3000];
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        let mut index = 0;
+        while index < level.len() {
+            if index + 1 < level.len() {
+                next.push(Formula::And(
+                    Box::new(level[index].clone()),
+                    Box::new(level[index + 1].clone()),
+                ));
+            } else {
+                next.push(level[index].clone());
+            }
+            index += 2;
+        }
+        level = next;
+    }
+    let wide = level.pop().expect("wide formula");
+    assert!(matches!(validate_formula(&wide), Err(KernelError::FormulaTooLarge)));
+    assert!(matches!(
+        check(std::slice::from_ref(&wide), &Proof::TrueIntro),
+        Err(KernelError::FormulaTooLarge)
+    ));
+
+    let mut proofs = Vec::with_capacity(9000);
+    for _ in 0..9000 {
+        proofs.push(Proof::TrueIntro);
+    }
+    while proofs.len() > 1 {
+        let mut next = Vec::with_capacity(proofs.len().div_ceil(2));
+        let mut iter = proofs.into_iter();
+        while let Some(left) = iter.next() {
+            if let Some(right) = iter.next() {
+                next.push(Proof::AndIntro(Box::new(left), Box::new(right)));
+            } else {
+                next.push(left);
+            }
+        }
+        proofs = next;
+    }
+    let wide_proof = proofs.pop().expect("wide proof");
+    assert!(matches!(check(&[], &wide_proof), Err(KernelError::ProofTooLarge)));
+}
+
+#[test]
+fn certificate_replay_rejects_deep_direct_api_formula() {
+    let source =
+        "// @verified\n// @ensures result == x\nfunction f(x: number): number { return x; }\n";
+    let program = lower_source("cert.ts", source).expect("source lowers");
+    let function = program.functions.iter().find(|function| function.name == "f").expect("f");
+    let mut certificate =
+        certificate_for_function(function, &program, Mode::Gradual).expect("certificate");
+    let mut deep = Formula::True;
+    for _ in 0..200 {
+        deep = Formula::And(Box::new(deep), Box::new(Formula::True));
+    }
+    certificate.obligations[0].context = vec![deep];
+    let error = replay_certificate(function, &program, Mode::Gradual, &certificate)
+        .expect_err("deep certificate formula must be rejected");
+    assert!(error.contains("invalid formula"), "{error}");
 }

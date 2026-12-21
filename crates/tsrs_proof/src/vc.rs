@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::{CoreError, CoreReport, verify_function_core};
 use crate::ir::{BoolExpr, Expr, Function, NumExpr, Program, SourceSpan, Stmt, StringExpr, Type};
-use crate::kernel::{Formula, Lin, Proof, Rat, prove_checked_term};
+use crate::kernel::{Formula, Lin, Proof, Rat, prove_checked_term, validate_formula};
 
 /// Upper bound for certificate JSON accepted from disk or untrusted input.
 pub const MAX_CERTIFICATE_JSON_BYTES: usize = 8 * 1024 * 1024;
@@ -57,6 +57,7 @@ pub struct Obligation {
     pub goal: Formula,
     pub span: SourceSpan,
     pub clause_span: Option<SourceSpan>,
+    pub clause_module_path: Option<String>,
 }
 
 /// A checked obligation, for reports.
@@ -67,6 +68,7 @@ pub struct ObligationReport {
     pub column: u32,
     pub span: SourceSpan,
     pub clause_span: Option<SourceSpan>,
+    pub clause_module_path: Option<String>,
     pub goal: String,
     pub context: Vec<String>,
     pub proved: bool,
@@ -81,6 +83,8 @@ pub struct ObligationCertificate {
     pub column: u32,
     pub span: SourceSpan,
     pub clause_span: Option<SourceSpan>,
+    #[serde(default)]
+    pub clause_module_path: Option<String>,
     pub context: Vec<Formula>,
     pub goal: Formula,
     pub proof: Proof,
@@ -93,6 +97,7 @@ struct ObligationTemplate {
     column: u32,
     span: SourceSpan,
     clause_span: Option<SourceSpan>,
+    clause_module_path: Option<String>,
     context: Vec<Formula>,
     goal: Formula,
 }
@@ -440,7 +445,7 @@ impl<'a> VcContext<'a> {
     }
 
     fn add_obligation(&mut self, name: &str, context: &[Formula], goal: Formula, span: SourceSpan) {
-        self.add_obligation_with_clause(name, context, goal, span, None);
+        self.add_obligation_with_clause(name, context, goal, span, None, None);
     }
 
     fn add_obligation_with_clause(
@@ -450,6 +455,7 @@ impl<'a> VcContext<'a> {
         goal: Formula,
         span: SourceSpan,
         clause_span: Option<SourceSpan>,
+        clause_module_path: Option<String>,
     ) {
         self.obligations.push(Obligation {
             name: name.to_owned(),
@@ -457,6 +463,7 @@ impl<'a> VcContext<'a> {
             goal,
             span,
             clause_span,
+            clause_module_path,
         });
     }
 
@@ -769,6 +776,7 @@ fn verify_function_inner(
                 column: obligation.span.column,
                 span: obligation.span,
                 clause_span: obligation.clause_span,
+                clause_module_path: obligation.clause_module_path.clone(),
                 context: obligation.context.clone(),
                 goal: obligation.goal.clone(),
             });
@@ -780,6 +788,7 @@ fn verify_function_inner(
                 column: obligation.span.column,
                 span: obligation.span,
                 clause_span: obligation.clause_span,
+                clause_module_path: obligation.clause_module_path.clone(),
                 goal: obligation.goal.to_string(),
                 context: obligation.context.iter().map(ToString::to_string).collect(),
                 proved: false,
@@ -797,6 +806,7 @@ fn verify_function_inner(
                         column: obligation.span.column,
                         span: obligation.span,
                         clause_span: obligation.clause_span,
+                        clause_module_path: obligation.clause_module_path.clone(),
                         context: obligation.context.clone(),
                         goal: obligation.goal.clone(),
                         proof,
@@ -818,6 +828,7 @@ fn verify_function_inner(
             column: obligation.span.column,
             span: obligation.span,
             clause_span: obligation.clause_span,
+            clause_module_path: obligation.clause_module_path.clone(),
             goal: obligation.goal.to_string(),
             context: obligation.context.iter().map(ToString::to_string).collect(),
             proved,
@@ -870,6 +881,28 @@ fn check_obligation_templates(
         ));
     }
     for (index, (provided, regenerated)) in obligations.iter().zip(templates.iter()).enumerate() {
+        if let Some(module_path) = &provided.clause_module_path
+            && Some(module_path) != regenerated.clause_module_path.as_ref()
+        {
+            return Err(format!(
+                "certificate obligation {} has a mismatched clause module path",
+                regenerated.name
+            ));
+        }
+        for formula in provided.context.iter().chain(regenerated.context.iter()) {
+            validate_formula(formula).map_err(|error| {
+                format!(
+                    "certificate obligation {} has an invalid formula: {error}",
+                    regenerated.name
+                )
+            })?;
+        }
+        validate_formula(&provided.goal).map_err(|error| {
+            format!("certificate obligation {} has an invalid goal: {error}", regenerated.name)
+        })?;
+        validate_formula(&regenerated.goal).map_err(|error| {
+            format!("certificate obligation {} has an invalid goal: {error}", regenerated.name)
+        })?;
         if provided.name != regenerated.name
             || provided.span != regenerated.span
             || provided.line != regenerated.line
@@ -1624,12 +1657,15 @@ fn add_ensures_obligations(path: &Path, ctx: &mut VcContext<'_>) -> Result<(), S
             }
         }
         let formula = ensures.subst(&nums, &bools).to_formula()?;
+        let clause_span = ctx.function.ensures_spans.get(index).copied();
+        let clause_module_path = clause_span.and_then(|_| ctx.function.module_path.clone());
         ctx.add_obligation_with_clause(
             "ensures",
             &path.cond,
             formula,
             path.return_span.unwrap_or(ctx.function.span),
-            ctx.function.ensures_spans.get(index).copied(),
+            clause_span,
+            clause_module_path,
         );
     }
     Ok(())
@@ -3596,12 +3632,15 @@ fn eval_call(
     }
     for (index, requires) in callee.requires.iter().enumerate() {
         let formula = requires.subst(&nums, &bools).to_formula()?;
+        let clause_span = callee.requires_spans.get(index).copied();
+        let clause_module_path = clause_span.and_then(|_| callee.module_path.clone());
         ctx.add_obligation_with_clause(
             "call-requires",
             cond.as_slice(),
             formula,
             span,
-            callee.requires_spans.get(index).copied(),
+            clause_span,
+            clause_module_path,
         );
     }
     if callee.return_type == Type::Void {

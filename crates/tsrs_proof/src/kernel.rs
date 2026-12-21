@@ -394,6 +394,9 @@ pub enum KernelError {
     Overflow,
     NoProof(Formula),
     ProofTooDeep,
+    ProofTooLarge,
+    FormulaTooDeep,
+    FormulaTooLarge,
 }
 
 impl fmt::Display for KernelError {
@@ -435,12 +438,19 @@ impl fmt::Display for KernelError {
             KernelError::Overflow => write!(f, "arithmetic overflow while checking a proof"),
             KernelError::NoProof(formula) => write!(f, "no proof found for {formula:?}"),
             KernelError::ProofTooDeep => write!(f, "proof term exceeds the nesting limit"),
+            KernelError::ProofTooLarge => write!(f, "proof term exceeds the node limit"),
+            KernelError::FormulaTooDeep => write!(f, "formula exceeds the nesting limit"),
+            KernelError::FormulaTooLarge => write!(f, "formula exceeds the node limit"),
         }
     }
 }
 
 /// Check a proof term against a context and return the formula it proves.
 const MAX_PROOF_DEPTH: usize = 32;
+const MAX_PROOF_NODES: usize = 16_384;
+const MAX_FORMULA_DEPTH: usize = 64;
+const MAX_FORMULA_NODES: usize = 4096;
+const MAX_OMEGA_CERT_ENTRIES: usize = 4096;
 
 thread_local! {
     static PROOF_CHECK_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -456,11 +466,119 @@ pub fn check(ctx: &[Formula], proof: &Proof) -> Result<Formula, KernelError> {
         if current >= MAX_PROOF_DEPTH {
             return Err(KernelError::ProofTooDeep);
         }
+        if current == 0 {
+            validate_work_limits(ctx, proof)?;
+        }
         depth.set(current + 1);
         let result = check_body(ctx, proof);
         depth.set(current);
         result
     })
+}
+
+/// Validate a formula against the kernel's direct-API work limits without
+/// recursively walking it on the call stack.
+#[expect(
+    clippy::result_large_err,
+    reason = "the kernel error carries the rejected formula for diagnostics"
+)]
+pub fn validate_formula(formula: &Formula) -> Result<(), KernelError> {
+    let mut stack = vec![(formula, 1usize)];
+    let mut nodes = 0usize;
+    while let Some((formula, depth)) = stack.pop() {
+        if depth > MAX_FORMULA_DEPTH {
+            return Err(KernelError::FormulaTooDeep);
+        }
+        nodes = nodes.saturating_add(1);
+        match formula {
+            Formula::True | Formula::False | Formula::Atom(Atom::BoolVar(_)) => {}
+            Formula::Atom(
+                Atom::Eq(left, right) | Atom::Le(left, right) | Atom::Lt(left, right),
+            ) => {
+                nodes = nodes.saturating_add(left.coeffs.len()).saturating_add(right.coeffs.len());
+            }
+            Formula::And(left, right)
+            | Formula::Or(left, right)
+            | Formula::Implies(left, right) => {
+                stack.push((left, depth + 1));
+                stack.push((right, depth + 1));
+            }
+            Formula::Not(inner) => stack.push((inner, depth + 1)),
+        }
+        if nodes > MAX_FORMULA_NODES {
+            return Err(KernelError::FormulaTooLarge);
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::result_large_err,
+    reason = "the kernel error carries the rejected formula for diagnostics"
+)]
+fn validate_work_limits(ctx: &[Formula], proof: &Proof) -> Result<(), KernelError> {
+    for formula in ctx {
+        validate_formula(formula)?;
+    }
+    let mut stack = vec![proof];
+    let mut nodes = 0usize;
+    while let Some(proof) = stack.pop() {
+        nodes += 1;
+        if nodes > MAX_PROOF_NODES {
+            return Err(KernelError::ProofTooLarge);
+        }
+        match proof {
+            Proof::Assume(formula) => validate_formula(formula)?,
+            Proof::TrueIntro => {}
+            Proof::AndIntro(left, right)
+            | Proof::ImpliesElim(left, right)
+            | Proof::NotElim(left, right)
+            | Proof::Trans(left, right)
+            | Proof::EqFromLe(left, right) => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Proof::AndElimL(inner) | Proof::AndElimR(inner) | Proof::Sym(inner) => {
+                stack.push(inner);
+            }
+            Proof::OrElim(left, middle, right) => {
+                stack.push(left);
+                stack.push(middle);
+                stack.push(right);
+            }
+            Proof::OrIntroL(inner, formula)
+            | Proof::OrIntroR(formula, inner)
+            | Proof::ImpliesIntro(formula, inner)
+            | Proof::NotIntro(formula, inner)
+            | Proof::FalseElim(inner, formula) => {
+                validate_formula(formula)?;
+                stack.push(inner);
+            }
+            Proof::Refl(lin) => {
+                nodes = nodes.saturating_add(lin.coeffs.len());
+                if nodes > MAX_PROOF_NODES {
+                    return Err(KernelError::ProofTooLarge);
+                }
+            }
+            Proof::Omega { goal, cert } => {
+                validate_formula(goal)?;
+                if cert.len() > MAX_OMEGA_CERT_ENTRIES {
+                    return Err(KernelError::ProofTooLarge);
+                }
+            }
+            Proof::Cases { cond, when_true, when_false } => {
+                validate_formula(cond)?;
+                stack.push(when_true);
+                stack.push(when_false);
+            }
+            Proof::Cut { formula, proof_of_formula, proof_of_goal } => {
+                validate_formula(formula)?;
+                stack.push(proof_of_formula);
+                stack.push(proof_of_goal);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[expect(

@@ -7455,6 +7455,7 @@ fn strip_provenance(value: &mut serde_json::Value) {
             map.remove("module_path");
             map.remove("source_name");
             map.remove("source_hash");
+            map.remove("clause_module_path");
             for child in map.values_mut() {
                 strip_provenance(child);
             }
@@ -7579,4 +7580,86 @@ fn certificates_bind_module_provenance_and_replay_legacy_json() {
         replay_certificate(changed_lib_main, &changed_lib_program, Mode::Gradual, &certificate)
             .expect_err("changed trusted source hash must fail replay");
     assert!(error.contains("source hash of certificate"), "{error}");
+}
+
+#[test]
+fn call_requires_clause_owner_carries_callee_module_and_replays() {
+    let failing_files = [
+        ProjectFile {
+            path: "lib.ts".to_owned(),
+            source: "// @verified\n// @requires x > 0\n// @ensures result == x\nexport function check(x: number): number { return x; }\n".to_owned(),
+        },
+        ProjectFile {
+            path: "entry.ts".to_owned(),
+            source: "import { check } from \"./lib\";\n// @verified\n// @ensures result == 0\nexport function main(): number { return check(0); }\n".to_owned(),
+        },
+    ];
+    let report =
+        verify_project(&failing_files, "entry.ts", Mode::Gradual, &ProofCompilerOptions::default())
+            .expect("failing project should still produce a report");
+    let main = report.functions.iter().find(|function| function.name == "main").expect("main");
+    let call_requires = main
+        .obligations
+        .iter()
+        .find(|obligation| obligation.name == "call-requires")
+        .expect("call-requires obligation");
+    assert!(!call_requires.proved);
+    assert_eq!(call_requires.clause_module_path.as_deref(), Some("lib.ts"));
+    let clause_span = call_requires.clause_span.expect("clause span");
+    assert_eq!(clause_span.line, 2);
+    let report_text = format_report(&report);
+    assert!(report_text.contains("entry.ts:3:"), "{report_text}");
+    assert!(report_text.contains("clause at lib.ts:2:"), "{report_text}");
+    let diagnostics = proof_diagnostics(&report);
+    assert!(
+        diagnostics.iter().any(|diagnostic| diagnostic.message.contains("clause at lib.ts:2:")),
+        "{diagnostics:?}"
+    );
+
+    let verified_files = [
+        ProjectFile {
+            path: "lib.ts".to_owned(),
+            source: "// @verified\n// @requires x > 0\n// @ensures result == x\nexport function check(x: number): number { return x; }\n".to_owned(),
+        },
+        ProjectFile {
+            path: "entry.ts".to_owned(),
+            source: "import { check } from \"./lib\";\n// @verified\n// @ensures result == 1\nexport function main(): number { return check(1); }\n".to_owned(),
+        },
+    ];
+    let (program, project_report) = verify_project_with_program(
+        &verified_files,
+        "entry.ts",
+        Mode::Gradual,
+        &ProofCompilerOptions::default(),
+    )
+    .expect("verified project should compile");
+    assert!(!project_report.has_failures());
+    let verified_main =
+        program.functions.iter().find(|function| function.name == "main").expect("main");
+    let certificate = certificate_for_function(verified_main, &program, Mode::Gradual)
+        .expect("verified certificate");
+    let obligation = certificate
+        .obligations
+        .iter()
+        .find(|obligation| obligation.name == "call-requires")
+        .expect("certificate call-requires");
+    assert_eq!(obligation.clause_module_path.as_deref(), Some("lib.ts"));
+    replay_certificate(verified_main, &program, Mode::Gradual, &certificate)
+        .expect("certificate with clause owner should replay");
+
+    let legacy_json = strip_json_provenance(&certificate.to_json().expect("serialize certificate"));
+    let legacy = FunctionCertificate::from_json(&legacy_json).expect("legacy parse");
+    replay_certificate(verified_main, &program, Mode::Gradual, &legacy)
+        .expect("legacy certificate without clause owner should replay");
+
+    let mut tampered = certificate.clone();
+    let tampered_obligation = tampered
+        .obligations
+        .iter_mut()
+        .find(|obligation| obligation.name == "call-requires")
+        .expect("call-requires");
+    tampered_obligation.clause_module_path = Some("entry.ts".to_owned());
+    let error = replay_certificate(verified_main, &program, Mode::Gradual, &tampered)
+        .expect_err("wrong clause module owner must fail replay");
+    assert!(error.contains("clause module path"), "{error}");
 }
