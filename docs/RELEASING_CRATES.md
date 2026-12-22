@@ -1,5 +1,7 @@
 # Preparing and publishing releases
 
+> This document describes upstream releases. For tsrs-with-proof, see the [local registry guide](../npm/README.md).
+
 Releases use [`cargo-release-oxc` 0.0.44](https://github.com/oxc-project/cargo-release-oxc) with
 [`oxc_release.toml`](../oxc_release.toml). The 34 compiler, language-service and CLI crates are published to crates.io;
 benchmarks, test helpers, task crates and the WebAssembly crate are excluded.

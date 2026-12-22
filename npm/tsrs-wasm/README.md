@@ -12,25 +12,26 @@ shared Rust compiler code, compiled for `wasm32-wasip1`, and runs single-threade
 - **Real or in-memory files** in Node; **in-memory files** in browsers, so checking and emit can run entirely locally.
 - **Bundled TypeScript standard libraries**, with no platform-specific binary to install.
 
-The package version follows tsrs and identifies the TypeScript version it ports:
-`<tsrs-version>-ts<TypeScript-version>`. For the compiler's supported options and known gaps, see
-[compatibility](https://github.com/oxc-project/tsrs/blob/main/docs/COMPATIBILITY.md) and the WASM limits below.
+This fork does not publish WebAssembly packages to public npm. For the proof verifier, use the
+[native build](../../README.md#build-and-run). See [compatibility](../../docs/COMPATIBILITY.md) for WASM limits.
 
 ## Command line (Node 22+)
 
+After [building the module](../../notes/wasm-build.md), run from the repository root.
+
 ```sh
-pnpm dlx @tsrs/wasm -p .
-pnpm dlx @tsrs/wasm --version
+node npm/build.mjs --wasm npm/tsrs-wasm/tsrs.wasm --pack
 ```
 
-Or install it with `pnpm add -D @tsrs/wasm`, then run `pnpm exec tsrs-wasm -p .`.
+Install the generated tarball with `npm install -D ./path/to/package.tgz` in your project,
+then run `npm exec --offline -- tsrs-wasm -p .`.
 
 The command reads and writes the real file system, prints the compiler's output and exits with its status. A panic
 or trap (such as a stack overflow or running out of memory) exits with 5 and a message on stderr; ordinary compiler
 statuses are 0-4. Unsupported modes can also exit with 5.
 
 Since 0.20.0, `@tsrs/wasm` supports `--fast` and `TSRS_FAST=1`, with the same
-[diagnostic, counter and incremental-cache side effects](https://github.com/oxc-project/tsrs/blob/main/README.md#fast-mode)
+[diagnostic, counter and incremental-cache side effects](../../README.md#fast-mode)
 as native tsrs. WebAssembly remains single-threaded in both modes. The CLI inherits the shell environment;
 `--fast false` overrides the environment preset.
 
@@ -83,7 +84,7 @@ By default, the host fetches `tsrs.wasm` next to `browser.js`. Use `url` to poin
 `module` to reuse an already compiled module. Serving the asset as `application/wasm` enables streaming compilation.
 
 From a repository checkout, run `node npm/tsrs-wasm/examples/browser/serve.mjs` to try the
-[browser example](https://github.com/oxc-project/tsrs/tree/main/npm/tsrs-wasm/examples/browser).
+[browser example](./examples/browser).
 
 ## Runtime behavior
 
@@ -110,4 +111,4 @@ state, and linear memory never shrinks. Compiler state is not reused between cal
 
 Install the `wasm32-wasip1` Rust target and Binaryen's `wasm-opt`, then run `tools/wasm/build.sh` from the repository
 root. It writes `npm/tsrs-wasm/tsrs.wasm`; run it with `node npm/tsrs-wasm/bin/tsrs-wasm.js -p .`.
-See the [build notes](https://github.com/oxc-project/tsrs/blob/main/notes/wasm-build.md) for tool versions and build options.
+See the [build notes](../../notes/wasm-build.md) for tool versions and build options.

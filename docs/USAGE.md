@@ -1,17 +1,16 @@
 # Using tsrs
 
-Install 7.1.0-beta.tsrs3 in your project, then run it in place of `tsc`:
+Use the [source build](../README.md#build-and-run) or your own [Verdaccio packages](../npm/README.md).
+Below, `tsrs` means the local executable. Substitute its full path or use `pnpm exec tsrs` after a local install.
 
 ```sh
-pnpm add -D tsrs@7.1.0-beta.tsrs3
-pnpm exec tsrs -p path/to/project           # compile
-pnpm exec tsrs -p path/to/project --noEmit  # type check only
-pnpm exec tsrs -p path/to/project --fast    # opt into tsrs performance modes
-pnpm exec tsrs -p . --extendedDiagnostics   # counters and timings
-pnpm exec tsrs --version
+tsrs -p path/to/project           # compile
+tsrs -p path/to/project --noEmit  # type check only
+tsrs -p path/to/project --fast    # opt into tsrs performance modes
+tsrs -p . --extendedDiagnostics   # counters and timings
+tsrs --version
 ```
 
-You can also run it without installing it in the project: `pnpm dlx tsrs@7.1.0-beta.tsrs3 -p .`.
 Your existing `tsconfig.json` controls compilation. tsrs emits JavaScript and declarations according to those
 options by default, just like `tsc`; pass `--noEmit` when you only want type checking.
 
@@ -29,7 +28,7 @@ per watched file; tsrs raises its descriptor limit as far as the system allows a
 
 ## Performance options
 
-**7.1.0-beta.tsrs3** defaults to pinned TypeScript's four checkers, file assignment and checker history, with
+The compiler defaults to pinned TypeScript's four checkers, file assignment and checker history, with
 eager members. Internal optimizations that preserve compiler behavior, including control-flow memoization and
 parallel parsing, remain enabled in both modes.
 
@@ -99,9 +98,9 @@ The linter (`tsrs --lint` and `tsrs-lint`) enables the fast preset unless `TSRS_
 enabled. Individual feature environment overrides still apply.
 
 ```sh
-TSRS_FAST=1 pnpm exec tsrs -p .                 # enable the preset
-TSRS_FAST=1 pnpm exec tsrs -p . --fast false    # disable the environment preset
-pnpm exec tsrs -p . --fast --noLazyMembers     # fast preset without its lazy-member shortcuts
+TSRS_FAST=1 tsrs -p .                 # enable the preset
+TSRS_FAST=1 tsrs -p . --fast false    # disable the environment preset
+tsrs -p . --fast --noLazyMembers     # fast preset without its lazy-member shortcuts
 ```
 
 Individual feature flags and their environment overrides take precedence over the preset, regardless of where
@@ -140,9 +139,7 @@ The launcher installs the appropriate optional `@tsrs/<os>-<arch>[-<libc>]` depe
 See the [compatibility table](COMPATIBILITY.md#what-it-does-and-doesnt-do) for platform support and limitations.
 Set `TSRS_BINARY=/path/to/tsrs` to run a locally built binary through the same launcher.
 
-The package version starts with the TypeScript version it ports: `7.1.0-beta.tsrs3` is the third tsrs release
-following TypeScript `7.1.0-beta` ([versioning](RELEASING_CRATES.md#versioning)). For a source checkout, `Cargo.toml`
-records the exact TypeScript commit. Follow
+For this fork, `Cargo.toml` records the exact TypeScript commit. Follow
 [the reference compiler workflow](../CONTRIBUTING.md#reference-compiler) when reproducing bugs or checking fixes.
 
 ## Other ways to use tsrs
