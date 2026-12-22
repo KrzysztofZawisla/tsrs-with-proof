@@ -123,23 +123,35 @@ Fields may refer to other records, collections, or the record itself.
 There is no input graph size or depth bound. A nested dereference must be
 justified, for example by `isRecord(root.next)` or equality to a record
 parameter. Reads of missing fields return undefined. Named data properties
-support assignment and delete. Computed keys, property descriptors, prototype
-lookup, proxies and automatic reachability reasoning are outside this model.
+support assignment and delete. Use `@requires isDataKey(name)` for a
+symbol or a computed string key that cannot name an inherited Object property.
+Prototype lookup and automatic reachability reasoning are outside the model.
 
 A direct call to another `@collections` function in the same file checks its
-preconditions at the call site and evaluates its body with the caller's heap.
-The callee receives its own parameter bindings and entry snapshot for
-`old(...)`. On return, branch conditions select the updated cells, sizes,
-insertion order and return value. Use a statement, initializer, assignment
-or return for these calls. Arguments must be pure. Recursion, indirect calls,
-inlined while loops and call stacks beyond eight functions are rejected.
+preconditions at the call site. The callee receives its own parameter
+bindings and entry snapshot for `old(...)`. Use a statement, initializer,
+assignment or return for these calls. Arguments must be pure.
 
-Array `forEach` accepts a synchronous arrow with writes and an invariant.
-The invariant can use `cursor` for the mathematical index and
-`initialLength` for the length at entry. The checker considers both the
-skipped-hole path and a call with the live element, JS index and original
-array. Each step must preserve the invariant. Later reads observe mutations.
-The callback must fall through without an explicit return.
+[Recursive effects](../crates/tsrs_proof/tests/fixtures/inductive-effects.ts)
+use `@decreases`, for example `@decreases items.length`. Give each recursive
+function a nonnegative integer measure and describe the returned value and
+heap in `@ensures`. The checker proves strict descent between measured calls
+and checks every reachable measured body independently, including mutual
+recursion. A call replaces the mutable stores with fresh stores constrained
+by the postconditions. State explicitly which fields remain unchanged.
+This induction has no call depth bound. Parameters must keep their bindings.
+Unmeasured bodies are inlined up to eight functions. JavaScript stack
+exhaustion and other resource failures are outside the proof.
+
+[Live iteration](../crates/tsrs_proof/tests/fixtures/live-iteration.ts)
+uses `@invariant` on a synchronous `forEach` arrow or a `for...of` loop.
+The checker proves initialization and preservation for each continuing path.
+A callback return advances the iterator. Loops also support unlabelled
+`break` and `continue`. For arrays, use `cursor` for the mathematical index
+and `initialLength` for the length at entry. Array `forEach` snapshots
+the length and skips holes. Array `for...of` reads the current length
+and yields undefined for holes. Both observe writes through aliases,
+including changes to `length`.
 
 ```ts
 // @collections
@@ -156,8 +168,59 @@ For Map and Set, `before(m, a, b)` requires both keys to be present and
 the first to precede the second in insertion order. Updating an existing
 key preserves its position. Delete followed by insertion moves it to the
 end. A for-of body that immediately returns a pure expression uses the
-first live entry. Map iteration accepts `[key, value]`. General ordered
-folds and live mutations during Map/Set iteration require the finite model.
+first live entry. Map iteration accepts `[key, value]`. In a Map or Set
+invariant, `visited(k)` means the key is currently present at or before
+the iterator cursor. New entries can be visited later, even after a
+clear. Repeated reinsertion can prevent termination. The proof covers
+normal completion and does not guarantee termination. Nested mutating
+`for...of` and `forEach` traversals need an invariant on each loop.
+The innermost array traversal supplies `cursor` and `initialLength`.
+`visited` belongs to the current Map or Set traversal. Returning from a
+callback advances that callback's iterator, including from an inner
+`for...of`. All levels share the heap. Each inner induction forgets
+mutable state, so include facts needed by the outer proof in the inner
+invariant.
+
+[Symbolic Proxy examples](../crates/tsrs_proof/tests/fixtures/proxy-symbolic.ts)
+exercise all 13 trap names. A local `new Proxy(target, handler)` has its
+own identity. Aliases share the handler and the target's live heap.
+Use an inline object of synchronous methods or arrows. Record targets
+must be extensible plain objects with configurable, writable data fields.
+Use a function expression target for `apply` and `construct` only.
+Direct property operations, calls, construction and selected `Reflect`
+signatures execute the corresponding traps. Missing get, set, has and
+deleteProperty traps forward to ordinary records.
+
+The proof checks trap invariants, including unique string or symbol keys
+for `ownKeys`, object results for construction and truthful extensibility
+reports. Use dense argument arrays and complete configurable data
+descriptors. Accessors, mutable handlers, captured locals, actual prototype
+changes and non-extensible targets remain outside the model.
+
+[Revocation, symbols and re-entry](../crates/tsrs_proof/tests/fixtures/reentrant.ts)
+have executable examples and strict proofs.
+
+* `Proxy.revocable` supports a local handle or destructured proxy and
+  revoker, including renamed bindings. Revocation is idempotent and all
+  aliases observe it. Use `isRevoked(p)` in a specification. An operation
+  on a revoked proxy must be unreachable or handled by a direct
+  `try { ... } catch { ... }`. This catch models the revocation TypeError
+  at the caller, without a catch binding, nested handlers or finally.
+  Violating other trap invariants still fails the proof.
+* `symbol` parameters may alias. `Symbol()` and `Symbol(description)`
+  allocate distinct identities. `Symbol.for(key)` shares identity by
+  string key. Well-known symbols such as `Symbol.iterator` have their own
+  identities. Use `isSymbol(k)` or `isDataKey(k)` in contracts. Descriptions
+  and registry arguments must be strings. The model does not coerce objects.
+* An unannotated handler can re-enter once per active trap. The solver
+  must prove a further entry unreachable. For data-dependent recursion,
+  annotate a method `get(target, key, receiver)` with `@decreases`,
+  `@ensures` and any required `@requires`. The induction checks the body
+  on an arbitrary heap and key, checks descent at every recursive call,
+  and uses only the postconditions for the returned state. This requires
+  a stable parameter binding and the same nonrevocable proxy as receiver.
+  Calls to separate source functions inside measured traps are unsupported.
+  As with other recursive proofs, stack exhaustion is outside the model.
 
 ### Typed local data and finite specialization
 
@@ -192,8 +255,8 @@ receive the original target, string key and receiver, and can update state.
 Omitted traps forward to the target. Reflect.get and Reflect.set support
 plain records and forwarding to the corresponding receiver. A false set
 result, unsupported traps or more than 12 nested trap calls stop verification.
-Use native runtime checks for revocation, reflective enumeration and other
-traps.
+For revocation, reflective enumeration and additional traps, see the
+[symbolic subset](#shared-records-callbacks-and-calls) or use native runtime checks.
 
 The specialization step is trusted. The kernel checks the resulting tree
 under the declared parameter types. This assumes standard builtins and plain

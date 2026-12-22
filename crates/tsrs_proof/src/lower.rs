@@ -1658,7 +1658,7 @@ pub(super) fn lower_header(
                     arithmetic = crate::ir::Arithmetic::Collections;
                     verified = true;
                 }
-                AnnotationKind::Requires | AnnotationKind::Ensures => {}
+                AnnotationKind::Requires | AnnotationKind::Ensures | AnnotationKind::Decreases => {}
                 _ => return Err("unsupported annotation with @collections".to_owned()),
             }
             continue;
@@ -2842,7 +2842,19 @@ fn proof_body(
     let annotations = types.annotations(node);
     types.predicates = crate::contracts::Predicates::from_annotations(&annotations)?;
     if function.collection_query.is_some() {
-        for name in ["undefined", "NaN", "Infinity", "Map", "Set", "Array", "Object", "Number"] {
+        for name in [
+            "undefined",
+            "NaN",
+            "Infinity",
+            "Map",
+            "Set",
+            "Array",
+            "Object",
+            "Number",
+            "Symbol",
+            "Proxy",
+            "Reflect",
+        ] {
             if !builtin(name, types) {
                 return Err(format!("shadowed builtin {name}"));
             }

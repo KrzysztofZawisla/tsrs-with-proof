@@ -113,23 +113,23 @@ fn reserved(name: &str) -> bool {
 pub(super) fn key(n: P<Node>) -> Result<String> {
     field_key(id(n)?)
 }
-fn field_key(name: String) -> Result<String> {
-    if matches!(
-        name.as_str(),
-        "constructor"
-            | "prototype"
-            | "__proto__"
-            | "toString"
-            | "valueOf"
-            | "hasOwnProperty"
-            | "toLocaleString"
-            | "isPrototypeOf"
-            | "propertyIsEnumerable"
-            | "__defineGetter__"
-            | "__defineSetter__"
-            | "__lookupGetter__"
-            | "__lookupSetter__"
-    ) {
+pub(super) const PROTOTYPE_NAMES: &[&str] = &[
+    "constructor",
+    "prototype",
+    "__proto__",
+    "toString",
+    "valueOf",
+    "hasOwnProperty",
+    "toLocaleString",
+    "isPrototypeOf",
+    "propertyIsEnumerable",
+    "__defineGetter__",
+    "__defineSetter__",
+    "__lookupGetter__",
+    "__lookupSetter__",
+];
+pub(super) fn field_key(name: String) -> Result<String> {
+    if PROTOTYPE_NAMES.contains(&name.as_str()) {
         return Err("prototype operations are outside the finite model".to_owned());
     }
     Ok(name)

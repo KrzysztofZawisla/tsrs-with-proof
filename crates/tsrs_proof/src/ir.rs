@@ -789,7 +789,7 @@ pub struct Function {
     pub arithmetic: Arithmetic,
     /// Generated exclusively by the checked collection frontend. Never accept SMT from serialized IR.
     #[serde(skip)]
-    pub(crate) collection_query: Option<String>,
+    pub(crate) collection_query: Option<Vec<String>>,
     #[serde(default)]
     pub heap: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

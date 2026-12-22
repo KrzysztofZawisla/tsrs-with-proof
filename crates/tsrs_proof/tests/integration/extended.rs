@@ -524,3 +524,162 @@ fn effects_shared_graphs_and_calls() {
         "recursive",
     );
 }
+
+#[test]
+fn symbolic_proxy_invariants_and_native_results() {
+    let source = include_str!("../fixtures/proxy-symbolic.ts");
+    let js = tsrs_proof::compiler::emit_js("proxy-symbolic.ts", source).unwrap();
+    run_effects_js(
+        &js,
+        r"
+        const t = { touched: false };
+        for(const x of [NaN, -0, Infinity, 37]) {
+          if (!Object.is(traps(t,x), x) || !t.touched || 'value' in t) throw Error('get/set/has/delete');
+          t.touched = false;
+          if (!nested(t) || !t.touched) throw Error('nested traps');
+          if (!meta(t) || !Object.isExtensible(t)) throw Error('meta');
+          if (!descriptors(t,x) || !Object.is(t.value,x)) throw Error('descriptor');
+          if (!Object.is(callable(x),x)) throw Error('callable');
+        }
+        if (dynamicTrap(t,'item',t)!==t || t.item!==t) throw Error('identity');
+    ",
+    );
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    verified(source, 6);
+    for trap in [
+        "ownKeys(){return ['x','x'];}",
+        "isExtensible(){return false;}",
+        "preventExtensions(){return true;}",
+    ] {
+        let op = trap.split('(').next().unwrap();
+        let bad = format!(
+            "// @collections\n// @ensures result\nfunction bad():boolean{{ const p=new Proxy({{}},{{{trap}}}); Reflect.{op}(p); return true; }}"
+        );
+        rejected(&bad, "counterexample");
+    }
+}
+
+#[test]
+fn induction_checks_call_edges_and_rechecks_dependencies() {
+    let src = include_str!("../fixtures/inductive-effects.ts");
+    let js = tsrs_proof::compiler::emit_js("rec.ts", src).unwrap();
+    run_effects_js(
+        &js,
+        r"
+        for (const n of [0,1,13,256,1025]) {
+            const a=Array(n).fill(1), b=a.slice();
+            if(drainAlias(a,a)!==a || a.length || evenStep(b)!==b || b.length) throw Error('recursion');
+        }
+    ",
+    );
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    verified(src, 4);
+    let broken = src.replace("items.pop();", "").replace("a.pop();", "");
+    let report = verify_source("broken.ts", &broken, Mode::Strict).unwrap();
+    assert!(
+        report.functions.iter().all(|f| f.status == tsrs_proof::vc::FunctionStatus::Failed),
+        "{report:?}"
+    );
+    let bad = src.replace("return oddStep(items);", "return items;");
+    let report = verify_source("bad.ts", &bad, Mode::Strict).unwrap();
+    for name in ["evenStep", "oddStep"] {
+        assert!(
+            report
+                .functions
+                .iter()
+                .any(|f| f.name == name && f.status == tsrs_proof::vc::FunctionStatus::Failed),
+            "{report:?}"
+        );
+    }
+}
+
+#[test]
+fn live_iteration_with_mutations() {
+    let src = include_str!("../fixtures/live-iteration.ts");
+    let js = tsrs_proof::compiler::emit_js("live.ts", src).unwrap();
+    run_effects_js(
+        &js,
+        r"
+        const x={}, y={}, z={};
+        const s=new Set([x,z]), m=new Map([[x,z],[z,y]]);
+        replaceInPlace(s,x,y);
+        if([...s][0]!==z || [...s][1]!==y) throw Error('order');
+        const a=[x,,z]; appendOnce(a,y);
+        if(a.length!==4 || a[3]!==y)throw Error('break');
+        eraseSet(s); eraseMap(m); shrink(a);
+        if(s.size || m.size || a.length) throw Error('delete');
+    ",
+    );
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    verified(src, 5);
+    rejected(
+        "// @collections
+    // @ensures a.length === 0
+    function wrong(a:number[]):void {
+      // @invariant cursor === 0
+      for (const x of a) { break; }
+    }",
+        "counterexample",
+    );
+}
+
+#[test]
+fn reentrant_proxies_and_nested_iteration() {
+    let src = include_str!("../fixtures/reentrant.ts");
+    let js = tsrs_proof::compiler::emit_js("reentrant.ts", src).unwrap();
+    run_effects_js(
+        &js,
+        r"
+        const t = { touched: false };
+        for (const disable of [true,false]){
+          if(revocation(t,disable)!==disable || t.touched===disable) throw Error('revocation');
+        }
+        t.touched=false;
+        if(!reenter(t) || !t.touched) throw Error('cycle');
+        for(const n of [0,1,7,128]){
+          const box = { items: Array(n), done: false };
+          if(!drainTrap(box) || box.items.length) throw Error('induction');
+        }
+        const key=Symbol('id'), other=Symbol('id');
+        t[other]=42;
+        if(symbolicKeys(t,key,other,t)!==t || t[other]!==42 || !symbolIdentity('id',key)) throw Error('symbol');
+        const s=new Set([NaN,key,other,t]), a=[,t,key];
+        const m=new Map([[key,t],[t,other]]);
+        nestedMap(m);
+        t.touched=false;
+        if(!mutual(t) || !t.touched || m.size) throw Error('mutual and nested');
+        nestedArrays(a); nestedSet(s);
+        if(s.size || a.length) throw Error('nested');
+    ",
+    );
+    if std::env::var_os("TSRS_PROOF_Z3").is_some() {
+        verified(src, 9);
+    }
+}
+
+#[test]
+fn revoked_unsafe_cycles_and_invalid_symbol_lists() {
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    for body in [
+        "const {proxy,revoke}=Proxy.revocable({ x: true },{}); revoke(); return proxy.x;",
+        "const p=new Proxy({ x: true },{ get(t,k,r){ return Reflect.get(r,k); } }); return p.x;",
+        "const p=new Proxy({},{ ownKeys(){ const k=Symbol(); return [k,k]; } }); Reflect.ownKeys(p); return true;",
+        "const a: symbol=Symbol.for('a'); const b: symbol=Symbol.for('a'); return a!==b;",
+    ] {
+        rejected(
+            &format!("// @collections\n// @ensures result\nfunction bad():boolean{{ {body} }}"),
+            "counterexample",
+        );
+    }
+    let src = include_str!("../fixtures/reentrant.ts");
+    let drain = src.split("// @collections").find(|s| s.contains("function drainTrap(")).unwrap();
+    rejected(&format!("// @collections{}", drain.replace("t.items.pop();", "")), "counterexample");
+}

@@ -521,7 +521,12 @@ pub fn verify(function: &Function) -> FunctionReport {
             .collection_query
             .as_deref()
             .ok_or_else(|| "missing collection query".to_owned())
-            .and_then(solve)
+            .and_then(|queries| {
+                if queries.is_empty() {
+                    return Err("empty collection proof".to_owned());
+                }
+                queries.iter().try_for_each(|q| solve(q))
+            })
             .err()
     } else {
         query.run().err()

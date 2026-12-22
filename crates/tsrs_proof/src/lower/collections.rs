@@ -1,5 +1,6 @@
 //! SMT model for open inputs. All references address the same heap.
 //! Generated variables are independent of source identifiers.
+mod proxy;
 use super::{
     Annotation, AnnotationKind, ExternalModuleIndicatorOptions, Kind, Node, P, Path, ScriptKind,
     SourceFile, SourceFileParseOptions, Type, annotations_for_node, is_async_function,
@@ -15,7 +16,7 @@ const PRELUDE: &str = r"
 (set-option :produce-models false)
 (set-logic ALL)
 (define-sort F () (_ FloatingPoint 11 53))
-(declare-datatypes () ((V undef nil hole (num (fpv F)) (bit (bv Bool)) (txt (sv String)) (obj (addr Int)) (idx (iv Int)) (opaque (tag Int)))))
+(declare-datatypes () ((V undef nil hole (num (fpv F)) (bit (bv Bool)) (txt (sv String)) (sym (sid Int)) (registered (registry String)) (wellKnown (wellKnownId String)) (obj (addr Int)) (idx (iv Int)) (opaque (tag Int)))))
 (define-sort Cells () (Array V V))
 (define-sort Heap () (Array Int Cells))
 (define-sort Sizes () (Array Int Int))
@@ -27,6 +28,7 @@ const PRELUDE: &str = r"
 (declare-const h0 Heap)
 (declare-const s0 Sizes)
 (declare-fun kind (Int) Int)
+(define-fun symbolKey ((x V)) Bool (or ((_ is sym) x) ((_ is registered) x) ((_ is wellKnown) x)))
 (define-fun data ((x V)) Bool (not (or (= x hole) ((_ is idx) x))))
 (define-fun key ((x V)) V (ite (= x (num (_ -zero 11 53))) (num (_ +zero 11 53)) x))
 (define-fun eq ((x V) (y V)) Bool (and (= (key x) (key y)) (distinct x (num (_ NaN 11 53)))))
@@ -45,6 +47,11 @@ const PRELUDE: &str = r"
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ty {
+    Proxy,
+    Handle,
+    Revoker,
+    Callable,
+    Key,
     Array,
     Record,
     Map,
@@ -145,7 +152,22 @@ impl State {
     }
 }
 
+struct Iteration {
+    callback: bool,
+    receiver: Term,
+    last: Option<String>,
+    breaks: Vec<State>,
+    continues: Vec<State>,
+}
 struct Builder {
+    proxies: BTreeMap<String, proxy::Proxy>,
+    active_traps: Vec<P<Node>>,
+    trap_rank: Option<(String, String)>,
+    iterations: Vec<Iteration>,
+    handles: BTreeMap<String, (Term, Term)>,
+    revokers: BTreeMap<String, Term>,
+    symbols: Vec<String>,
+    revoked_errors: Option<Vec<State>>,
     file: P<SourceFile>,
     script: String,
     next: usize,
@@ -153,6 +175,8 @@ struct Builder {
     entry: State,
     post: Vec<P<Node>>,
     calls: Vec<String>,
+    rank: Option<String>,
+    pending: Vec<P<Node>>,
     exits: Vec<Vec<(State, Term)>>,
     spec: bool,
     fuel: usize,
@@ -179,7 +203,18 @@ fn formula(text: &str) -> Result<P<Node>> {
 fn check_binding(name: &str) -> Result<()> {
     if matches!(
         name,
-        "undefined" | "NaN" | "Infinity" | "result" | "Object" | "Number" | "Map" | "Set" | "Array"
+        "Symbol"
+            | "Proxy"
+            | "Reflect"
+            | "undefined"
+            | "NaN"
+            | "Infinity"
+            | "result"
+            | "Object"
+            | "Number"
+            | "Map"
+            | "Set"
+            | "Array"
     ) {
         return Err(format!("reserved collection binding {name}"));
     }
@@ -361,6 +396,26 @@ impl Builder {
             Kind::PropertyAccessExpression => {
                 let p = n.as_property_access_expression();
                 let name = ident(p.name())?;
+                if ident(p.expression()).as_deref() == Ok("Symbol")
+                    && matches!(
+                        name.as_str(),
+                        "iterator"
+                            | "asyncIterator"
+                            | "hasInstance"
+                            | "isConcatSpreadable"
+                            | "match"
+                            | "matchAll"
+                            | "replace"
+                            | "search"
+                            | "species"
+                            | "split"
+                            | "toPrimitive"
+                            | "toStringTag"
+                            | "unscopables"
+                    )
+                {
+                    return Ok(Term(Ty::Js, format!(r#"(wellKnown "{name}")"#)));
+                }
                 let op = if matches!(name.as_str(), "length" | "size") {
                     name.as_str()
                 } else {
@@ -368,6 +423,7 @@ impl Builder {
                 };
                 let x = self.receiver(st, p.expression(), op)?;
                 match (x.0, ident(p.name())?.as_str()) {
+                    (Ty::Handle, key) => self.handle_part(&x, key),
                     (Ty::Record, _) => Ok(Term(
                         Ty::Js,
                         format!("(readCell (select {} {}))", st.cells(&x), field(p.name())?),
@@ -382,6 +438,13 @@ impl Builder {
             Kind::ElementAccessExpression => {
                 let a = n.as_element_access_expression();
                 let x = self.receiver(st, a.expression(), "index")?;
+                if x.0 == Ty::Record {
+                    let k = self.property_key(st, a.argument_expression())?;
+                    return Ok(Term(
+                        Ty::Js,
+                        format!("(readCell (select {} {}))", st.cells(&x), k.1),
+                    ));
+                }
                 if x.0 != Ty::Array {
                     return Err("indexing requires an array".into());
                 }
@@ -431,13 +494,7 @@ impl Builder {
         }
     }
     fn binary(&mut self, st: &State, n: P<Node>) -> Result<Term> {
-        use Kind::{
-            AmpersandAmpersandToken as And, AsteriskToken as Mul, BarBarToken as Or,
-            EqualsEqualsEqualsToken as Eq, EqualsEqualsToken as LooseEq,
-            ExclamationEqualsEqualsToken as Ne, ExclamationEqualsToken as LooseNe,
-            GreaterThanEqualsToken as Ge, GreaterThanToken as Gt, LessThanEqualsToken as Le,
-            LessThanToken as Lt, MinusToken as Sub, PlusToken as Add, SlashToken as Div,
-        };
+        use Kind::{AmpersandAmpersandToken as And, BarBarToken as Or};
         let expr = n.as_binary_expression();
         let op = expr.operator_token().kind();
         let left = self.expr(st, expr.left())?;
@@ -451,13 +508,22 @@ impl Builder {
             return Ok(Term(Ty::Bool, format!("({join} {a} {b})")));
         }
         let right = self.expr(st, expr.right())?;
+        self.combine(st, op, &left, &right)
+    }
+    fn combine(&mut self, st: &State, op: Kind, left: &Term, right: &Term) -> Result<Term> {
+        use Kind::{
+            AsteriskToken as Mul, EqualsEqualsEqualsToken as Eq, EqualsEqualsToken as LooseEq,
+            ExclamationEqualsEqualsToken as Ne, ExclamationEqualsToken as LooseNe,
+            GreaterThanEqualsToken as Ge, GreaterThanToken as Gt, LessThanEqualsToken as Le,
+            LessThanToken as Lt, MinusToken as Sub, PlusToken as Add, SlashToken as Div,
+        };
         if left.0 == Ty::Bool && right.0 == Ty::Bool && matches!(op, Eq | Ne | LooseEq | LooseNe) {
             let oper = if matches!(op, Eq | LooseEq) { "=" } else { "distinct" };
             return Ok(Term(Ty::Bool, format!("({oper} {} {})", left.1, right.1)));
         }
         let integer = |t: &Term| matches!(t.0, Ty::Integer | Ty::Literal | Ty::Count);
-        if integer(&left)
-            && integer(&right)
+        if integer(left)
+            && integer(right)
             && (left.0 == Ty::Integer
                 || right.0 == Ty::Integer
                 || !matches!(op, Add | Sub | Mul | Div))
@@ -478,8 +544,8 @@ impl Builder {
             return Ok(Term(ty, format!("({oper} {} {})", left.1, right.1)));
         }
         if op == Kind::InKeyword && right.0 == Ty::Array {
-            let i = self.index(st, &left)?;
-            return Ok(Term(Ty::Bool, format!("(distinct {} hole)", st.slot(&right, &i))));
+            let i = self.index(st, left)?;
+            return Ok(Term(Ty::Bool, format!("(distinct {} hole)", st.slot(right, &i))));
         }
         let a = left.js()?;
         let b = right.js()?;
@@ -537,6 +603,24 @@ impl Builder {
                     before.path.clone_from(&st.path);
                     return self.expr(&before, *arg);
                 }
+                ("visited", [arg]) => {
+                    let key = self.expr(st, *arg)?.js()?;
+                    let it = self.iterations.last().ok_or("visited outside traversal")?;
+                    if it.receiver.0 == Ty::Array {
+                        return Err("use cursor for array iteration".into());
+                    }
+                    let seen = it.last.as_ref().map_or_else(
+                        || "false".into(),
+                        |pos| {
+                            format!(
+                                "(and (distinct {} hole) (<= {} {pos}))",
+                                st.slot(&it.receiver, &key),
+                                st.rank(&it.receiver, &key)
+                            )
+                        },
+                    );
+                    return Ok(Term(Ty::Bool, seen));
+                }
                 ("before", [obj, a, b]) => {
                     let r = self.expr(st, *obj)?;
                     if !matches!(r.0, Ty::Map | Ty::Set) {
@@ -576,6 +660,19 @@ impl Builder {
                         Ty::Bool,
                         format!("(and ((_ is obj) {value}) (= (kind (addr {value})) {k}))"),
                     ));
+                }
+                ("isSymbol", [arg]) => {
+                    return Ok(Term(
+                        Ty::Bool,
+                        format!("(symbolKey {})", self.expr(st, *arg)?.js()?),
+                    ));
+                }
+                ("isRevoked", [arg]) => {
+                    let p = self.expr(st, *arg)?;
+                    return self.revoked(st, &p);
+                }
+                ("isDataKey", [arg]) => {
+                    return Ok(Term(Ty::Bool, Self::data_key(&self.expr(st, *arg)?.js()?)));
                 }
                 ("isIndex", [arg]) => {
                     let x = self.expr(st, *arg)?.js()?;
@@ -622,6 +719,7 @@ impl Builder {
         let method = ident(p.name())?;
         if p.expression().kind() == Kind::Identifier {
             match (ident(p.expression())?.as_str(), method.as_str(), args) {
+                ("Symbol", "for", [_]) => return self.symbol_new(st, args, true),
                 ("Object", "is", [a, b]) => {
                     let x = self.expr(st, *a)?.js()?;
                     let y = self.expr(st, *b)?.js()?;
@@ -758,93 +856,186 @@ impl Builder {
             }
         }
     }
-    // forEach snapshots length once but performs HasProperty and Get
-    // against the current array at each visited index.
-    fn for_each(&mut self, mut st: State, call: P<Node>, inv: &[P<Node>]) -> Result<Vec<State>> {
+    // Induction over the native iterator cursor. Collection entries are
+    // selected in their current order, never copied into a snapshot.
+    fn traverse(&mut self, mut st: State, n: P<Node>, inv: &[P<Node>]) -> Result<Vec<State>> {
         if !self.exits.is_empty() || inv.is_empty() {
-            return Err("symbolic forEach requires @invariant outside inlined calls".into());
+            return Err("symbolic traversal needs @invariant outside inlined calls".into());
         }
-        let c = call.as_call_expression();
-        let method = c.expression().as_property_access_expression();
-        let r = self.receiver(&st, method.expression(), "index")?;
-        let [arrow] = c.arguments().nodes() else {
-            return Err("expected one forEach callback".into());
+        let callback = n.kind() == Kind::CallExpression;
+        let (r, body, names) = if callback {
+            let c = n.as_call_expression();
+            let method = c.expression().as_property_access_expression();
+            let r = self.expr(&st, method.expression())?;
+            let [arrow] = c.arguments().nodes() else {
+                return Err("expected one forEach callback".into());
+            };
+            if arrow.kind() != Kind::ArrowFunction
+                || arrow.modifiers().is_some()
+                || c.question_dot_token().is_some()
+                || method.question_dot_token().is_some()
+            {
+                return Err("expected synchronous forEach".into());
+            }
+            let mut names = Vec::new();
+            for p in arrow.parameters() {
+                let p = p.as_parameter_declaration();
+                if p.initializer().is_some() || p.dot_dot_dot_token().is_some() {
+                    return Err("unsupported callback binding".into());
+                }
+                names.push(ident(p.name())?);
+            }
+            (r, arrow.body().ok_or("missing callback body")?, names)
+        } else {
+            let w = n.as_for_in_or_of_statement();
+            let init = w.initializer();
+            if w.await_modifier().is_some()
+                || init.kind() != Kind::VariableDeclarationList
+                || !init.flags().intersects(tsrs_ast::NodeFlags::Let | tsrs_ast::NodeFlags::Const)
+            {
+                return Err("expected local for-of binding".into());
+            }
+            let [decl] = init.as_variable_declaration_list().declarations().nodes() else {
+                return Err("expected single for-of binding".into());
+            };
+            let binding = decl.as_variable_declaration().name();
+            let r = self.expr(&st, w.expression())?;
+            let names = if r.0 == Ty::Map {
+                super::array_binding_names(binding)?
+            } else {
+                vec![ident(binding)?]
+            };
+            (r, w.statement(), names)
         };
-        if r.0 != Ty::Array
-            || arrow.kind() != Kind::ArrowFunction
-            || arrow.modifiers().is_some()
-            || c.question_dot_token().is_some()
-            || method.question_dot_token().is_some()
-        {
-            return Err("expected synchronous array forEach".into());
+        let array = r.0 == Ty::Array;
+        if !matches!(r.0, Ty::Map | Ty::Set | Ty::Array) {
+            return Err("expected array, Map or Set".into());
         }
-        let body = arrow.body().ok_or("missing callback body")?;
-        if contains_return(body) {
-            return Err("early returns in symbolic forEach are unsupported".into());
+        let original = st.env.clone();
+        let nested_array = array && self.iterations.iter().any(|it| it.receiver.0 == Ty::Array);
+        if nested_array {
+            st.env.remove("cursor");
+            st.env.remove("initialLength");
         }
         let length = st.size(&r);
-        if st.env.insert("cursor".into(), Term(Ty::Integer, "0".into())).is_some()
-            || st.env.insert("initialLength".into(), Term(Ty::Integer, length.clone())).is_some()
+        if array
+            && (st.env.insert("cursor".into(), Term(Ty::Integer, "0".into())).is_some()
+                || st
+                    .env
+                    .insert("initialLength".into(), Term(Ty::Integer, length.clone()))
+                    .is_some())
         {
-            return Err("reserved forEach invariant names".into());
+            return Err("reserved traversal names".into());
         }
+        self.iterations.push(Iteration {
+            callback,
+            receiver: r.clone(),
+            last: None,
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        });
         self.invariants(&mut st, inv, false)?;
         self.havoc(&mut st, body);
         let i = self.arbitrary("Int");
-        st.env.insert("cursor".into(), Term(Ty::Integer, i.clone()));
-        st.path = self.define("Bool", &format!("(and {} (<= 0 {i}) (<= {i} {length}))", st.path));
-        self.invariants(&mut st, inv, true)?;
-        let slot = st.slot(&r, &i);
-        let mut active = st.clone();
-        let mut skipped = st.clone();
-        active.path = self
-            .define("Bool", &format!("(and {} (< {i} {length}) (distinct {slot} hole))", st.path));
-        skipped.path =
-            self.define("Bool", &format!("(and {} (< {i} {length}) (= {slot} hole))", st.path));
-        let values = [Term(Ty::Js, slot), Term(Ty::Count, i.clone()), r];
-        let mut bound = Vec::new();
-        for (index, param) in arrow.parameters().iter().enumerate() {
-            let p = param.as_parameter_declaration();
-            let id = ident(p.name())?;
-            check_binding(&id)?;
-            if p.initializer().is_some()
-                || p.dot_dot_dot_token().is_some()
-                || active
-                    .env
-                    .insert(
-                        id.clone(),
-                        values.get(index).ok_or("too many callback parameters")?.clone(),
-                    )
-                    .is_some()
-            {
-                return Err("invalid or shadowed forEach parameter".into());
-            }
-            bound.push(id);
-        }
-        let mut paths = if body.kind() == Kind::Block {
-            self.block(active, body)?
+        if array {
+            st.env.insert("cursor".into(), Term(Ty::Integer, i.clone()));
+            let max = if callback { length.as_str() } else { "4294967295" };
+            st.path = self.define("Bool", &format!("(and {} (<= 0 {i}) (<= {i} {max}))", st.path));
         } else {
-            self.effect(&mut active, body)?;
-            vec![active]
-        };
-        paths.push(skipped);
-        for mut tail in paths {
-            for id in &bound {
-                tail.env.remove(id);
+            self.iterations.last_mut().unwrap().last = Some(i.clone());
+        }
+        self.invariants(&mut st, inv, true)?;
+        let mut active = st.clone();
+        let mut tails = Vec::new();
+        let (values, done, next) = if array {
+            let limit = if callback { length } else { st.size(&r) };
+            let slot = st.slot(&r, &i);
+            active.path = self.define("Bool", &format!("(and {} (< {i} {limit}))", st.path));
+            if callback {
+                let mut skipped = active.clone();
+                skipped.path =
+                    self.define("Bool", &format!("(and {} (= {slot} hole))", active.path));
+                tails.push(skipped);
+                active.path =
+                    self.define("Bool", &format!("(and {} (distinct {slot} hole))", active.path));
             }
-            tail.env.insert("cursor".into(), Term(Ty::Integer, format!("(+ {i} 1)")));
+            (
+                vec![Term(Ty::Js, format!("(readCell {slot})")), Term(Ty::Count, i.clone()), r],
+                format!("(>= {i} {limit})"),
+                format!("(+ {i} 1)"),
+            )
+        } else {
+            let key = self.arbitrary("V");
+            let other = self.fresh();
+            let slot = st.slot(&r, &key);
+            let rank = st.rank(&r, &key);
+            let alternative = st.rank(&r, &other);
+            let remaining = format!(
+                "(and (data {other}) (distinct {} hole) (> {alternative} {i}))",
+                st.slot(&r, &other)
+            );
+            let earliest = format!(
+                "(forall (({other} V)) (=> (and {remaining} (distinct (key {key}) (key {other}))) (< {rank} {alternative})))"
+            );
+            active.path = self.define(
+                "Bool",
+                &format!(
+                    "(and {} (data {key}) (distinct {slot} hole) (> {rank} {i}) {earliest})",
+                    st.path
+                ),
+            );
+            let k = Term(Ty::Js, format!("(key {key})"));
+            let v = if r.0 == Ty::Map { Term(Ty::Js, slot) } else { k.clone() };
+            let args = if callback { vec![v, k, r] } else { vec![k, v] };
+            (args, format!("(forall (({other} V)) (not {remaining}))"), rank)
+        };
+        if names.len() > values.len() {
+            return Err("too many iteration bindings".into());
+        }
+        for (name, value) in names.into_iter().zip(values) {
+            check_binding(&name)?;
+            if active.env.insert(name, value).is_some() {
+                return Err("shadowed iteration binding".into());
+            }
+        }
+        if callback && body.kind() != Kind::Block {
+            self.effect(&mut active, body)?;
+            tails.push(active);
+        } else {
+            tails.extend(self.statement(active, body)?);
+        }
+        let frame = self.iterations.last_mut().unwrap();
+        frame.last = Some(next.clone());
+        tails.append(&mut frame.continues);
+        for mut tail in tails {
+            // A nested induction can rebase all live keys. The outer
+            // selected rank is nonpositive and unconstrained in spacing,
+            // so any finite insertion history fits around that cursor.
+            tail.env.retain(|id, _| st.env.contains_key(id));
+            if array {
+                tail.env.insert("initialLength".into(), st.env["initialLength"].clone());
+                tail.env.insert("cursor".into(), Term(Ty::Integer, next.clone()));
+            }
             self.invariants(&mut tail, inv, false)?;
         }
-        st.path = self.define("Bool", &format!("(and {} (= {i} {length}))", st.path));
-        st.env.remove("cursor");
-        st.env.remove("initialLength");
-        Ok(vec![st])
+        let mut paths = self.iterations.pop().unwrap().breaks;
+        st.path = self.define("Bool", &format!("(and {} {done})", st.path));
+        paths.push(st);
+        for tail in &mut paths {
+            tail.env.retain(|id, _| original.contains_key(id));
+            if nested_array {
+                for n in ["cursor", "initialLength"] {
+                    tail.env.insert(n.into(), original[n].clone());
+                }
+            }
+        }
+        Ok(paths)
     }
     // Prove initialisation and preservation from an arbitrary loop head.
     // Replace both stores together so potentially aliased bindings cannot
     // retain stale cells. Only stable references keep their collection kind.
     fn induction(&mut self, mut st: State, n: P<Node>, inv: &[P<Node>]) -> Result<Vec<State>> {
-        if !self.exits.is_empty() {
+        if !self.exits.is_empty() || !self.iterations.is_empty() {
             return Err("inlined loops require an effect summary".into());
         }
         if inv.is_empty() {
@@ -966,6 +1157,10 @@ impl Builder {
         let id = self.arbitrary("Int");
         let v = Term(ty, format!("(obj {id})"));
         let kind = match ty {
+            Ty::Proxy => 5,
+            Ty::Callable => 6,
+            Ty::Handle => 7,
+            Ty::Revoker => 8,
             Ty::Array => 1,
             Ty::Map => 2,
             Ty::Record => 4,
@@ -973,7 +1168,18 @@ impl Builder {
         };
         self.assume(&format!("(= (kind {id}) {kind})"));
         for x in st.env.values().chain(self.entry.env.values()) {
-            if matches!(x.0, Ty::Map | Ty::Set | Ty::Js | Ty::Array | Ty::Record) {
+            if matches!(
+                x.0,
+                Ty::Handle
+                    | Ty::Revoker
+                    | Ty::Proxy
+                    | Ty::Callable
+                    | Ty::Map
+                    | Ty::Set
+                    | Ty::Js
+                    | Ty::Array
+                    | Ty::Record
+            ) {
                 let _ = writeln!(self.script, "(assert (distinct {} {}))", v.1, x.1);
             }
         }
@@ -993,6 +1199,17 @@ impl Builder {
     ) -> Result<Term> {
         let p = target.as_element_access_expression();
         let r = self.receiver(st, p.expression(), "index")?;
+        if r.0 == Ty::Record {
+            let k = self.property_key(st, p.argument_expression())?;
+            let (v, out) = if let Some(rhs) = value {
+                let x = self.effect(st, rhs)?;
+                (x.js()?, x)
+            } else {
+                ("hole".into(), Term(Ty::Bool, "true".into()))
+            };
+            self.update(st, &r, &format!("(store {} {} {v})", st.cells(&r), k.1), &st.size(&r));
+            return Ok(out);
+        }
         if r.0 != Ty::Array {
             return Err("indexed writes require an array".into());
         }
@@ -1023,6 +1240,29 @@ impl Builder {
         rhs: Option<P<Node>>,
     ) -> Result<Term> {
         let p = target.as_property_access_expression();
+        if ident(p.name())? == "length" {
+            let r = self.expr(st, p.expression())?;
+            if r.0 == Ty::Array {
+                let v = self.expr(st, rhs.ok_or("array length is not configurable")?)?;
+                let size = match v.0 {
+                    Ty::Count | Ty::Literal => v.1.clone(),
+                    _ => {
+                        let x = v.js()?;
+                        self.check(st, &format!("(or (legal {x}) (eq {x} (number 4294967295)))"));
+                        format!("(index {x})")
+                    }
+                };
+                self.check(st, &format!("(and (<= 0 {size}) (<= {size} 4294967295))"));
+                let k = self.fresh();
+                let cells = format!(
+                    "(lambda (({k} V)) (ite (and ((_ is idx) {k}) (< (iv {k}) {}) (< (iv {k}) {size})) (select {} {k}) hole))",
+                    st.size(&r),
+                    st.cells(&r)
+                );
+                self.update(st, &r, &cells, &size);
+                return Ok(v);
+            }
+        }
         let receiver = self.receiver(st, p.expression(), "field")?;
         if receiver.0 != Ty::Record {
             return Err("expected plain record write".into());
@@ -1059,16 +1299,117 @@ impl Builder {
         }
         Ok(self.allocate(st, Ty::Record, &cells, "0"))
     }
+    fn measure(&mut self, st: &State, text: &str) -> Result<String> {
+        let rank = self.expr(st, formula(text)?)?;
+        if !matches!(rank.0, Ty::Count | Ty::Integer | Ty::Literal) {
+            return Err("@decreases requires an integer, array length or asIndex(n)".into());
+        }
+        self.check(st, &format!("(<= 0 {})", rank.1));
+        Ok(rank.1)
+    }
+    // A recursive call may change every reachable object. No frame fact
+    // survives by default, even for an alias absent from the argument list.
+    fn summary(
+        &mut self,
+        caller: &mut State,
+        mut local: State,
+        node: P<Node>,
+        anns: &[Annotation],
+        rank: &str,
+    ) -> Result<Term> {
+        let f = node.as_function_declaration();
+        for p in f.parameters().ok_or("missing parameters")?.nodes() {
+            let param = p.as_parameter_declaration();
+            let id = ident(param.name())?;
+            let n = skip_type_parentheses(param.type_().ok_or("missing type")?);
+            let ty = self.param_type(n)?;
+            let value = local.env[&id].js()?;
+            let tag = match n.kind() {
+                Kind::NumberKeyword => Some("num"),
+                Kind::BooleanKeyword => Some("bit"),
+                Kind::ObjectKeyword => Some("obj"),
+                Kind::StringKeyword => Some("txt"),
+                Kind::SymbolKeyword => Some("symbol"),
+                _ => None,
+            };
+            if let Some(tag) = tag {
+                if tag == "symbol" {
+                    self.check(&local, &format!("(symbolKey {value})"));
+                } else {
+                    self.check(&local, &format!("((_ is {tag}) {value})"));
+                }
+            }
+            if ty != Ty::Js {
+                let k = match ty {
+                    Ty::Record => 4,
+                    Ty::Array => 1,
+                    Ty::Map => 2,
+                    _ => 3,
+                };
+                self.check(
+                    &local,
+                    &format!("(and ((_ is obj) {value}) (= (kind (addr {value})) {k}))"),
+                );
+            }
+            // Interpret the contract in exactly the formal parameter types.
+            local.env.insert(id, Term(ty, value));
+        }
+        let outer = std::mem::replace(&mut self.entry, local.clone());
+        self.spec = true;
+        for a in anns.iter().filter(|a| a.kind == AnnotationKind::Requires) {
+            let goal = self.cond(&local, formula(&a.text)?)?;
+            self.check(&local, &goal);
+            local.path = self.define("Bool", &format!("(and {} {goal})", local.path));
+        }
+        let next = self.measure(&local, rank)?;
+        if let Some(previous) = &self.rank {
+            self.check(&local, &format!("(< {next} {previous})"));
+        }
+        self.pending.push(node);
+        self.apply_summary(caller, local, anns, outer)
+    }
+    fn apply_summary(
+        &mut self,
+        caller: &mut State,
+        mut local: State,
+        anns: &[Annotation],
+        outer: State,
+    ) -> Result<Term> {
+        local.heap = self.arbitrary("Heap");
+        local.sizes = self.arbitrary("Sizes");
+        local.order = "unstamped".into();
+        local.base_order = self.arbitrary("Order");
+        let value = Term(Ty::Js, self.arbitrary("V"));
+        local.path = self.define("Bool", &format!("(and {} (data {}))", local.path, value.1));
+        local.env.insert("result".into(), value.clone());
+        for a in anns.iter().filter(|a| a.kind == AnnotationKind::Ensures) {
+            let start = self.failures.len();
+            let post = self.cond(&local, formula(&a.text)?)?;
+            // Definedness of the postcondition is proved in the callee's
+            // separate obligation, so include it in the return relation.
+            for bad in self.failures.split_off(start) {
+                local.path = self.define("Bool", &format!("(and {} (not {bad}))", local.path));
+            }
+            local.path = self.define("Bool", &format!("(and {} {post})", local.path));
+        }
+        self.entry = outer;
+        self.spec = false;
+        caller.path = local.path;
+        caller.heap = local.heap;
+        caller.sizes = local.sizes;
+        caller.order = local.order;
+        caller.base_order = local.base_order;
+        Ok(value)
+    }
     // Inline source bodies. A callee has fresh lexical bindings and its own
     // old(...) snapshot, but shares both stores with the caller.
     fn inline(&mut self, caller: &mut State, n: P<Node>) -> Result<Term> {
+        if self.trap_rank.is_some() {
+            return Err("measured trap cannot inline another function".into());
+        }
         let c = n.as_call_expression();
         let name = ident(c.expression())?;
-        if caller.env.contains_key(&name)
-            || c.question_dot_token().is_some()
-            || self.calls.len() >= 8
-            || self.calls.contains(&name)
-        {
+        if caller.env.contains_key(&name) || c.question_dot_token().is_some() {
             return Err(format!("recursive, optional or shadowed collection call {name}"));
         }
         let node = *self
@@ -1086,6 +1427,9 @@ impl Builder {
             return Err("callee must use @collections".into());
         }
         let f = node.as_function_declaration();
+        if is_async_function(node) || f.asterisk_token().is_some() {
+            return Err("expected synchronous collection function".into());
+        }
         let params = f.parameters().ok_or("missing parameters")?.nodes();
         let args = c.arguments().nodes();
         if args.len() != params.len() {
@@ -1094,8 +1438,19 @@ impl Builder {
         let mut local = caller.clone();
         local.env.clear();
         for (param, &arg) in params.iter().zip(args) {
-            let id = ident(param.as_parameter_declaration().name())?;
+            let p = param.as_parameter_declaration();
+            if p.initializer().is_some() || p.dot_dot_dot_token().is_some() {
+                return Err("default and rest collection arguments are unsupported".into());
+            }
+            let id = ident(p.name())?;
+            check_binding(&id)?;
             local.env.insert(id, self.expr(caller, arg)?);
+        }
+        if let Some(a) = anns.iter().find(|a| a.kind == AnnotationKind::Decreases) {
+            return self.summary(caller, local, node, &anns, &a.text);
+        }
+        if self.calls.contains(&name) || self.calls.len() >= 8 {
+            return Err("recursive or deep call requires @decreases".into());
         }
         let outer = std::mem::replace(&mut self.entry, local.clone());
         let post = std::mem::take(&mut self.post);
@@ -1117,15 +1472,26 @@ impl Builder {
         for exit in self.block(local, f.body().ok_or("callee has no body")?)? {
             self.finish(exit, Term(Ty::Js, "undef".into()))?;
         }
-        let mut exits = self.exits.pop().ok_or("missing return frame")?;
+        let exits = self.exits.pop().ok_or("missing return frame")?;
         self.calls.pop();
         self.entry = outer;
         self.post = post;
+        self.join(caller, exits)
+    }
+    fn join(&mut self, caller: &mut State, mut exits: Vec<(State, Term)>) -> Result<Term> {
+        let guards = exits.iter().map(|(st, _)| st.path.as_str()).collect::<Vec<_>>().join(" ");
+        caller.path = self.define("Bool", &format!("(or {guards})"));
         let (mut joined, mut value) = exits.pop().ok_or("no normal collection return")?;
         for (st, v) in exits {
             let guard = st.path;
             joined.heap =
                 self.define("Heap", &format!("(ite {guard} {} {})", st.heap, joined.heap));
+            if st.base_order != joined.base_order {
+                joined.base_order = self.define(
+                    "Order",
+                    &format!("(ite {guard} {} {})", st.base_order, joined.base_order),
+                );
+            }
             joined.order =
                 self.define("Order", &format!("(ite {guard} {} {})", st.order, joined.order));
             joined.sizes =
@@ -1142,9 +1508,26 @@ impl Builder {
         caller.heap = joined.heap;
         caller.sizes = joined.sizes;
         caller.order = joined.order;
+        caller.base_order = joined.base_order;
         Ok(value)
     }
     fn effect(&mut self, st: &mut State, n: P<Node>) -> Result<Term> {
+        if let Some(result) = self.proxy_effect(st, n)? {
+            return Ok(result);
+        }
+        if n.kind() == Kind::ParenthesizedExpression {
+            return self.effect(st, n.as_parenthesized_expression().expression());
+        }
+        if n.kind() == Kind::BinaryExpression {
+            let b = n.as_binary_expression();
+            let op = b.operator_token().kind();
+            if !matches!(op, Kind::EqualsToken | Kind::AmpersandAmpersandToken | Kind::BarBarToken)
+            {
+                let a = self.effect(st, b.left())?;
+                let b = self.effect(st, b.right())?;
+                return self.combine(st, op, &a, &b);
+            }
+        }
         if n.kind() == Kind::CallExpression
             && n.as_call_expression().expression().kind() == Kind::Identifier
         {
@@ -1316,7 +1699,8 @@ impl Builder {
         let mut inv = Vec::new();
         for ann in annotations_for_node(self.file, n) {
             if ann.kind == AnnotationKind::Invariant
-                && (n.kind() == Kind::WhileStatement || for_each.is_some())
+                && (matches!(n.kind(), Kind::WhileStatement | Kind::ForOfStatement)
+                    || for_each.is_some())
             {
                 inv.push(formula(&ann.text)?);
                 continue;
@@ -1330,10 +1714,31 @@ impl Builder {
             self.spec = false;
         }
         if let Some(call) = for_each {
-            return self.for_each(st, call, &inv);
+            return self.traverse(st, call, &inv);
         }
         match n.kind() {
+            Kind::ForOfStatement if !inv.is_empty() => return self.traverse(st, n, &inv),
+            Kind::BreakStatement | Kind::ContinueStatement => {
+                let it = self.iterations.last_mut().ok_or("expected traversal")?;
+                if it.callback || !self.exits.is_empty() {
+                    return Err("unexpected loop transfer".into());
+                }
+                if n.kind() == Kind::BreakStatement && n.as_break_statement().label().is_none() {
+                    it.breaks.push(st);
+                } else if n.kind() == Kind::ContinueStatement
+                    && n.as_continue_statement().label().is_none()
+                {
+                    it.continues.push(st);
+                } else {
+                    return Err("unexpected label".into());
+                }
+                return Ok(Vec::new());
+            }
+            Kind::ForOfStatement if !self.iterations.is_empty() => {
+                return Err("nested symbolic traversal".into());
+            }
             Kind::ForOfStatement => return self.search(st, n),
+            Kind::TryStatement => return self.catch_revoked(st, n),
             Kind::WhileStatement => return self.induction(st, n, &inv),
             Kind::Block => return self.block(st, n),
             Kind::VariableStatement => {
@@ -1343,6 +1748,14 @@ impl Builder {
                 }
                 for d in list.as_variable_declaration_list().declarations().nodes() {
                     let decl = d.as_variable_declaration();
+                    if decl.name().kind() == Kind::ObjectBindingPattern {
+                        let value = self.effect(
+                            &mut st,
+                            decl.initializer().ok_or("missing revocable initializer")?,
+                        )?;
+                        self.bind_handle(&mut st, decl.name(), &value)?;
+                        continue;
+                    }
                     let name = ident(decl.name())?;
                     check_binding(&name)?;
                     let value =
@@ -1357,7 +1770,8 @@ impl Builder {
             }
             Kind::IfStatement => {
                 let branch = n.as_if_statement();
-                let guard = self.cond(&st, branch.expression())?;
+                let test = self.effect(&mut st, branch.expression())?;
+                let guard = self.boolean(&st, &test)?;
                 let mut yes = st.clone();
                 yes.path = self.define("Bool", &format!("(and {} {guard})", st.path));
                 st.path = self.define("Bool", &format!("(and {} (not {guard}))", st.path));
@@ -1375,6 +1789,12 @@ impl Builder {
                 } else {
                     Term(Ty::Js, "undef".into())
                 };
+                if self.exits.is_empty()
+                    && let Some(it) = self.iterations.iter_mut().rev().find(|it| it.callback)
+                {
+                    it.continues.push(st);
+                    return Ok(Vec::new());
+                }
                 self.finish(st, value)?;
                 return Ok(Vec::new());
             }
@@ -1395,14 +1815,7 @@ impl Builder {
         self.spec = false;
         Ok(())
     }
-    fn param(&mut self, n: P<Node>) -> Result<()> {
-        let p = n.as_parameter_declaration();
-        let name = ident(p.name())?;
-        check_binding(&name)?;
-        if p.initializer().is_some() {
-            return Err("default collection arguments are unsupported".into());
-        }
-        let node = skip_type_parentheses(p.type_().ok_or("missing type")?);
+    fn param_type(&self, node: P<Node>) -> Result<Ty> {
         let mut ty = shape(node);
         if ty == Ty::Js && node.kind() == Kind::TypeReference {
             let name = ident(node.as_type_reference_node().type_name())?;
@@ -1413,6 +1826,17 @@ impl Builder {
                 ty = Ty::Record;
             }
         }
+        Ok(ty)
+    }
+    fn param(&mut self, n: P<Node>) -> Result<()> {
+        let p = n.as_parameter_declaration();
+        let name = ident(p.name())?;
+        check_binding(&name)?;
+        if p.initializer().is_some() || p.dot_dot_dot_token().is_some() {
+            return Err("default and rest collection arguments are unsupported".into());
+        }
+        let node = skip_type_parentheses(p.type_().ok_or("missing type")?);
+        let ty = self.param_type(node)?;
         let sym = self.fresh();
         let _ = writeln!(self.script, "(declare-const {sym} V)");
         self.assume(&format!("(data {sym})"));
@@ -1421,11 +1845,16 @@ impl Builder {
                 Kind::ObjectKeyword => Some("obj"),
                 Kind::NumberKeyword => Some("num"),
                 Kind::StringKeyword => Some("txt"),
+                Kind::SymbolKeyword => Some("symbol"),
                 Kind::BooleanKeyword => Some("bit"),
                 _ => None,
             };
             if let Some(t) = tag {
-                self.assume(&format!("((_ is {t}) {sym})"));
+                if t == "symbol" {
+                    self.assume(&format!("(symbolKey {sym})"));
+                } else {
+                    self.assume(&format!("((_ is {t}) {sym})"));
+                }
             }
         } else {
             let k = match ty {
@@ -1461,9 +1890,6 @@ fn single(file: P<SourceFile>, n: P<Node>) -> Result<P<Node>> {
     single(file, *stmt)
 }
 
-fn contains_return(n: P<Node>) -> bool {
-    n.kind() == Kind::ReturnStatement || n.for_each_child(&mut contains_return)
-}
 fn assigned(n: P<Node>, name: &str) -> bool {
     if n.kind() == Kind::BinaryExpression
         && n.as_binary_expression().operator_token().kind() == Kind::EqualsToken
@@ -1474,12 +1900,46 @@ fn assigned(n: P<Node>, name: &str) -> bool {
     n.for_each_child(&mut |child| assigned(child, name))
 }
 
-pub(super) fn lower(node: P<Node>, file: P<SourceFile>, anns: &[Annotation]) -> Result<String> {
-    if is_async_function(node) {
+pub(super) fn lower(
+    node: P<Node>,
+    file: P<SourceFile>,
+    anns: &[Annotation],
+) -> Result<Vec<String>> {
+    // Prove the reachable induction hypotheses separately. This work list
+    // handles mutually recursive functions without unfolding a call stack.
+    let mut pending = vec![node];
+    let mut checked = std::collections::BTreeSet::new();
+    let mut queries = Vec::new();
+    while let Some(current) = pending.pop() {
+        let name = ident(current.name().ok_or("missing function name")?)?;
+        if !checked.insert(name) {
+            continue;
+        }
+        let annotations =
+            if current == node { anns.to_vec() } else { annotations_for_node(file, current) };
+        queries.push(obligations(current, file, &annotations, &mut pending)?);
+    }
+    Ok(queries)
+}
+fn obligations(
+    node: P<Node>,
+    file: P<SourceFile>,
+    anns: &[Annotation],
+    pending: &mut Vec<P<Node>>,
+) -> Result<String> {
+    if is_async_function(node) || node.as_function_declaration().asterisk_token().is_some() {
         return Err("symbolic collections require synchronous functions".into());
     }
     let f = node.as_function_declaration();
     let mut b = Builder {
+        proxies: BTreeMap::new(),
+        active_traps: Vec::new(),
+        trap_rank: None,
+        iterations: Vec::new(),
+        handles: BTreeMap::new(),
+        revokers: BTreeMap::new(),
+        symbols: Vec::new(),
+        revoked_errors: None,
         file,
         script: PRELUDE.into(),
         next: 0,
@@ -1494,6 +1954,8 @@ pub(super) fn lower(node: P<Node>, file: P<SourceFile>, anns: &[Annotation]) -> 
             path: "true".into(),
         },
         post: Vec::new(),
+        rank: None,
+        pending: Vec::new(),
         calls: vec![ident(f.name().ok_or("missing function name")?)?],
         exits: Vec::new(),
         spec: true,
@@ -1516,6 +1978,15 @@ pub(super) fn lower(node: P<Node>, file: P<SourceFile>, anns: &[Annotation]) -> 
     if b.post.is_empty() {
         return Err("@collections requires an @ensures clause".into());
     }
+    for a in anns.iter().filter(|a| a.kind == AnnotationKind::Decreases) {
+        if b.rank.is_some() {
+            return Err("duplicate recursion measure".into());
+        }
+        if b.entry.env.keys().any(|id| assigned(f.body().unwrap_or(node), id)) {
+            return Err("measured calls require stable parameter bindings".into());
+        }
+        b.rank = Some(b.measure(&st, &a.text)?);
+    }
     b.spec = false;
     for exit in b.block(st, f.body().ok_or("expected function body")?)? {
         b.finish(exit, Term(Ty::Js, "undef".into()))?;
@@ -1525,5 +1996,6 @@ pub(super) fn lower(node: P<Node>, file: P<SourceFile>, anns: &[Annotation]) -> 
         "(assert (or {}))\n(check-sat-using (then simplify solve-eqs elim-term-ite simplify smt))",
         b.failures.join(" ")
     );
+    pending.append(&mut b.pending);
     Ok(b.script)
 }
