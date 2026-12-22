@@ -1,0 +1,4 @@
+interface:
+  display_name: "tsrs • Contract authoring"
+  short_description: "Turn requirements into precise, testable contracts"
+  default_prompt: "Use $tsrs-proof-author to turn the acceptance criteria into contracts and loop invariants and check them against the implementation."

@@ -1,0 +1,4 @@
+interface:
+  display_name: "tsrs • Gradual verification"
+  short_description: "Introduce proof checks into an existing TypeScript project"
+  default_prompt: "Use $tsrs-migration to baseline this TypeScript project and verify a first module without disrupting the existing build."
