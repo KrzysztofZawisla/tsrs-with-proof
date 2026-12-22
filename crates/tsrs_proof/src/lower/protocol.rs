@@ -495,7 +495,13 @@ fn closed_chain(item: P<Node>, types: &Types<'_>) -> bool {
             || (arg.kind() == Kind::Identifier
                 && types.lookup(arg.as_identifier().text()).is_some());
     }
-    member_call(item).is_some_and(|(owner, method, _)| {
+    member_call(item).is_some_and(|(owner, method, args)| {
+        if matches!(method.as_str(), "race" | "any") {
+            return owner.kind() == Kind::Identifier
+                && owner.as_identifier().text() == "Promise"
+                && super::builtin("Promise", types)
+                && matches!(args.as_slice(),[a] if a.kind()==Kind::ArrayLiteralExpression);
+        }
         matches!(method.as_str(), "then" | "catch" | "finally") && closed_chain(owner, types)
     })
 }
@@ -571,9 +577,17 @@ fn settled(node: P<Node>, types: &Types<'_>) -> Result<Option<Handle>, String> {
             && let [array] = args.as_slice()
             && array.kind() == Kind::ArrayLiteralExpression
         {
+            // JS evaluates the entire array before attaching reactions.
+            // Nested combinators can already have queued jobs at this point.
+            let inputs = array
+                .as_array_literal_expression()
+                .elements()
+                .nodes()
+                .iter()
+                .map(|&item| ready_input(item, types))
+                .collect::<Result<Vec<_>, _>>()?;
             let mut candidates = Vec::new();
-            for item in array.as_array_literal_expression().elements().nodes() {
-                let mut handle = ready_input(*item, types)?;
+            for mut handle in inputs {
                 let Handle::Promise { ready, rejected, .. } = &mut handle else {
                     return Err("expected Promise".to_owned());
                 };

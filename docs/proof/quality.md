@@ -152,6 +152,29 @@ counterexample, null for unresolved), `functions` on success and `error` on fail
 Only proven equivalence exits zero. A model difference is evidence about the specified observations.
 Check it against the JavaScript host before treating it as an executable defect.
 
+### Checking refactors against Git
+
+Run from the working tree with Z3 configured.
+
+```sh
+target/debug/tsrs --proof-refactor --base HEAD --proof-json
+```
+
+This resolves the revision to a commit and compares it with files on disk. The default
+base is `HEAD`. The command includes tracked changes, staged changes still present in
+the working tree and untracked non-ignored TypeScript files. It reads Git blobs without
+checking out a revision. It never loads a program as executable JavaScript.
+
+Each row in `checks` identifies the file and function. `different` reports a distinguishing
+execution. `contract` means signature, export or guarantee compatibility failed.
+`trust` indicates a new proof dependency. `added`, `removed` and `inconclusive` also
+prevent a successful exit. The JSON includes the resolved `base` and a Boolean `passed`.
+No changed inputs, a missing baseline, a renamed file, unsupported module imports or an
+infeasible contract cannot silently pass. Each file is checked as a standalone unit.
+Use project API verification separately for linked code and transitive dependencies.
+This check concerns lowered functions. It does not certify module initialization,
+file layout, declarations, or downstream callers.
+
 ### Loop equivalence
 
 The checker splits the lowered scalar control flow at every loop test. It pairs loop heads,
@@ -178,7 +201,14 @@ Replace `y = false` by `y = !y`. The updates agree whenever that statement execu
 A nested loop can also return early, break to an outer loop or be followed by another loop.
 The proof uses the lowered tests and assignments, without assuming user loop invariants.
 
-When this argument fails, the checker tries concrete entry paths after 1, 2, 5, 10 and 20
+When equal steps fail, the checker tries two or three tests on one side against one on
+the other and also the ratios 2 to 3 and 3 to 2. Positive strides preserve progress on
+both sides. Intermediate returns are retained. The checker can additionally try an
+inverted Boolean or a negated number at one of the first four lexical slots on matched
+entry heads, proving the relation initially and after each equal step. For example, a
+loop storing `done` can match one storing `!done` if subsequent reads compensate.
+
+When these arguments fail, the checker tries concrete entry paths after 1, 2, 5, 10 and 20
 loop tests across all nesting levels. A negative result requires two reachable returns.
 A positive bounded result requires a proof that neither side can continue. A reachable
 frontier, unmatched divergence, unsupported control flow or an exhausted solver budget
@@ -262,7 +292,13 @@ projection is best effort. A solver may decide satisfiability without returning 
 **Limits.** Different allocation counts or kinds, incompatible entry constraints,
 unresolved captures, opaque effects and recursive summaries can give `null`. Different
 handler code can expose an execution difference. Otherwise a matching executable layout
-is required for a proof. The search can be factorial in the number of interchangeable
+is required for a proof. For plain unordered graphs with at least four interchangeable allocations, a quantified
+query can prove the existence of an input-dependent bijection before further enumeration.
+A failed quantified attempt falls back to checked candidates. For closed dynamic
+`@heap` programs using `@nonlinear`, identical lowered allocation operations and
+contracts can match by pairing successive appends after verification. Differently shaped
+dynamic allocation loops remain unresolved.
+The fallback search can be factorial in the number of interchangeable
 allocations. The product limits each side to 128 exits and 4,096 event observations,
 guard-dependent matching to 16,384 event pairs and the SMT query to 4,000,000 bytes.
 An incomplete search can prove equivalence when its candidates already cover the domain.
@@ -277,6 +313,12 @@ is shared between versions. Source FIFO, parent registration and microtask prior
 both executions. Every aligned dispatch compares the resulting heap and, for `@total`, the
 first settlement. A failure can show `job[0].turn` and `job[1].turn` in its model. Swapping
 independent schedules on just one side cannot create a witness.
+
+A recurring handler may enqueue a finite tree of microtasks. Each dispatch includes its
+entire FIFO microtask checkpoint, including jobs enqueued by other microtasks. Recurring
+handlers cannot post new task sources. Closed scalar `race` and `any` inputs can include
+nested races and first-fulfillment combinators. All array initializers run before
+reactions are attached. A pending winner or aggregate rejection can still be unsupported.
 
 For a recurring `@schedule`, both versions must use the same set of source names. The
 registration order of distinct recurring sources can change. The checker relates the
@@ -325,14 +367,19 @@ Use gradual mode to explore unannotated functions. Look for an output relation i
 source, remove diagnostic line suffixes and rerun strict mode.
 
 The kernel projects loop-free paths, mines constants and proposes bounds and offsets.
-It probes up to twelve constants and four numeric parameters. For a single top-level loop with
-a simple body and no explicit invariants, Houdini elimination drops candidates failing initiation
-or preservation and repeats until the remaining group checks. A comparison guard can suggest a
-difference as a decreasing measure. Only checked groups support subsequent postconditions.
-This is advisory and does not change the original verdict, coverage, API or source. Calls,
-general recursion and heap synthesis are outside this kernel pass. The report also collects
-existing checked SMT and [collection inference](../PROOF.md) results. Empty suggestions mean no
-candidate was reported. They do not prove that no useful invariant exists.
+It probes up to twelve constants and four numeric parameters. For nested and sequential loops without
+explicit invariants it eliminates failed candidates together and verifies the survivors
+from entry. It also checks proposed ranks at individual loop sites. For direct recursion
+with a supplied decreasing measure, the candidate replaces the recursive hypothesis
+and the program is checked again. In the kernel, Boolean candidates include negated
+parameter values. With a supplied postcondition the analyzer can try deleting preconditions
+one at a time and report a sufficient subset. This is a greedy reduction with no
+minimality guarantee. Collection inference can propose `@modifies` for direct field
+assignments and simple Map or Set updates on parameters. The frame checker validates them.
+
+Inference is advisory. It never rewrites sources or upgrades the original verdict.
+A missing candidate gives no evidence that a property is impossible. General mutual
+recursion, indirect effects and arbitrary graph invariants remain open.
 
 ## Report reference
 

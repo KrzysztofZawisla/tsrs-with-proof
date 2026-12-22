@@ -17,6 +17,7 @@ tool.
 - [Proof Quality and CI](proof/quality.md) explains conditional coverage, axiom drift, Contract Strength,
   inference, [nested loop equivalence](proof/quality.md#loop-equivalence), [heap graphs and live Proxy handlers](proof/quality.md#heap-identity-and-proxy),
   [finite and recurring Promise schedules](proof/quality.md#promise-interleavings) and automation. See the [report reference](proof/quality.md#report-reference).
+- [Git refactor checks](proof/quality.md#checking-refactors-against-git) compare changed standalone TypeScript functions against a revision.
 - [Project verification](#project-verification-and-proof-coverage) covers linking, incremental checks and budgets.
 - [Executable counterexamples](#executable-counterexamples) and [independent checks](#independent-checks-and-mutation-campaigns)
   cover reproduction, certificates and differential testing.
@@ -876,6 +877,81 @@ more work. They are called synchronously and return values are ignored.
 Supply an async `checkpoint` alongside `finish` to drain host work between
 jobs. The helper does not control timers, I/O or the native event loop.
 Neither helper issues a static proof verdict.
+
+#### Concrete graph and temporal checks
+
+The static `@collections` predicate `separated(a,b)` requires two object roots
+in disjoint regions closed under modeled data cells and live Map and Set keys.
+It uses an existential coloring of addresses and a universal check on edges.
+Incoming references from outside either region are allowed. A shared descendant
+violates separation even if the roots differ. Prototypes and hidden closure slots
+are outside this relation. This concerns the SMT cell model, which may contain
+extra unconstrained slots. For example, `@requires separated(a,b)` proves
+`@ensures a.v !== b` if the field is untouched. Writing `a.v = b` invalidates
+the guarantee. Use `@modifies` separately for write permissions.
+
+The Node module `tools/proof-runtime.mjs` also exports the following helpers.
+
+- `equivalentHeaps(leftRoots, rightRoots, { anchors })` compares reachable ordinary data
+  records, arrays, Map and Set, checking aliases, descriptors, key order and SameValue.
+  Pair corresponding input references in `anchors`. Unreachable allocations are irrelevant.
+  `disjointHeaps(...regions)` checks that arrays of roots own disjoint reachable objects.
+  Use ordinary data only. Private slots, exotic objects and altered prototypes are outside
+  the model. Detected proxies and accessors give null without invoking traps or getters.
+- `schedules(create, { nativeCheckpoint: true })` waits for a Node immediate after setup
+  and each job. This runs native Promise combinators and thenables concretely. Pass
+  `{ signal }` as a third argument to `post` to skip a cancelled callback. Host I/O
+  and nonterminating microtask chains can interfere with replay.
+- `scheduleGraph` exhaustively explores a model supplied as synchronous, deterministic
+  jobs. Use scalar cells only. All persistent state must be in the model. External state,
+  identity of the callback context, ambient time, native asynchronous work and changes to
+  the job table invalidate this argument. `post(source, id)` and `microtask(id)` append
+  named jobs. Microtasks run first. A job may use `abort(reason)` with a scalar reason,
+  inspect `signal` and perform Atomics operations on `memory`, an isolated shared Int32
+  view recreated for each transition. Model workers as named sources with one
+  interleavable action per job. This omits weak memory, blocking waits and actual worker
+  execution. Add source names to `workers` to give each of them a separate microtask queue.
+  Microtasks preempt only their own agent. The `@microtask/` prefix is reserved.
+  Other sources share the main queue.
+
+```js
+import { scheduleGraph, checkSchedule } from "./tools/proof-runtime.mjs";
+const graph = scheduleGraph({
+    initial: { done: false },
+    tasks: [["io", "deliver"]],
+    microtasks: ["spin"],
+    jobs: {
+        spin(state, queue) { queue.microtask("spin"); },
+        deliver(state) { state.done = true; },
+    },
+});
+console.log(checkSchedule(graph, { eventually: s => s.vars.done }));
+```
+
+The repeated microtask produces a cycle avoiding delivery. `checkSchedule` returns
+`holds`, with a counterexample trace on failure. It supports `always`, `never`,
+`eventually`, a predicate `until` maintained before the eventual target, and
+`response: { when, then }` for repeated requests. `done` checks quiescent states
+for deadlock. `noStarvation` detects a cycle that leaves a source continuously
+queued without dispatch. No fairness assumption is added. Repeated states represent
+unbounded runs. Exceeding `limit` (default 10,000 states) yields an incomplete graph
+and null verdict.
+
+For general LTL, `checkLtl(graph, formula)` accepts Boolean constants and pure
+state predicates, with prefix arrays for `!`, `and`, `or`, `=>`, `X`, `F`, `G`,
+`U` and `R`. For example, `["G", ["=>", request, ["F", delivered]]]`
+requires every request to be followed by delivery, possibly immediately.
+Terminal states repeat forever. The checker searches the product of the graph
+and a tableau for the negated formula for an accepting cycle. Failure includes
+a trace and the index where the repeating suffix begins. Product exhaustion
+(default 50,000 nodes, with a separate expansion budget) yields null.
+
+`equivalentSchedules(a, b, observeA, observeB)` checks a bisimulation over FIFO source
+labels with user-selected arrays of SameValue observations. `terminalSchedules(graph)`
+enumerates representatives for terminal results on acyclic graphs using sleep sets,
+commuting two steps only when both orders reach the same state. Use the complete
+graph for temporal checks. These results concern the supplied transition system.
+They do not establish that arbitrary TypeScript implements that system.
 
 #### Reconstructing hidden state by replay
 

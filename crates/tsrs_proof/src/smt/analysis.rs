@@ -231,10 +231,12 @@ fn constants(body: &[Stmt], values: &mut BTreeSet<i128>) {
     }
 }
 pub fn suggest(f: &Function, p: &Program, m: Mode) -> Vec<String> {
+    let calls = crate::vc::collect_calls(&f.body);
+    let recursive = calls.contains(&f.name);
     if f.arithmetic == Arithmetic::Collections
-        || f.heap
         || f.is_async
-        || !crate::vc::collect_calls(&f.body).is_empty()
+        || calls.iter().any(|id| id != &f.name)
+        || (recursive && f.decreases.is_none())
     {
         return vec![];
     }
@@ -252,7 +254,7 @@ pub fn suggest(f: &Function, p: &Program, m: Mode) -> Vec<String> {
             .filter(|s| s.starts_with("inferred and checked"))
             .collect();
     }
-    let loop_hints = loop_facts(&mut base, p, m);
+    let mut loop_hints = if recursive || f.heap { vec![] } else { loop_facts(&mut base, p, m) };
     let mut candidates = BTreeMap::new();
     if let Some((text, goal)) = relation::derive(&base) {
         candidates.insert(text, goal);
@@ -283,6 +285,42 @@ pub fn suggest(f: &Function, p: &Program, m: Mode) -> Vec<String> {
             }
         }
     }
+    if f.return_type == Type::Boolean {
+        propose("result".into());
+        propose("!result".into());
+        for v in f.params.iter().filter(|v| v.ty == Type::Boolean) {
+            propose(format!("result <=> old({})", v.name));
+            propose(format!("result <=> !old({})", v.name));
+        }
+    }
+    // Reduce a supplied sufficient precondition by deletion, checking the
+    // original guarantees together after each removal.
+    if !recursive && !f.requires.is_empty() && !f.ensures.is_empty() {
+        let mut trial = f.clone();
+        let mut removed = vec![];
+        for i in (0..f.requires.len()).rev() {
+            let mut weaker = trial.clone();
+            weaker.requires.remove(i);
+            if i < weaker.requires_spans.len() {
+                weaker.requires_spans.remove(i);
+            }
+            let report = verify_function(&weaker, p, m);
+            if report.status == FunctionStatus::Verified
+                && report.axioms.is_empty()
+                && crate::quality::feasible(&report)
+                && !report.obligations.is_empty()
+            {
+                removed.push((i + 1).to_string());
+                trial = weaker;
+            }
+        }
+        if !removed.is_empty() {
+            loop_hints.push(format!(
+                "inferred and checked sufficient domain after removing @requires clauses {}",
+                removed.join(", ")
+            ));
+        }
+    }
     let mut seen = f.ensures.clone();
     loop_hints
         .into_iter()
@@ -293,7 +331,19 @@ pub fn suggest(f: &Function, p: &Program, m: Mode) -> Vec<String> {
             seen.push(goal.clone());
             base.ensures = vec![goal];
             base.ensures_spans = vec![base.span];
-            let report = verify_function(&base, p, m);
+            // Recursive hypotheses must use the candidate itself, with
+            // decreasing calls checked against the same implementation.
+            let report = if recursive {
+                let mut trial = p.clone();
+                *trial.functions.iter_mut().find(|g| g.name == base.name)? = base.clone();
+                let result = crate::vc::verify_program(&trial, m);
+                if result.has_failures() {
+                    return None;
+                }
+                result.functions.into_iter().find(|g| g.name == base.name)?
+            } else {
+                verify_function(&base, p, m)
+            };
             (report.status == FunctionStatus::Verified
                 && crate::quality::feasible(&report)
                 && !report.obligations.is_empty()
@@ -303,138 +353,163 @@ pub fn suggest(f: &Function, p: &Program, m: Mode) -> Vec<String> {
         .collect()
 }
 
-// Houdini elimination for a single top-level kernel loop. Synthetic line
-// numbers associate every failed initiation/preservation VC with its candidate.
-// No synthetic spans escape the scratch copy.
+fn visit_loops(
+    body: &mut [Stmt],
+    mut inputs: BTreeSet<String>,
+    visit: &mut impl FnMut(&mut Stmt, &BTreeSet<String>),
+) {
+    for s in body {
+        if matches!(s, Stmt::While { first_var: None, .. }) {
+            visit(s, &inputs);
+        }
+        match s {
+            Stmt::Let { name, ty, value }
+                if *ty == Some(Type::Number)
+                    || matches!(value, Expr::Num(_))
+                    || matches!(&*value,Expr::Var(id) if inputs.contains(id)) =>
+            {
+                inputs.insert(name.clone());
+            }
+            Stmt::While { body, .. } | Stmt::Block(body) => {
+                visit_loops(body, inputs.clone(), visit);
+            }
+            Stmt::If { then_branch, else_branch, .. } => {
+                visit_loops(then_branch, inputs.clone(), visit);
+                visit_loops(else_branch, inputs.clone(), visit);
+            }
+            _ => {}
+        }
+    }
+}
+
+// Eliminate failed candidates at all nested loop heads together. Each
+// surviving conjunction is checked from function entry before use.
 fn loop_facts(base: &mut Function, p: &Program, m: Mode) -> Vec<String> {
     use crate::ir::{CmpOp, SourceSpan};
-    let mut loops = base.body.iter().enumerate().filter(|(_, s)| matches!(s, Stmt::While { .. }));
-    let Some((
-        index,
-        Stmt::While { body, cond, span, first_var: None, invariant_clauses, decreases, .. },
-    )) = loops.next()
-    else {
-        return vec![];
-    };
-    if loops.next().is_some()
-        || !invariant_clauses.is_empty()
-        || !pure(body)
-        || !pure(&base.body[..index])
-    {
-        return vec![];
-    }
-    let line = span.line;
-    let mut inputs = base
+    let inputs = base
         .params
         .iter()
-        .filter(|x| x.ty == Type::Number)
+        .filter(|p| p.ty == Type::Number)
         .map(|p| p.name.clone())
         .collect::<BTreeSet<_>>();
-    for s in &base.body[..index] {
-        if let Stmt::Let { name, ty, value } = s
-            && (*ty == Some(Type::Number)
-                || matches!(value, Expr::Num(_))
-                || matches!(value,Expr::Var(id) if inputs.contains(id)))
-        {
-            inputs.insert(name.clone());
-        }
-    }
-    let assigned = crate::vc::assigned_vars(body);
-    let mut pool = vec![];
-    for x in inputs.intersection(&assigned).take(4) {
-        for cmp in [">=", "<="] {
-            pool.push(format!("{x} {cmp} 0"));
-            for y in inputs.iter().take(4) {
-                if x != y {
-                    pool.push(format!("{x} {cmp} {y}"));
+    let mut trial = base.clone();
+    let mut labels = BTreeMap::new();
+    let mut ranks = vec![];
+    let mut serial = u32::MAX;
+    visit_loops(&mut trial.body, inputs.clone(), &mut |stmt, inputs| {
+        let Stmt::While { body, cond, span, invariant_clauses, decreases, .. } = stmt else {
+            return;
+        };
+        if invariant_clauses.is_empty() {
+            let assigned = crate::vc::assigned_vars(body);
+            let mut pool = vec![];
+            for x in inputs.intersection(&assigned).take(4) {
+                for cmp in [">=", "<="] {
+                    pool.push(format!("{x} {cmp} 0"));
+                    for y in inputs.iter().take(4) {
+                        if x != y {
+                            pool.push(format!("{x} {cmp} {y}"));
+                        }
+                    }
                 }
             }
+            let facts = pool
+                .into_iter()
+                .filter_map(|s| Some((crate::contracts::parse_formula(&s).ok()?, s)))
+                .collect::<Vec<_>>();
+
+            for (g, label) in facts {
+                serial -= 1;
+                labels.insert(
+                    serial,
+                    format!("inferred and checked @invariant {label} (line {})", span.line),
+                );
+                invariant_clauses.push((g, SourceSpan { line: serial, ..*span }));
+            }
         }
-    }
-    let mut facts = pool
-        .into_iter()
-        .filter_map(|s| Some((crate::contracts::parse_formula(&s).ok()?, s)))
-        .collect::<Vec<_>>();
-    let mut trial = base.clone();
-    let mut rank = None;
-    if decreases.is_none()
-        && let BoolExpr::Compare(op, l, r) = cond
-    {
-        let term = |n: &NumExpr| match n {
-            NumExpr::Var(x) => Some(x.clone()),
-            NumExpr::Const(k) => Some(k.to_string()),
-            _ => None,
-        };
-        if let (Some(a), Some(b)) = (term(l), term(r)) {
-            rank = match op {
-                CmpOp::Lt | CmpOp::Le => {
-                    Some((NumExpr::Sub(r.clone(), l.clone()), format!("{b} - {a}")))
-                }
-                CmpOp::Gt | CmpOp::Ge => {
-                    Some((NumExpr::Sub(l.clone(), r.clone()), format!("{a} - {b}")))
-                }
+        let mut rank = None;
+        if decreases.is_none()
+            && let BoolExpr::Compare(op, l, r) = cond
+        {
+            let term = |n: &NumExpr| match n {
+                NumExpr::Var(x) => Some(x.clone()),
+                NumExpr::Const(k) => Some(k.to_string()),
                 _ => None,
             };
+            if let (Some(a), Some(b)) = (term(l), term(r)) {
+                rank = match op {
+                    CmpOp::Lt | CmpOp::Le => {
+                        Some((NumExpr::Sub(r.clone(), l.clone()), format!("{b} - {a}")))
+                    }
+                    CmpOp::Gt | CmpOp::Ge => {
+                        Some((NumExpr::Sub(l.clone(), r.clone()), format!("{a} - {b}")))
+                    }
+                    _ => None,
+                };
+            }
         }
+
+        if let Some((measure, label)) = rank {
+            ranks.push((*span, measure, label));
+        }
+    });
+    if labels.is_empty() && ranks.is_empty() {
+        return vec![];
     }
-    loop {
-        let Stmt::While { invariant_clauses, .. } = &mut trial.body[index] else { unreachable!() };
-        *invariant_clauses = facts
-            .iter()
-            .zip(1_u32..)
-            .map(|((g, _), id)| (g.clone(), SourceSpan { line: id, ..SourceSpan::default() }))
-            .collect();
+    let mut out = loop {
         let report = verify_function(&trial, p, m);
         if report.status == FunctionStatus::Verified
             && report.axioms.is_empty()
             && crate::quality::feasible(&report)
-            && report.obligations.iter().any(|o| o.name == "loop-entry")
         {
-            let mut out = facts
+            break report
+                .obligations
                 .iter()
-                .map(|(_, s)| format!("inferred and checked @invariant {s} (line {line})"))
+                .filter(|o| o.name == "loop-entry")
+                .filter_map(|o| labels.get(&o.line).cloned())
                 .collect::<Vec<_>>();
-            if let Some((measure, label)) = rank {
-                // A step can cross the guard. Try one unit of slack, but only
-                // report it if entry and every back edge stay nonnegative.
-                for (value, text) in [
-                    (measure.clone(), label.clone()),
-                    (
-                        NumExpr::Add(Box::new(measure), Box::new(NumExpr::Const(1))),
-                        format!("{label} + 1"),
-                    ),
-                ] {
-                    let mut candidate = trial.clone();
-                    if let Stmt::While { decreases, .. } = &mut candidate.body[index] {
-                        *decreases = Some(Box::new(value));
-                    }
-                    let measured = verify_function(&candidate, p, m);
-                    if measured.status == FunctionStatus::Verified
-                        && measured.obligations.iter().any(|o| o.name == "loop-decreases")
-                    {
-                        out.push(format!("inferred and checked @decreases {text} (line {line})"));
-                        trial = candidate;
-                        break;
-                    }
-                }
-            }
-            *base = trial;
-            return out;
         }
         let failed = report
             .obligations
             .iter()
-            .filter(|o| !o.proved && matches!(o.name.as_str(), "loop-entry" | "loop-invariant"))
+            .filter(|o| !o.proved && labels.contains_key(&o.line))
             .map(|o| o.line)
             .collect::<BTreeSet<_>>();
-        let count = facts.len();
-        facts = facts
-            .into_iter()
-            .zip(1_u32..)
-            .filter_map(|(x, id)| (!failed.contains(&id)).then_some(x))
-            .collect();
-        if facts.len() == count {
+        if failed.is_empty() {
             return vec![];
         }
+        labels.retain(|line, _| !failed.contains(line));
+        visit_loops(&mut trial.body, inputs.clone(), &mut |s, _| {
+            if let Stmt::While { invariant_clauses, .. } = s {
+                invariant_clauses.retain(|(_, span)| !failed.contains(&span.line));
+            }
+        });
+    };
+    for (site, measure, label) in ranks {
+        for (value, text) in [
+            (measure.clone(), label.clone()),
+            (NumExpr::Add(Box::new(measure), Box::new(NumExpr::Const(1))), format!("{label} + 1")),
+        ] {
+            let mut candidate = trial.clone();
+            visit_loops(&mut candidate.body, inputs.clone(), &mut |s, _| {
+                if let Stmt::While { span, decreases, .. } = s
+                    && *span == site
+                {
+                    *decreases = Some(Box::new(value.clone()));
+                }
+            });
+            let report = verify_function(&candidate, p, m);
+            if report.status == FunctionStatus::Verified
+                && report.axioms.is_empty()
+                && crate::quality::feasible(&report)
+                && report.obligations.iter().any(|o| o.name == "loop-decreases" && o.span == site)
+            {
+                out.push(format!("inferred and checked @decreases {text} (line {})", site.line));
+                trial = candidate;
+                break;
+            }
+        }
     }
+    *base = trial;
+    out
 }

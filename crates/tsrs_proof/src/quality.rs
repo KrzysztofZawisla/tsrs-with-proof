@@ -206,6 +206,19 @@ impl Contract {
         }
     }
 }
+pub(crate) fn preserves(old: &Function, new: &Function) -> bool {
+    let a = Contract::new(old);
+    let b = Contract::new(new);
+    let linear = a.arithmetic == Arithmetic::Kernel;
+    a.signature == b.signature
+        && implies(&a.requires, &b.requires, linear)
+        && implies(&b.ensures, &a.ensures, linear)
+        && a.signals == b.signals
+        && a.collection == b.collection
+        && (!a.total || b.total)
+        && (!a.no_throw || b.no_throw)
+        && (!a.never_panics || b.never_panics)
+}
 fn implies(assume: &[BoolExpr], goals: &[BoolExpr], linear: bool) -> bool {
     if goals.iter().all(|e| assume.contains(e)) {
         return true;

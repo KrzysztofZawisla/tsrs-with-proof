@@ -203,13 +203,23 @@ fn differential_reaction_order() {
         )
         .unwrap();
     }
+    source.push_str(r"
+// @ensures result == 7
+export async function nestedRace(): Promise<number> {
+    return await Promise.race([Promise.any([Promise.reject(0), Promise.resolve(1)]), Promise.resolve(7)]);
+}
+// @ensures result == 3
+export async function nestedAny(): Promise<number> {
+    return await Promise.any([Promise.race([Promise.resolve(3)]), Promise.reject(0)]);
+}
+");
     let (program, report) =
         tsrs_proof::verify::verify_source_with_program("race.ts", &source, Mode::Strict).unwrap();
     assert!(!report.has_failures(), "{report:?}");
     let plain = tsrs_proof::compiler::emit_js("race.ts", &source).unwrap();
     let checked = tsrs_proof::js::emit_js(&program).unwrap();
     let run = |js: &str| {
-        std::process::Command::new("node").args(["--input-type=module","-e",&format!("{js}\nconsole.log(await Promise.all([case0(),case1(),case2(),case3(),case4(),case5()]));")]).output()
+        std::process::Command::new("node").args(["--input-type=module","-e",&format!("{js}\nconsole.log(await Promise.all([case0(),case1(),case2(),case3(),case4(),case5(),nestedRace(),nestedAny()]));")]).output()
     };
     let reference = match run(&plain) {
         Ok(out) => out,

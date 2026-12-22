@@ -1,7 +1,7 @@
 //! Product of two typed collection executions with shared input identities.
 use super::proxy_product::{self, Layout};
 use super::{Function, solve, watch};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 pub(super) type Observation = [String; 8];
@@ -14,6 +14,7 @@ pub(super) struct Side<'a> {
     pub(super) layouts: Vec<Layout>,
     exit_layouts: Vec<usize>,
     event_layouts: Vec<usize>,
+    pub(super) edges: BTreeMap<String, BTreeMap<String, String>>,
     pub(super) bindings: std::collections::BTreeMap<&'a str, &'a str>,
     pub(super) entry: &'a str,
     pub(super) watches: Vec<&'a str>,
@@ -54,7 +55,8 @@ pub(super) fn side(f: &Function) -> Result<Side<'_>, String> {
         layouts: vec![],
         exit_layouts: vec![],
         event_layouts: vec![],
-        bindings: std::collections::BTreeMap::new(),
+        edges: BTreeMap::new(),
+        bindings: BTreeMap::new(),
         entry,
         watches: prefix.lines().filter(|l| l.starts_with(";@watch ")).collect(),
     };
@@ -81,6 +83,10 @@ pub(super) fn side(f: &Function) -> Result<Side<'_>, String> {
             }
         } else if let Some(json) = line.strip_prefix(";@layout ") {
             side.layouts.push(serde_json::from_str(json).map_err(|e| e.to_string())?);
+        } else if let Some(json) = line.strip_prefix(";@edge ") {
+            let [owner, key, value]: [String; 3] =
+                serde_json::from_str(json).map_err(|e| e.to_string())?;
+            side.edges.entry(owner).or_default().insert(key, value);
         } else if let Some(binding) = line.strip_prefix(";@bind ") {
             let (id, hash) = binding.split_once(' ').ok_or("invalid binding record")?;
             side.bindings.entry(id).or_insert(hash);
@@ -332,6 +338,7 @@ pub(super) fn compare(a: &Function, b: &Function) -> Result<(), String> {
     // A counterexample must defeat every bijection on ONE common input and
     // schedule. Each bijection may have its own distinguishing heap cell.
     // UNSAT for a subset of mappings is already a sound positive result.
+    let base_len = script.len();
     let mut budget = 0;
     for index in 0.. {
         let other = plans.instantiate(&r, &mut script, index)?;
@@ -371,6 +378,9 @@ pub(super) fn compare(a: &Function, b: &Function) -> Result<(), String> {
         let result = query(&script, l.entry, &violations, !more && !has_unknown);
         if !matches!(&result, Err(e) if e.starts_with("Z3 found a counterexample")) {
             return result;
+        }
+        if more && index == 0 && plans.symbolic(&l, &r, &script[..base_len]).is_ok() {
+            return Ok(());
         }
         if !more {
             if !has_unknown {

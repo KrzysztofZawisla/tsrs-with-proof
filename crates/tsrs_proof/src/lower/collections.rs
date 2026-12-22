@@ -730,6 +730,18 @@ impl Builder {
                     before.path.clone_from(&st.path);
                     return self.expr(&before, *arg);
                 }
+                ("separated", [left, right]) => {
+                    let a = self.expr(st, *left)?.js()?;
+                    let b = self.expr(st, *right)?.js()?;
+                    // Two disjoint forward-closed regions witness disjoint
+                    // reachability, including cycles. Zero denotes the rest
+                    // of the heap, which may point into either region.
+                    let heap = &st.heap;
+                    let pred = format!(
+                        "(and ((_ is obj) {a}) ((_ is obj) {b}) (distinct {a} {b}) (exists ((region (Array Int Int))) (and (= (select region (addr {a})) 1) (= (select region (addr {b})) 2) (forall ((owner Int)(slot V)) (let ((cell (select (select {heap} owner) slot))(side (select region owner))) (=> (and (distinct side 0) (distinct cell hole)) (and (=> ((_ is obj) cell) (= (select region (addr cell)) side)) (=> (and (or (= (kind owner) 2) (= (kind owner) 3)) ((_ is obj) slot)) (= (select region (addr slot)) side)))))))))"
+                    );
+                    return Ok(Term(Ty::Bool, pred));
+                }
                 ("isExternalHandler" | "isExternalObject", [arg]) => {
                     let x = self.expr(st, *arg)?.js()?;
                     return Ok(Term(Ty::Bool, format!("((_ is obj) {x})")));
@@ -1461,6 +1473,13 @@ impl Builder {
         st.heap = self.define("Heap", &format!("(store {} {addr} {cells})", st.heap));
         st.sizes = self.define("Sizes", &format!("(store {} {addr} {size})", st.sizes));
     }
+    fn edge_hint(&mut self, receiver: &Term, key: &str, value: &str) {
+        if crate::smt::recording() && self.allocation_paths.contains_key(&receiver.1) {
+            let triple =
+                serde_json::to_string(&[receiver.1.as_str(), key, value]).expect("heap edge");
+            let _ = writeln!(self.script, ";@edge {triple}");
+        }
+    }
     fn write_index(
         &mut self,
         st: &mut State,
@@ -1478,6 +1497,7 @@ impl Builder {
             } else {
                 ("hole".into(), Term(Ty::Bool, "true".into()))
             };
+            self.edge_hint(&r, &k.1, &v);
             self.update(st, &r, &format!("(store {} {} {v})", st.cells(&r), k.1), &st.size(&r));
             return Ok(out);
         }
@@ -1554,6 +1574,7 @@ impl Builder {
         } else {
             ("hole".to_owned(), Term(Ty::Bool, "true".into()))
         };
+        self.edge_hint(&receiver, &key, &value);
         let cells = format!("(store {} {key} {value})", st.cells(&receiver));
         self.update(st, &receiver, &cells, &st.size(&receiver));
         Ok(result)
@@ -1570,6 +1591,7 @@ impl Builder {
         }) {
             return self.dynamic_literal(st, n);
         }
+        let mut edges = Vec::new();
         let mut cells = "((as const Cells) hole)".to_owned();
         for &p in n.as_object_literal_expression().properties().nodes() {
             let (name, expr) = match p.kind() {
@@ -1586,8 +1608,15 @@ impl Builder {
             let key = field(name)?;
             let value = self.expr(st, expr)?.js()?;
             cells = self.define("Cells", &format!("(store {cells} {key} {value})"));
+            if crate::smt::recording() && value.starts_with("(obj ") {
+                edges.push((key, value));
+            }
         }
-        Ok(self.allocate(st, Ty::Record, &cells, "0"))
+        let obj = self.allocate(st, Ty::Record, &cells, "0");
+        for (key, value) in edges {
+            self.edge_hint(&obj, &key, &value);
+        }
+        Ok(obj)
     }
     fn measure(&mut self, st: &State, text: &str) -> Result<String> {
         let rank = self.expr(st, formula(text)?)?;
@@ -2460,7 +2489,11 @@ pub(super) fn lower(
         infer::expand(current, &mut expanded)?;
         let mut script = obligations(current, file, &expanded, &mut pending, imports)?;
         for a in &expanded[annotations.len()..] {
-            let tag = if a.kind == AnnotationKind::Ensures { "ensures" } else { "decreases" };
+            let tag = match a.kind {
+                AnnotationKind::Ensures => "ensures",
+                AnnotationKind::Modifies => "modifies",
+                _ => "decreases",
+            };
             let _ = writeln!(script, ";@inferred {name} @{tag} {}", a.text);
         }
         queries.push(script);

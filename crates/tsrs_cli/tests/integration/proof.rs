@@ -792,3 +792,119 @@ fn proof_recurring_event_products() {
     check.compare(&progress, &progress.replace(", true);", ", !false);"), "true");
     check.compare(&progress, &progress.replace(", true);", ", false);"), "false");
 }
+
+#[test]
+fn proof_relational_steps_and_nested_inference() {
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    let c = ProductCheck::new("stride");
+    let inverse = "function f(x:boolean):boolean{let y=false;while(x){y=!y;}return y;}";
+    c.compare(
+        inverse,
+        &inverse.replace("y=false", "y=true").replace("return y", "return !y"),
+        "true",
+    );
+    let dynamic = include_str!("../../../tsrs_proof/tests/fixtures/induction.ts")
+        .split("// @nonlinear\n// @total")
+        .next()
+        .unwrap();
+    c.compare(dynamic, dynamic, "true");
+    let graph = "interface Box { v: unknown }\n// @collections\n// @ensures result === result\nexport function f(x:object):object{const a:Box={v:null};const b:Box={v:null};const c:Box={v:null};const d:Box={v:null};a.v=b;b.v=c;c.v=d;d.v=x;return a;}";
+    c.compare(graph,"interface Box { v: unknown }\n// @collections\n// @ensures result === result\nexport function f(x:object):object{const locald:Box={v:null};const localc:Box={v:null};const localb:Box={v:null};const locala:Box={v:null};locala.v=localb;localb.v=localc;localc.v=locald;locald.v=x;return locala;}","true");
+    let recursive = "// @requires n >= 0\n// @decreases n\nexport function down(n:number):number{if(n<1)return 0;return down(n-1);}";
+    std::fs::write(c.0.join("recursive.ts"), recursive).unwrap();
+    let inferred = c.invoke(&["--proof-infer", "recursive.ts"]);
+    assert!(
+        String::from_utf8_lossy(&inferred.stdout).contains("@ensures result == 0"),
+        "{inferred:?}"
+    );
+    let a = "function f(x:boolean,y:boolean):boolean{while(x){y=!y;}return y;}";
+    c.compare(a, &a.replace("!y", "y"), "true");
+    c.compare(a, &a.replace("return y", "return !y"), "false");
+    let src = "// @requires n >= 0\nfunction loops(n:number):number{let i=n;while(i>0){let j=i;while(j>0){j=j-1;}i=i-1;}return i;}";
+    std::fs::write(c.0.join("loops.ts"), src).unwrap();
+    let out = c.invoke(&["--proof-infer", "loops.ts"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("@decreases i - 0 + 1")
+            && text.contains("@decreases j - 0 + 1")
+            && text.contains("@invariant j <= i"),
+        "{out:?}"
+    );
+    let file = include_str!("../../../tsrs_proof/tests/fixtures/schedules.ts");
+    let mut parts = file.split("// @collections");
+    let single = format!(
+        "{}// @collections{}",
+        parts.next().unwrap(),
+        parts.find(|s| s.contains("function arbitraryEvents")).unwrap()
+    );
+    let nested=single.replace("cell.current = b;","tasks.microtask(()=>{cell.current=a;tasks.microtask(()=>{cell.current=b;});}); tasks.microtask(()=>{cell.current=a;});");
+    c.compare(&nested, &single, "true");
+    c.compare(&nested, &single.replace("cell.current = b;", "cell.current = a;"), "false");
+}
+
+#[test]
+fn proof_git_refactor_checks_worktree_against_commit() {
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    let c = ProductCheck::new("git");
+    let git = |args: &[&str]| {
+        let out = Command::new("git").current_dir(&c.0).args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "-q"]);
+    let path = c.0.join("before and after.ts");
+    let f = "export function f(x:number):number{return x;}";
+    std::fs::write(&path, f).unwrap();
+    git(&["add", "--", "before and after.ts"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    let check = || c.invoke(&["--proof-refactor", "--base", "HEAD", "--proof-json"]);
+    std::fs::write(&path, f.replace("return x;", "if(x>0)return x;return x;")).unwrap();
+    let same = check();
+    assert!(same.status.success(), "{same:?}");
+    std::fs::write(&path, f.replace("return x;", "return x+0;")).unwrap();
+    let changed = check();
+    assert!(
+        !changed.status.success() && String::from_utf8_lossy(&changed.stdout).contains("different"),
+        "{changed:?}"
+    );
+    std::fs::write(&path, "export function g(x:number):number{return x;}").unwrap();
+    let removed = check();
+    assert!(
+        !removed.status.success() && String::from_utf8_lossy(&removed.stdout).contains("removed"),
+        "{removed:?}"
+    );
+}
+
+#[test]
+fn proof_separated_heap_regions() {
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    let c = ProductCheck::new("regions");
+    let source = "interface Box { v: unknown }\n// @collections\n// @requires separated(a,b)\n// @ensures a.v !== b\nexport function f(a:Box,b:Box):boolean{return true;}";
+    let run = |code: &str| {
+        std::fs::write(c.0.join("regions.ts"), code).unwrap();
+        c.invoke(&["regions.ts"])
+    };
+    let original = run(source);
+    assert!(original.status.success(), "{original:?}");
+    let changed = run(&source.replace("return true", "a.v=b;return true"));
+    assert!(
+        !changed.status.success()
+            && String::from_utf8_lossy(&changed.stdout).contains("counterexample"),
+        "{changed:?}"
+    );
+}

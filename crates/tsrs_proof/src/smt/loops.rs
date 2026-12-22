@@ -56,10 +56,26 @@ fn same_shape(a: &Env, b: &Env) -> Result<(), String> {
 struct Product {
     heads: BTreeMap<usize, Env>,
     pending: Vec<usize>,
+    inverse: Option<String>,
+    fp: bool,
     bad: Vec<String>,
 }
 
 impl Product {
+    // Candidate involutions are their own inverse. Check them at entry
+    // and after every transition before assuming them at a new head.
+    fn image(&self, name: &str, ty: Type, x: &str) -> String {
+        if self.inverse.as_deref() != Some(name) {
+            return x.into();
+        }
+        match ty {
+            Type::Boolean => format!("(not {x})"),
+            Type::Number if self.fp => format!("(fp.neg {x})"),
+            Type::Number => format!("(- {x})"),
+            _ => x.into(),
+        }
+    }
+
     // Both sides must make the same observation: return the same value or
     // reach the same cut with equal bindings. Matching the guards is essential:
     // an infinite execution on one side must not match a return on the other.
@@ -85,10 +101,11 @@ impl Product {
                 self.pending.push(id);
             }
             self.bad.push(format!("(distinct {g} {h})"));
-            for (name, (_, x)) in s {
+            for (name, (ty, x)) in s {
+                let expected = self.image(name, *ty, x);
                 let y = &t[name].1;
-                if x != y {
-                    self.bad.push(format!("(and {g} {h} (distinct {x} {y}))"));
+                if expected != *y {
+                    self.bad.push(format!("(and {g} {h} (distinct {expected} {y}))"));
                 }
             }
         }
@@ -101,8 +118,15 @@ impl Product {
     }
 }
 
-fn induct(q: &mut Query<'_>, a: &Graph<'_>, b: &Graph<'_>, env: &Env) -> Result<(), String> {
-    let mut proof = Product::default();
+fn induct(
+    q: &mut Query<'_>,
+    a: &Graph<'_>,
+    b: &Graph<'_>,
+    env: &Env,
+    strides: (usize, usize),
+    inverse: Option<String>,
+) -> Result<(), String> {
+    let mut proof = Product { inverse, fp: q.fp, ..Product::default() };
     proof.relate(&a.start(q, env)?, &b.start(q, env)?)?;
     while let Some(id) = proof.pending.pop() {
         // Check every encountered pair once from an arbitrary shared state.
@@ -112,12 +136,19 @@ fn induct(q: &mut Query<'_>, a: &Graph<'_>, b: &Graph<'_>, env: &Env) -> Result<
         for (ty, symbol) in head.values_mut() {
             *symbol = q.define(*ty, None)?;
         }
-        let mut step = |graph: &Graph<'_>| -> Result<_, String> {
+        let mut other = head.clone();
+        for (name, (ty, x)) in &mut other {
+            *x = proof.image(name, *ty, x);
+        }
+        let mut step = |graph: &Graph<'_>, count: usize, start: Env| -> Result<_, String> {
             let mut out = Frontier::default();
-            graph.resume(q, id, (head.clone(), "true".into()), &mut out)?;
+            graph.resume(q, id, (start, "true".into()), &mut out)?;
+            for _ in 1..count {
+                out.advance(graph, q)?;
+            }
             Ok(out)
         };
-        proof.relate(&step(a)?, &step(b)?)?;
+        proof.relate(&step(a, strides.0, head)?, &step(b, strides.1, other)?)?;
     }
     check(q, &proof.bad, None)
 }
@@ -161,9 +192,28 @@ fn bounded(q: &mut Query<'_>, a: &Graph<'_>, b: &Graph<'_>, env: &Env) -> Result
 pub(super) fn compare(q: &Query<'_>, a: &Function, b: &Function, env: &Env) -> Result<(), String> {
     let left = Graph::build(&a.body)?;
     let right = Graph::build(&b.body)?;
-    if (left.has_heads() || right.has_heads()) && induct(&mut q.clone(), &left, &right, env).is_ok()
-    {
-        return Ok(());
+    if left.has_heads() && right.has_heads() {
+        // Positive strides ensure progress on both sides. Retain intermediate
+        // returns and prove the relation at every paired macro step.
+        for strides in [(1, 1), (2, 1), (1, 2), (3, 1), (1, 3), (2, 3), (3, 2)] {
+            if induct(&mut q.clone(), &left, &right, env, strides, None).is_ok() {
+                return Ok(());
+            }
+        }
+        let mut entry = q.clone();
+        if let Ok(frontier) = left.start(&mut entry, env) {
+            let candidates = frontier
+                .heads
+                .values()
+                .flat_map(|(e, _)| e.keys())
+                .filter(|k| k.starts_with("#local:"))
+                .collect::<std::collections::BTreeSet<_>>();
+            for name in candidates.into_iter().take(4) {
+                if induct(&mut q.clone(), &left, &right, env, (1, 1), Some(name.clone())).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
     }
     bounded(&mut q.clone(), &left, &right, env)
 }

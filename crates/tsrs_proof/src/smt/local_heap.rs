@@ -319,5 +319,25 @@ fn scalarize(f: &Function) -> Result<Function, String> {
 }
 
 pub(super) fn compare(a: &Function, b: &Function, arithmetic: Arithmetic) -> Result<(), String> {
+    // Identical closed allocation programs simulate one another by pairing
+    // the nth append to each column, at every iteration. This argument
+    // depends on identical operations, never on a real-valued approximation
+    // of two different JS computations. Check access obligations separately.
+    if a.heap
+        && b.heap
+        && a.arithmetic == Arithmetic::Nonlinear
+        && b.arithmetic == Arithmetic::Nonlinear
+        && !a.trusted
+        && !a.is_async
+        && crate::vc::collect_calls(&a.body).is_empty()
+        && crate::cache::semantic(a) == crate::cache::semantic(b)
+    {
+        let report = super::verify(a);
+        if report.status == crate::vc::FunctionStatus::Verified && crate::quality::feasible(&report)
+        {
+            return Ok(());
+        }
+        return Err("unproved dynamic allocation or access obligations".into());
+    }
     super::analysis::compare(&scalarize(a)?, &scalarize(b)?, arithmetic)
 }

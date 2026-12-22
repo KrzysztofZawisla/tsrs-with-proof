@@ -3,6 +3,10 @@
 // or global replacement of builtins is involved.
 import { isDeepStrictEqual, types } from "node:util";
 
+export { checkLtl } from "./proof-ltl.mjs";
+export { equivalentHeaps, disjointHeaps } from "./proof-graphs.mjs";
+export { terminalSchedules, scheduleGraph, checkSchedule, equivalentSchedules } from "./proof-schedules.mjs";
+
 const typedPrototype = Object.getPrototypeOf(Uint8Array.prototype);
 const viewTypes = new Map([
     Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
@@ -420,18 +424,19 @@ export function heapSession() {
 // Replay fresh scenarios. Choose the next nonempty task source, preserving FIFO
 // within each source. A job may append more work. The scenario supplies a
 // checkpoint for host work when required. Never replace the host Promise.
-export async function* schedules(create) {
+export async function* schedules(create, { nativeCheckpoint = false } = {}) {
     const pending = [[]];
     while (pending.length) {
         const prefix = pending.pop();
         const queues = new Map();
         const order = [];
-        function post(source, job) {
+        function post(source, job, { signal } = {}) {
             if (typeof source !== "string" || typeof job !== "function") throw new TypeError("Expected source name and callback");
             if (!queues.has(source)) queues.set(source, []);
-            queues.get(source).push(job);
+            queues.get(source).push({ job, signal });
         }
         const { finish, checkpoint } = create(post);
+        if (nativeCheckpoint) await new Promise(resolve => setImmediate(resolve));
         for (;;) {
             const ready = Array.from(queues.keys()).filter(k => queues.get(k).length);
             if (!ready.length) break;
@@ -441,8 +446,9 @@ export async function* schedules(create) {
                 for (const alternate of ready.slice(1).reverse()) pending.push([...order, alternate]);
             }
             order.push(source);
-            const job = queues.get(source).shift();
-            job();
+            const { job, signal } = queues.get(source).shift();
+            if (!signal?.aborted) job();
+            if (nativeCheckpoint) await new Promise(resolve => setImmediate(resolve));
             if (checkpoint) await checkpoint();
         }
         if (order.length < prefix.length) throw new Error("Scenario ended before replay prefix");

@@ -189,6 +189,7 @@ usage: tsrs --proof [--proof-mode gradual|strict|off] [--proof-emit-js <out.js>]
                    [--proof-no-assumptions] [--proof-no-trusted]
                    [--proof-strict-coverage] [--proof-reject-vacuous]
                    [--proof-equivalent before.ts after.ts]
+                   [--proof-refactor --base HEAD]
                    [--proof-public] [--proof-api-save file] [--proof-api-check file]
                    [--proof-jobs 1..64] [--proof-timeout-ms n] [--proof-memory-mb n]
                    [--proof-save-certificates <file.json>]
@@ -234,6 +235,8 @@ ones whose canonical name, source name or module path contains <text>;
 
 /// Run the proof command and return a process exit code.
 pub fn run(args: &[String]) -> i32 {
+    let mut refactor = false;
+    let mut base = None;
     let mut policy = crate::quality::Options::default();
     let mut mode = Mode::Gradual;
     let mut runtime_only = false;
@@ -263,7 +266,8 @@ pub fn run(args: &[String]) -> i32 {
             argument.split_once('=').map_or((argument.as_str(), None), |(k, v)| (k, Some(v)));
         if matches!(
             key,
-            "--proof-jobs"
+            "--base"
+                | "--proof-jobs"
                 | "--proof-timeout-ms"
                 | "--proof-memory-mb"
                 | "--proof-min-coverage"
@@ -278,6 +282,7 @@ pub fn run(args: &[String]) -> i32 {
                 return 1;
             };
             match (key, v.parse::<u32>()) {
+                ("--base", _) => base = Some(v.to_owned()),
                 ("--proof-jobs", Ok(n @ 1..=64)) => policy.limits.jobs = n as usize,
                 ("--proof-timeout-ms", Ok(n @ 1..=3_600_000)) => {
                     policy.limits.timeout = u64::from(n);
@@ -295,6 +300,7 @@ pub fn run(args: &[String]) -> i32 {
             continue;
         }
         let toggle = match argument.as_str() {
+            "--proof-refactor" => Some(&mut refactor),
             "--proof-quality" => Some(&mut policy.quality),
             "--proof-strength" => Some(&mut policy.strength),
             "--proof-infer" => Some(&mut policy.infer),
@@ -559,10 +565,17 @@ pub fn run(args: &[String]) -> i32 {
         files.push(argument.clone());
         index += 1;
     }
+    if base.is_some() && !refactor || refactor && policy.equivalent {
+        eprintln!(
+            "error: use --base only with --proof-refactor, separately from --proof-equivalent"
+        );
+        return 1;
+    }
+    policy.equivalent |= refactor;
     let _limits = crate::quality::configure(policy.limits);
     let _observations = crate::smt::record(policy.strength || policy.equivalent);
     if policy.equivalent {
-        if files.len() != 2
+        if files.len() != if refactor { 0 } else { 2 }
             || policy.analysis()
             || policy.api()
             || policy.coverage
@@ -582,10 +595,24 @@ pub fn run(args: &[String]) -> i32 {
             || function_filter.is_some()
             || trusted_base_output
         {
+            if refactor {
+                eprintln!(
+                    "error: --proof-refactor accepts a base revision, solver and compiler options and --proof-json, without file arguments"
+                );
+                return 1;
+            }
             eprintln!(
                 "error: --proof-equivalent requires two standalone input files and no other analysis or emission"
             );
             return 1;
+        }
+        if refactor {
+            return crate::refactor::run(
+                base.as_deref().unwrap_or("HEAD"),
+                &compiler_options,
+                mode,
+                json_output,
+            );
         }
         let load = |path: &str| {
             let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;

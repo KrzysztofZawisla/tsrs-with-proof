@@ -29,6 +29,7 @@ pub mod lower;
 mod mutations;
 mod names;
 pub mod quality;
+mod refactor;
 mod smt;
 pub mod vc;
 pub mod verify;

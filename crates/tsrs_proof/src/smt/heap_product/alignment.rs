@@ -88,10 +88,38 @@ fn initial_heap(
     Ok(relocated)
 }
 
+// Paired roots often force a correspondence even when every local was
+// renamed. Traverse matching edge labels without unfolding cycles. A path
+// or overwrite can invalidate a hint, so never restrict the search by it.
+fn rooted(l: &Side<'_>, r: &Side<'_>) -> BTreeMap<String, String> {
+    fn id(s: &str) -> Option<&str> {
+        s.strip_prefix("(obj ")?.strip_suffix(')')
+    }
+    let mut hints = BTreeMap::new();
+    let mut todo = l.exits.iter().zip(&r.exits).map(|(x, y)| (&x[2], &y[2])).collect::<Vec<_>>();
+    while let Some((x, y)) = todo.pop() {
+        let (Some(a), Some(b)) = (id(x), id(y)) else {
+            continue;
+        };
+        if hints.contains_key(b) {
+            continue;
+        }
+        hints.insert(b.to_owned(), a.to_owned());
+        if let (Some(left), Some(right)) = (l.edges.get(x), r.edges.get(y)) {
+            for (key, z) in left {
+                if let Some(w) = right.get(key) {
+                    todo.push((z, w));
+                }
+            }
+        }
+    }
+    hints
+}
 impl Plans {
     pub(super) fn new(l: &Side<'_>, r: &Side<'_>, script: &mut String) -> Result<Self, String> {
         let mut groups = BTreeMap::new();
         let mut other = names(r)?;
+        let paths = rooted(l, r);
         let mut addresses = vec![];
         let mut symbols = vec![];
         for (kind, left) in names(l)? {
@@ -115,8 +143,8 @@ impl Plans {
                 .filter_map(|k| Some((l.bindings.get(k.as_str())?, k.clone())))
                 .collect();
             for (i, key) in right.iter().enumerate() {
-                if let Some(hash) = r.bindings.get(key.as_str())
-                    && let Some(id) = hints.get(hash)
+                if let Some(id) =
+                    paths.get(key).or_else(|| hints.get(r.bindings.get(key.as_str())?))
                     && let Some(&j) = available.get(id)
                     && j >= i
                 {
@@ -177,6 +205,64 @@ impl Plans {
     pub(super) fn advance(&mut self) -> bool {
         self.groups.values_mut().any(Group::advance)
     }
+    // Quantify the images of fresh addresses instead of enumerating all
+    // permutations. A permutation must work for all cells on the same input.
+    pub(super) fn symbolic(&self, l: &Side<'_>, r: &Side<'_>, base: &str) -> Result<(), String> {
+        if !self.groups.values().any(|g| g.left.len() >= 4)
+            || [l, r]
+                .iter()
+                .any(|s| !s.events.is_empty() || s.layouts.iter().any(|x| !x.is_empty()))
+        {
+            return Err("not a plain graph".into());
+        }
+        let mut variables = String::new();
+        let mut legal = "(and true".to_owned();
+        for group in self.groups.values().filter(|g| g.left.len() > 1) {
+            let mut ids = vec![];
+            for id in &group.right {
+                let v = format!("image_{id}");
+                let _ = write!(variables, " ({v} Int)");
+                legal.push_str(" (or");
+                for cand in &group.left {
+                    let _ = write!(legal, " (= {v} {cand})");
+                }
+                legal.push(')');
+                ids.push(v);
+            }
+            let _ = write!(legal, " (distinct {})", ids.join(" "));
+        }
+        legal.push(')');
+        let mut defs = String::new();
+        let other = self.instantiate(r, &mut defs, usize::MAX)?;
+        let mut goal = format!("(forall ({variables}) (=> {legal} ");
+        let mut depth = 2;
+        for line in defs.lines() {
+            if let Some((id, body)) = definition(line) {
+                let (_, term) = body
+                    .strip_prefix("() ")
+                    .and_then(|s| s.split_once(' '))
+                    .ok_or("unsupported definition")?;
+                let _ = write!(goal, "(let (({id} {term}) ");
+            } else {
+                let term = line
+                    .strip_prefix("(assert ")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .ok_or("unsupported constraint")?;
+                let _ = write!(goal, "(=> {term} ");
+            }
+            depth += 1;
+        }
+        let diff = super::differences(l, &other, &mut String::new(), 1)?;
+        let bad = diff.concrete.into_iter().chain(diff.unknown).collect::<Vec<_>>().join(" ");
+        if bad.contains("relRank") {
+            return Err("ordered graph".into());
+        }
+        let _ = write!(goal, "(exists ((diffAddr Int)(diffKey V)) (or {bad}))");
+        goal.push_str(&")".repeat(depth));
+        // SAT or unknown only triggers the original checked search.
+        super::query(base, l.entry, &[goal], false)
+    }
+
     pub(super) fn instantiate<'a>(
         &self,
         right: &Side<'a>,
@@ -186,7 +272,14 @@ impl Plans {
         let mut names = BTreeMap::<String, String>::new();
         for group in self.groups.values() {
             for (key, i) in group.right.iter().zip(&group.indices) {
-                names.insert(key.clone(), group.left[*i].clone());
+                names.insert(
+                    key.clone(),
+                    if index == usize::MAX && group.left.len() > 1 {
+                        format!("image_{key}")
+                    } else {
+                        group.left[*i].clone()
+                    },
+                );
             }
         }
         let mut constraints = vec![];

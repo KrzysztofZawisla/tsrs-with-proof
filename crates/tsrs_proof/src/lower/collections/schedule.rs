@@ -167,6 +167,7 @@ impl Builder {
             return Err("duplicate event handler".into());
         }
         jobs.push(Job { parent, source, actions: Vec::new() });
+        let mut pending = Vec::new();
         for &stmt in block.as_block().statements().nodes() {
             if let Some((nested, params)) = operation(stmt, queue)? {
                 if nested == "on" || !annotations_for_node(self.file, stmt).is_empty() {
@@ -181,7 +182,13 @@ impl Builder {
                     jobs[index].actions.push(stmt);
                 } else {
                     if method == "on" {
-                        return Err("unsupported nested event registration".into());
+                        if nested != "microtask" {
+                            return Err(
+                                "only microtasks may be registered by a recurring source".into()
+                            );
+                        }
+                        self.register(&mut pending, None, queue, &nested, &params)?;
+                        continue;
                     }
                     self.register(jobs, Some(index), queue, &nested, &params)?;
                 }
@@ -190,6 +197,25 @@ impl Builder {
                     return Err("unsupported scheduled callback effect".into());
                 }
                 jobs[index].actions.push(stmt);
+            }
+        }
+        // Close each recurring turn under the microtask checkpoint. All
+        // roots precede the jobs they enqueue, preserving registration FIFO.
+        if !pending.is_empty() {
+            if pending.iter().any(|j| j.source.is_some()) {
+                return Err("posted task inside recurring microtask".into());
+            }
+            let mut queue = std::collections::VecDeque::from_iter(
+                (0..pending.len()).filter(|&i| pending[i].parent.is_none()),
+            );
+            while let Some(i) = queue.pop_front() {
+                jobs[index].actions.append(&mut pending[i].actions);
+                for (j, child) in pending.iter().enumerate() {
+                    self.spend()?;
+                    if child.parent == Some(i) {
+                        queue.push_back(j);
+                    }
+                }
             }
         }
         Ok(())

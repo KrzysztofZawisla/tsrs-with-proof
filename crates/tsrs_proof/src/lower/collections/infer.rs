@@ -102,6 +102,60 @@ pub(super) fn expand(node: P<Node>, anns: &mut Vec<Annotation>) -> Result<()> {
             anns.push(Annotation { kind: A::Decreases, text: format!("{a}.length"), ..seed });
         }
     }
+    // Infer a write frame only for direct operations on entry parameters.
+    // The usual frame checker still validates each access under aliases.
+    if !anns.iter().any(|a| matches!(a.kind, A::Modifies | A::Pure))
+        && stmts
+            .iter()
+            .all(|s| matches!(s.kind(), Kind::ExpressionStatement | Kind::ReturnStatement))
+    {
+        let params = node
+            .parameters()
+            .iter()
+            .filter_map(|p| ident(p.as_parameter_declaration().name()).ok())
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut writes = std::collections::BTreeSet::new();
+        let direct = stmts.iter().all(|s| {
+            if s.kind() == Kind::ReturnStatement {
+                return s.as_return_statement().expression().and_then(path).is_some();
+            }
+            if update(*s).is_none() {
+                return false;
+            }
+            let n = s.as_expression_statement().expression();
+            let slot = if n.kind() == Kind::BinaryExpression {
+                let prop = n.as_binary_expression().left().as_property_access_expression();
+                let Ok(owner) = ident(prop.expression()) else {
+                    return false;
+                };
+                if !params.contains(&owner) || path(n.as_binary_expression().right()).is_none() {
+                    return false;
+                }
+                path(n.as_binary_expression().left())
+            } else {
+                ident(
+                    n.as_call_expression()
+                        .expression()
+                        .as_property_access_expression()
+                        .expression(),
+                )
+                .ok()
+                .filter(|v| params.contains(v))
+            };
+            let Some(name) = slot else {
+                return false;
+            };
+            writes.insert(name);
+            true
+        });
+        if direct && !writes.is_empty() {
+            anns.push(Annotation {
+                kind: A::Modifies,
+                text: writes.into_iter().collect::<Vec<_>>().join(", "),
+                ..seed
+            });
+        }
+    }
     if posts.is_empty() {
         return Err("no collection relation inferred".into());
     }
