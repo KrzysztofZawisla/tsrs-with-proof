@@ -7,6 +7,7 @@ use crate::compiler::{
 use crate::ir::{Arithmetic, Function, Program, Stmt};
 use crate::vc::Mode;
 use crate::verify::ProjectFile;
+use std::collections::BTreeSet;
 use std::ops::Range;
 use tsrs_ast::{Kind, Node, SourceFile};
 use tsrs_core::P;
@@ -15,6 +16,7 @@ struct Edit {
     range: Range<usize>,
     replacement: String,
     label: String,
+    category: String,
 }
 fn visit(n: P<Node>, add: &mut impl FnMut(P<Node>, &str, &str)) {
     match n.kind() {
@@ -30,6 +32,8 @@ fn visit(n: P<Node>, add: &mut impl FnMut(P<Node>, &str, &str)) {
             let e = n.as_binary_expression();
             let op = e.operator_token();
             match op.kind() {
+                Kind::EqualsEqualsEqualsToken => add(op, "!==", "invert identity"),
+                Kind::ExclamationEqualsEqualsToken => add(op, "===", "invert identity"),
                 Kind::GreaterThanToken => add(op, ">=", "include boundary"),
                 Kind::LessThanToken => add(op, "<=", "include boundary"),
                 Kind::GreaterThanEqualsToken => add(op, ">", "exclude boundary"),
@@ -41,6 +45,12 @@ fn visit(n: P<Node>, add: &mut impl FnMut(P<Node>, &str, &str)) {
                     ) =>
                 {
                     add(e.right(), "null", "clear slot");
+                    if e.left().kind() == Kind::PropertyAccessExpression {
+                        let receiver = e.left().as_property_access_expression().expression();
+                        if receiver.kind() == Kind::Identifier {
+                            add(e.right(), receiver.as_identifier().text(), "link to self");
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -70,7 +80,7 @@ fn sites(file: P<SourceFile>, f: &Function) -> Vec<Edit> {
     };
     visit(body, &mut |node, replacement, reason| {
         let range = span(node);
-        if edits.len() >= 8
+        if edits.len() >= 512
             || file.text().get(range.clone()).is_none_or(|s| s == replacement || s.contains('@'))
         {
             return;
@@ -80,10 +90,25 @@ fn sites(file: P<SourceFile>, f: &Function) -> Vec<Edit> {
         edits.push(Edit {
             range,
             replacement: replacement.to_owned(),
+            category: reason.to_owned(),
             label: format!("{reason} at {}:{}", line + 1, col + 1),
         });
     });
-    edits
+    // Cover different effects even when a nested callback follows a long
+    // initializer. Then spend the remaining probes in source order.
+    let mut categories = BTreeSet::new();
+    let mut first = vec![];
+    let mut rest = vec![];
+    for edit in edits {
+        if categories.insert(edit.category.clone()) {
+            first.push(edit);
+        } else {
+            rest.push(edit);
+        }
+    }
+    first.extend(rest);
+    first.truncate(12);
+    first
 }
 fn compile(
     files: &[ProjectFile],
@@ -111,6 +136,20 @@ fn clauses(f: &Function) -> Vec<&str> {
         .flat_map(|q| q.lines().filter(|s| s.starts_with(";@contract ")))
         .collect()
 }
+fn has_loop(body: &[Stmt]) -> bool {
+    body.iter().any(|stmt| match stmt {
+        Stmt::While { .. } | Stmt::ForOfVar { .. } => true,
+        Stmt::Block(inner) => has_loop(inner),
+        Stmt::If { then_branch, else_branch, .. } => has_loop(then_branch) || has_loop(else_branch),
+        Stmt::Try { try_block, catch_block, finally_block, .. } => {
+            has_loop(try_block)
+                || catch_block.as_deref().is_some_and(has_loop)
+                || has_loop(finally_block)
+        }
+        _ => false,
+    })
+}
+
 pub fn probe(
     q: &mut Quality,
     p: &Program,
@@ -120,10 +159,7 @@ pub fn probe(
     mode: Mode,
 ) {
     for f in &p.functions {
-        if f.arithmetic != Arithmetic::Collections
-            && !f.is_async
-            && !f.body.iter().any(|s| matches!(s, Stmt::While { .. }))
-        {
+        if f.arithmetic != Arithmetic::Collections && !f.heap && !f.is_async && !has_loop(&f.body) {
             continue;
         }
         let Some(ev) = q.functions.get_mut(&f.name) else { continue };

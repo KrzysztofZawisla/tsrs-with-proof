@@ -331,6 +331,90 @@ impl Builder {
         Ok(state)
     }
 
+    // At a recurring boundary only the promoted lexical locations can
+    // change across turns. Use source names, never the fresh SSA numbers,
+    // to relate these locations between two executions.
+    fn event_point(
+        &mut self,
+        st: &State,
+        phase: &str,
+        source: Option<&str>,
+        thrown: Option<&Term>,
+    ) {
+        if !crate::smt::recording() {
+            return;
+        }
+        let mut cells = std::collections::BTreeMap::new();
+        for (name, value) in &st.env {
+            if value.0 == Ty::Binding
+                && let Some(v) = st.binding(name).and_then(|v| v.js().ok())
+            {
+                cells.insert(name, v);
+            }
+        }
+        let outcome = st.lexical.get("@promise");
+        if cells.len() + usize::from(outcome.is_some()) != st.lexical.len()
+            || !self.proxies.is_empty()
+            || !self.methods.is_empty()
+            || !st.shapes.is_empty()
+        {
+            self.script.push_str(";@abstract event-captures\n");
+            return;
+        }
+        let Ok(value) = thrown.or(outcome).map(Term::js).transpose() else {
+            self.script.push_str(";@abstract event-outcome\n");
+            return;
+        };
+        let value = value.as_deref().unwrap_or("undef");
+        let point =
+            [phase, &st.path, value, &st.heap, &st.sizes, &st.links, &st.order, &st.base_order];
+        let encoded =
+            serde_json::to_string(&(source, point, cells)).expect("serializable event state");
+        let _ = writeln!(self.script, ";@event {}", encoded.replace(';', "\\u003b"));
+    }
+
+    fn recurring_head(&mut self, st: &mut State, inv: &[P<Node>], body: P<Node>) -> Result<()> {
+        let total = self.total_queue.is_some();
+        self.event_point(st, if total { "untilSettled" } else { "run" }, None, None);
+        self.invariants(st, inv, false)?;
+        if crate::smt::recording() {
+            self.script.push_str(";@head-start\n");
+        }
+        self.havoc(st, body);
+        if total {
+            st.lexical.insert("@promise".into(), Term(Ty::Js, "undef".into()));
+        }
+        if crate::smt::recording() {
+            self.script.push_str(";@head-end\n");
+        }
+        self.invariants(st, inv, true)?;
+        self.event_point(st, "head", None, None);
+        Ok(())
+    }
+
+    fn recurring_step(&mut self, state: &State, job: &Job) -> Result<Vec<State>> {
+        let errors = self.errors.len();
+        let paths = self.steps(vec![state.clone()], &job.actions)?;
+        if crate::smt::recording() {
+            if paths.is_empty() && (errors == self.errors.len() || self.total_queue.is_some()) {
+                self.script.push_str(";@abstract missing-event\n");
+            }
+            // A throw during run terminates this particular event trace. The
+            // @total case instead checks synchronous throws infeasible before
+            // returning the promise, so only normal paths may be observed.
+            if self.total_queue.is_none() {
+                for i in errors..self.errors.len() {
+                    let (st, value) = self.errors[i].clone();
+                    self.event_point(&st, "throw", job.source.as_deref(), Some(&value));
+                }
+            }
+            for exit in &paths {
+                self.event_point(exit, "step", job.source.as_deref(), None);
+            }
+        }
+        Ok(paths)
+    }
+
     fn events(
         &mut self,
         mut state: State,
@@ -338,11 +422,9 @@ impl Builder {
         inv: &[P<Node>],
         body: P<Node>,
     ) -> Result<State> {
-        self.invariants(&mut state, inv, false)?;
-        self.havoc(&mut state, body);
-        self.invariants(&mut state, inv, true)?;
+        self.recurring_head(&mut state, inv, body)?;
         for job in jobs {
-            for mut exit in self.steps(vec![state.clone()], &job.actions)? {
+            for mut exit in self.recurring_step(&state, job)? {
                 self.invariants(&mut exit, inv, false)?;
             }
         }
@@ -360,14 +442,11 @@ impl Builder {
         body: P<Node>,
         rank: &str,
     ) -> Result<Vec<State>> {
-        self.invariants(&mut state, inv, false)?;
-        self.havoc(&mut state, body);
-        state.lexical.insert("@promise".into(), Term(Ty::Js, "undef".into()));
-        self.invariants(&mut state, inv, true)?;
+        self.recurring_head(&mut state, inv, body)?;
         let before = self.measure(&state, rank)?;
         let mut completed = Vec::new();
         for job in jobs {
-            for mut exit in self.steps(vec![state.clone()], &job.actions)? {
+            for mut exit in self.recurring_step(&state, job)? {
                 let pending = format!("(= {} undef)", exit.lexical["@promise"].1);
                 let mut next = exit.clone();
                 next.path = self.define("Bool", &format!("(and {} {pending})", exit.path));

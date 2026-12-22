@@ -1,54 +1,41 @@
-//! Coinduction at matching scalar loop heads. The bounded pass is only
-//! used for reachable differences or loops whose frontier is proved empty.
-use super::{Env, Function, Path, Query, Stmt, Transfers, Type, solve};
+//! Simultaneous coinduction at matching scalar loop heads. The bounded
+//! fallback uses only actual entries, never a speculative induction state.
+mod flow;
+
+use super::{BoolExpr, Env, Function, Path, Query, Stmt, Type, solve, watch};
+use flow::{Frontier, Graph};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-struct Loop<'a> {
-    prefix: &'a [Stmt],
-    test: &'a super::BoolExpr,
-    body: &'a [Stmt],
-    tail: &'a [Stmt],
-}
-fn fragment(body: &[Stmt]) -> bool {
-    body.iter().all(|s| match s {
-        Stmt::If { then_branch, else_branch, .. } => fragment(then_branch) && fragment(else_branch),
-        Stmt::Block(b) => fragment(b),
-        Stmt::Assign { .. }
-        | Stmt::Let { .. }
-        | Stmt::Continue
-        | Stmt::Break
-        | Stmt::Jump { depth: 0, .. }
-        | Stmt::Return(Some(_), _) => true,
-        _ => false,
-    })
-}
-fn split(f: &Function) -> Result<Option<Loop<'_>>, String> {
-    let Some(i) = f.body.iter().position(|s| matches!(s, Stmt::While { .. })) else {
-        return if super::analysis::pure(&f.body) {
-            Ok(None)
-        } else {
-            Err("unsupported control flow".into())
-        };
-    };
-    let Stmt::While { cond, body, first_var: None, .. } = &f.body[i] else {
-        return Err("unsupported loop head".into());
-    };
-    let prefix = &f.body[..i];
-    let tail = &f.body[i + 1..];
-    if !prefix.iter().all(|s| matches!(s, Stmt::Let { .. } | Stmt::Assign { .. }))
-        || !fragment(body)
-        || !super::analysis::pure(tail)
-    {
-        return Err("expected one top-level scalar loop and a pure suffix".into());
+fn check(q: &Query<'_>, bad: &[String], witness: Option<(&str, &str)>) -> Result<(), String> {
+    // Private heap accesses introduce guarded bounds obligations. Prove
+    // these separately, before interpreting a model as an output difference.
+    if !q.failures.is_empty() {
+        obligation(q, &q.failures, None).map_err(|why| {
+            if why.starts_with("Z3 found a counterexample") {
+                "could not establish private heap bounds or scalar assertions".to_owned()
+            } else {
+                why
+            }
+        })?;
     }
-    Ok(Some(Loop { prefix, test: cond, body, tail }))
+    obligation(q, bad, witness)
 }
 
-fn check(q: &Query<'_>, bad: &[String]) -> Result<(), String> {
-    if !q.failures.is_empty() || bad.is_empty() {
+fn obligation(q: &Query<'_>, bad: &[String], witness: Option<(&str, &str)>) -> Result<(), String> {
+    if bad.is_empty() {
         return Err("unsupported loop side conditions".into());
     }
-    let mut script = q.script.clone();
+    // A violated induction obligation or reachable frontier is not a
+    // counterexample. Request models only for concrete paired returns.
+    let mut script = if let Some((x, y)) = witness {
+        let mut script = q.script.clone();
+        watch(&mut script, "before", x);
+        watch(&mut script, "after", y);
+        script
+    } else {
+        q.script.split_inclusive('\n').filter(|s| !s.starts_with(";@watch ")).collect()
+    };
     let _ = writeln!(script, "(assert (or {}))\n{}", bad.join(" "), q.check_command());
     if script.len() > 2_000_000 {
         return Err("loop comparison budget exceeded".into());
@@ -57,138 +44,126 @@ fn check(q: &Query<'_>, bad: &[String]) -> Result<(), String> {
     solve(&script, &mut warnings)?;
     warnings.first().map_or(Ok(()), |w| Err(w.clone()))
 }
-fn different(a: &[(String, String)], b: &[(String, String)]) -> Result<Vec<String>, String> {
-    if a.len().saturating_mul(b.len()) > 4096 {
-        return Err("too many paired exits".into());
-    }
-    let mut bad = vec!["false".to_owned()];
-    for (g, x) in a {
-        for (h, y) in b {
-            bad.push(format!("(and {g} {h} (distinct {x} {y}))"));
-        }
-    }
-    Ok(bad)
-}
-fn step(
-    q: &mut Query<'_>,
-    l: &Loop<'_>,
-    state: Env,
-    guard: &str,
-) -> Result<(Vec<Path>, Vec<Path>), String> {
-    let test = q.boolean(l.test, &state)?;
-    let enter = q.define(Type::Boolean, Some(&format!("(and {guard} {test})")))?;
-    let exit = q.define(Type::Boolean, Some(&format!("(and {guard} (not {test}))")))?;
-    q.loops.push(Transfers::default());
-    let mut next = q.execute(l.body, vec![(state.clone(), enter)])?;
-    let Transfers { mut exits, back_edges } = q.loops.pop().ok_or("lost loop frame")?;
-    next.extend(back_edges);
-    for (env, _) in next.iter_mut().chain(&mut exits) {
-        env.retain(|k, _| state.contains_key(k));
-    }
-    exits.push((state, exit));
-    Ok((next, exits))
-}
-fn finish(q: &mut Query<'_>, tail: &[Stmt], paths: Vec<Path>) -> Result<(), String> {
-    if !q.execute(tail, paths)?.is_empty() {
-        return Err("loop suffix falls through".into());
+
+fn same_shape(a: &Env, b: &Env) -> Result<(), String> {
+    if !a.iter().map(|(k, (ty, _))| (k, ty)).eq(b.iter().map(|(k, (ty, _))| (k, ty))) {
+        return Err("loop bindings or sorts differ".into());
     }
     Ok(())
 }
-fn bounded(
-    q: &mut Query<'_>,
-    f: &Function,
-    l: Option<&Loop<'_>>,
-    env: &Env,
-    depth: usize,
-) -> Result<Vec<String>, String> {
-    let Some(l) = l else {
-        finish(q, &f.body, vec![(env.clone(), "true".into())])?;
-        return Ok(vec![]);
-    };
-    let mut states = q.execute(l.prefix, vec![(env.clone(), "true".into())])?;
-    for _ in 0..depth {
-        let mut following = vec![];
-        for (s, g) in states {
-            let (next, exits) = step(q, l, s, &g)?;
-            finish(q, l.tail, exits)?;
-            following.extend(next);
-            if following.len() > 64 {
-                return Err("loop frontier too large".into());
+
+#[derive(Default)]
+struct Product {
+    heads: BTreeMap<usize, Env>,
+    pending: Vec<usize>,
+    bad: Vec<String>,
+}
+
+impl Product {
+    // Both sides must make the same observation: return the same value or
+    // reach the same cut with equal bindings. Matching the guards is essential:
+    // an infinite execution on one side must not match a return on the other.
+    fn relate(&mut self, a: &Frontier, b: &Frontier) -> Result<(), String> {
+        match (&a.result, &b.result) {
+            (Some((g, _)), Some((h, _))) => {
+                self.bad.push(format!("(distinct {g} {h})"));
+                self.bad.push(a.difference(b));
+            }
+            (Some((guard, _)), None) | (None, Some((guard, _))) => self.bad.push(guard.clone()),
+            (None, None) => {}
+        }
+        for (&id, (s, g)) in &a.heads {
+            let Some((t, h)) = b.heads.get(&id) else {
+                self.bad.push(g.clone());
+                continue;
+            };
+            same_shape(s, t)?;
+            if let Some(head) = self.heads.get(&id) {
+                same_shape(s, head)?;
+            } else {
+                self.heads.insert(id, s.clone());
+                self.pending.push(id);
+            }
+            self.bad.push(format!("(distinct {g} {h})"));
+            for (name, (_, x)) in s {
+                let y = &t[name].1;
+                if x != y {
+                    self.bad.push(format!("(and {g} {h} (distinct {x} {y}))"));
+                }
             }
         }
-        states = following;
-    }
-    Ok(states.into_iter().map(|(_, g)| g).collect())
-}
-fn equal_state(a: &Env, b: &Env) -> Result<String, String> {
-    if !a.keys().eq(b.keys()) {
-        return Err("loop bindings differ".into());
-    }
-    let mut eq = String::from("(and true");
-    for (name, (ty, x)) in a {
-        let (other, y) = &b[name];
-        if ty != other {
-            return Err("loop sorts differ".into());
-        }
-        let _ = write!(eq, " (= {x} {y})");
-    }
-    eq.push(')');
-    Ok(eq)
-}
-fn induct(q: &mut Query<'_>, a: &Loop<'_>, b: &Loop<'_>, env: &Env) -> Result<(), String> {
-    let mut init = |l: &Loop<'_>| {
-        q.execute(l.prefix, vec![(env.clone(), "true".into())])?
-            .pop()
-            .map(|s| s.0)
-            .ok_or_else(|| "missing head".to_owned())
-    };
-    let mut head = init(a)?;
-    let other = init(b)?;
-    let mut bad = vec![format!("(not {})", equal_state(&head, &other)?)];
-    // The induction state is arbitrary. No user invariant is assumed.
-    for (ty, sym) in head.values_mut() {
-        *sym = q.define(*ty, None)?;
-    }
-    let mut transfer = |l: &Loop<'_>| -> Result<_, String> {
-        let (next, exits) = step(q, l, head.clone(), "true")?;
-        finish(q, l.tail, exits)?;
-        Ok((next, std::mem::take(&mut q.returns)))
-    };
-    let (left, x) = transfer(a)?;
-    let (right, y) = transfer(b)?;
-    bad.extend(different(&x, &y)?);
-    for (back, returns) in [(&left, &y), (&right, &x)] {
-        for (_, g) in back {
-            for (h, _) in returns {
-                bad.push(format!("(and {g} {h})"));
+        for (id, (_, h)) in &b.heads {
+            if !a.heads.contains_key(id) {
+                self.bad.push(h.clone());
             }
         }
+        Ok(())
     }
-    for (s, g) in &left {
-        for (t, h) in &right {
-            bad.push(format!("(and {g} {h} (not {}))", equal_state(s, t)?));
-        }
-    }
-    check(q, &bad)
 }
-pub(super) fn compare(q: &Query<'_>, a: &Function, b: &Function, env: &Env) -> Result<(), String> {
-    let (l, r) = (split(a)?, split(b)?);
-    if let (Some(x), Some(y)) = (&l, &r) {
-        let mut trial = q.clone();
-        if induct(&mut trial, x, y, env).is_ok() {
-            return Ok(());
+
+fn induct(q: &mut Query<'_>, a: &Graph<'_>, b: &Graph<'_>, env: &Env) -> Result<(), String> {
+    let mut proof = Product::default();
+    proof.relate(&a.start(q, env)?, &b.start(q, env)?)?;
+    while let Some(id) = proof.pending.pop() {
+        // Check every encountered pair once from an arbitrary shared state.
+        // Its exits may reach siblings, nested loops or enclosing heads.
+        // No source invariant, rank or assumption about termination is used.
+        let mut head = proof.heads[&id].clone();
+        for (ty, symbol) in head.values_mut() {
+            *symbol = q.define(*ty, None)?;
         }
+        let mut step = |graph: &Graph<'_>| -> Result<_, String> {
+            let mut out = Frontier::default();
+            graph.resume(q, id, (head.clone(), "true".into()), &mut out)?;
+            Ok(out)
+        };
+        proof.relate(&step(a)?, &step(b)?)?;
     }
-    for depth in [1, 2, 5] {
-        let mut trial = q.clone();
-        let mut frontier = bounded(&mut trial, a, l.as_ref(), env, depth)?;
-        let left = std::mem::take(&mut trial.returns);
-        frontier.extend(bounded(&mut trial, b, r.as_ref(), env, depth)?);
-        let right = std::mem::take(&mut trial.returns);
-        check(&trial, &different(&left, &right)?)?;
-        if frontier.is_empty() || check(&trial, &frontier).is_ok() {
+    check(q, &proof.bad, None)
+}
+
+fn bounded(q: &mut Query<'_>, a: &Graph<'_>, b: &Graph<'_>, env: &Env) -> Result<(), String> {
+    let mut left = a.start(q, env)?;
+    let mut right = b.start(q, env)?;
+    // One unit advances a path through one loop test, at any nesting level.
+    // Retain earlier returns so different iteration counts can still match.
+    for depth in 1..=20 {
+        left.advance(a, q)?;
+        right.advance(b, q)?;
+        let finished = left.heads.is_empty() && right.heads.is_empty();
+        if !finished && !matches!(depth, 1 | 2 | 5 | 10 | 20) {
+            continue;
+        }
+        if let (Some((_, x)), Some((_, y))) = (&left.result, &right.result) {
+            check(q, &[left.difference(&right)], Some((x, y)))?;
+            if finished {
+                return Ok(());
+            }
+        } else {
+            if finished {
+                return Err("missing scalar returns".into());
+            }
+            continue;
+        }
+        let frontier = left
+            .heads
+            .values()
+            .chain(right.heads.values())
+            .map(|(_, guard)| guard.clone())
+            .collect::<Vec<_>>();
+        if obligation(q, &frontier, None).is_ok() {
             return Ok(());
         }
     }
     Err("loop induction inconclusive and bounded frontier still reachable or unknown".into())
+}
+
+pub(super) fn compare(q: &Query<'_>, a: &Function, b: &Function, env: &Env) -> Result<(), String> {
+    let left = Graph::build(&a.body)?;
+    let right = Graph::build(&b.body)?;
+    if (left.has_heads() || right.has_heads()) && induct(&mut q.clone(), &left, &right, env).is_ok()
+    {
+        return Ok(());
+    }
+    bounded(&mut q.clone(), &left, &right, env)
 }

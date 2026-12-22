@@ -1,21 +1,24 @@
-//! Relational checking of trusted collection lowerer output. Share the
-//! declarations and constraints for inputs, allocations and task ranks.
-//! After divergence only deterministic definitions are admitted.
+//! Product of two typed collection executions with shared input identities.
+use super::proxy_product::{self, Layout};
 use super::{Function, solve, watch};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-type Observation = [String; 8];
-struct Side<'a> {
-    prefix: String,
-    code: Vec<&'a str>,
-    exits: Vec<Observation>,
-    events: Vec<Observation>,
-    handlers: Vec<&'a str>,
-    entry: &'a str,
-    watches: Vec<&'a str>,
+pub(super) type Observation = [String; 8];
+#[derive(Clone)]
+pub(super) struct Side<'a> {
+    pub(super) prefix: String,
+    pub(super) code: Vec<&'a str>,
+    pub(super) exits: Vec<Observation>,
+    pub(super) events: Vec<Observation>,
+    pub(super) layouts: Vec<Layout>,
+    exit_layouts: Vec<usize>,
+    event_layouts: Vec<usize>,
+    pub(super) bindings: std::collections::BTreeMap<&'a str, &'a str>,
+    pub(super) entry: &'a str,
+    pub(super) watches: Vec<&'a str>,
 }
-fn side(f: &Function) -> Result<Side<'_>, String> {
+pub(super) fn side(f: &Function) -> Result<Side<'_>, String> {
     let Some([q]) = f.collection_query.as_deref() else {
         return Err("expected one non-recursive collection query".into());
     };
@@ -48,7 +51,10 @@ fn side(f: &Function) -> Result<Side<'_>, String> {
         code: vec![],
         exits: vec![],
         events: vec![],
-        handlers: vec![],
+        layouts: vec![],
+        exit_layouts: vec![],
+        event_layouts: vec![],
+        bindings: std::collections::BTreeMap::new(),
         entry,
         watches: prefix.lines().filter(|l| l.starts_with(";@watch ")).collect(),
     };
@@ -56,20 +62,32 @@ fn side(f: &Function) -> Result<Side<'_>, String> {
         .lines()
         .filter_map(|s| s.strip_prefix(";@couple ")?.split_whitespace().next())
         .collect();
+    let mut head = false;
     for line in body.lines() {
+        if line == ";@head-start" {
+            head = true;
+        }
+        if line == ";@head-end" {
+            head = false;
+        }
         if let Some(json) = line.strip_prefix(";@observe ") {
             let observation: Observation = serde_json::from_str(json).map_err(|e| e.to_string())?;
             if matches!(observation[0].as_str(), "return" | "throw") {
+                side.exit_layouts.push(side.layouts.len());
                 side.exits.push(observation);
             } else {
+                side.event_layouts.push(side.layouts.len());
                 side.events.push(observation);
             }
-        } else if line.starts_with(";@handler ") {
-            side.handlers.push(line);
-        } else if line.starts_with(";@abstract ") {
+        } else if let Some(json) = line.strip_prefix(";@layout ") {
+            side.layouts.push(serde_json::from_str(json).map_err(|e| e.to_string())?);
+        } else if let Some(binding) = line.strip_prefix(";@bind ") {
+            let (id, hash) = binding.split_once(' ').ok_or("invalid binding record")?;
+            side.bindings.entry(id).or_insert(hash);
+        } else if line.starts_with(";@abstract ") && line != ";@abstract recurring" {
             return Err(format!("unsupported observation {line}"));
         } else if let Some(decl) = line.strip_prefix("(declare-const ") {
-            if !coupled.contains(decl.split_whitespace().next().unwrap_or("")) {
+            if !head && !coupled.contains(decl.split_whitespace().next().unwrap_or("")) {
                 return Err("cannot couple abstract heap or external choices".into());
             }
             side.code.push(line);
@@ -81,7 +99,10 @@ fn side(f: &Function) -> Result<Side<'_>, String> {
             side.code.push(line);
         }
     }
-    if side.exits.is_empty() || side.exits.len() > 64 || side.events.len() > 512 {
+    if side.layouts.len() != side.exits.len() + side.events.len() {
+        return Err("incomplete layout observations".into());
+    }
+    if side.exits.is_empty() || side.exits.len() > 128 || side.events.len() > 4096 {
         return Err("empty or oversized observation set".into());
     }
     Ok(side)
@@ -89,7 +110,10 @@ fn side(f: &Function) -> Result<Side<'_>, String> {
 
 // Identifiers in lowerer terms are generated ASCII atoms. Preserve quoted
 // string data and rename only whole identifiers defined after the split.
-fn rename(text: &str, names: &BTreeSet<&str>) -> String {
+pub(super) fn rename_with_prefix(text: &str, names: &BTreeSet<&str>, prefix: &str) -> String {
+    substitute(text, |atom| names.contains(atom).then(|| format!("{prefix}{atom}")))
+}
+fn substitute(text: &str, mut lookup: impl FnMut(&str) -> Option<String>) -> String {
     let mut out = String::new();
     for (i, piece) in text.split('"').enumerate() {
         if i > 0 {
@@ -101,15 +125,17 @@ fn rename(text: &str, names: &BTreeSet<&str>) -> String {
         }
         for token in piece.split_inclusive(['(', ')', ' ', '\t']) {
             let name = token.trim_end_matches(['(', ')', ' ', '\t']);
-            if names.contains(name) {
-                out.push_str("rhs_");
+            if let Some(new) = lookup(name) {
+                out.push_str(&new);
+                out.push_str(&token[name.len()..]);
+            } else {
+                out.push_str(token);
             }
-            out.push_str(token);
         }
     }
     out
 }
-fn mismatch(a: &Observation, b: &Observation) -> String {
+pub(super) fn mismatch(a: &Observation, b: &Observation) -> String {
     if a[0] != b[0] {
         return "true".into();
     }
@@ -146,6 +172,135 @@ fn mismatch(a: &Observation, b: &Observation) -> String {
     goal.push(')');
     goal
 }
+pub(super) const SELECTORS: &str = "(declare-const diffAddr Int)\n(declare-const diffKey V)\n(declare-const otherKey V)\n(define-fun relRank ((ord Order)(base Order)(k V)) Int (let ((stamp (select (select ord diffAddr) (key k)))) (ite (> stamp 0) stamp (- (abs (select (select base diffAddr) (key k)))))))\n";
+mod alignment;
+const MAX_PRODUCT_BYTES: usize = 4_000_000;
+fn selectors(text: &str, index: usize) -> String {
+    if index == 0 {
+        return text.to_owned();
+    }
+    substitute(text, |atom| {
+        matches!(atom, "diffAddr" | "diffKey" | "otherKey" | "relRank")
+            .then(|| format!("p{index}_{atom}"))
+    })
+}
+#[derive(Default)]
+struct Difference {
+    concrete: Vec<String>,
+    layout: Vec<String>,
+    events: Vec<String>,
+    unknown: Vec<String>,
+}
+impl Difference {
+    fn pair(
+        &mut self,
+        event: bool,
+        guard: &str,
+        (x, l): (&Observation, &Layout),
+        (y, r): (&Observation, &Layout),
+    ) {
+        let goals = if event { &mut self.events } else { &mut self.concrete };
+        goals.push(format!("(and {guard} {})", mismatch(x, y)));
+        match proxy_product::compare(l, r) {
+            Ok(goal) if goal != "false" => self.layout.push(format!("(and {guard} {goal})")),
+            Err(_) => self.unknown.push(guard.to_owned()),
+            _ => {}
+        }
+    }
+}
+// Compare events by their ordinal within the active path. The same trap can
+// appear in both arms of a branch on only one side of the product.
+fn ordinals(script: &mut String, id: &str, events: &[Observation]) -> Vec<String> {
+    let mut ord = vec!["0".to_owned()];
+    for (i, event) in events.iter().enumerate() {
+        let name = format!("ordinal_{id}_{i}");
+        let _ =
+            writeln!(script, "(define-fun {name} () Int (+ {} (ite {} 1 0)))", ord[i], event[1]);
+        ord.push(name);
+    }
+    ord
+}
+fn differences(
+    l: &Side<'_>,
+    r: &Side<'_>,
+    script: &mut String,
+    index: usize,
+) -> Result<Difference, String> {
+    let mut diff = Difference::default();
+    for (i, x) in l.exits.iter().enumerate() {
+        for (j, y) in r.exits.iter().enumerate() {
+            diff.pair(
+                false,
+                &format!("(and {} {})", x[1], y[1]),
+                (x, &l.layouts[l.exit_layouts[i]]),
+                (y, &r.layouts[r.exit_layouts[j]]),
+            );
+        }
+    }
+    let aligned = l.events.len() == r.events.len()
+        && l.events.iter().zip(&r.events).all(|(x, y)| x[1] == y[1]);
+    if aligned {
+        for (i, (x, y)) in l.events.iter().zip(&r.events).enumerate() {
+            diff.pair(
+                true,
+                &x[1],
+                (x, &l.layouts[l.event_layouts[i]]),
+                (y, &r.layouts[r.event_layouts[i]]),
+            );
+        }
+    } else {
+        if l.events.len().saturating_mul(r.events.len()) > 16_384 {
+            return Err("event alignment budget exceeded".into());
+        }
+        let a = ordinals(script, &format!("l{index}"), &l.events);
+        let b = ordinals(script, &format!("r{index}"), &r.events);
+        diff.events.push(format!("(distinct {} {})", a[l.events.len()], b[r.events.len()]));
+        for (i, x) in l.events.iter().enumerate() {
+            for (j, y) in r.events.iter().enumerate() {
+                diff.pair(
+                    true,
+                    &format!("(and {} {} (= {} {}))", x[1], y[1], a[i], b[j]),
+                    (x, &l.layouts[l.event_layouts[i]]),
+                    (y, &r.layouts[r.event_layouts[j]]),
+                );
+            }
+        }
+    }
+    for (label, side) in [("before", l), ("after", r)] {
+        let mut guards = vec![];
+        for (i, obs) in side.exits.iter().enumerate() {
+            guards.push(obs[1].as_str());
+            if index == 0 {
+                watch(
+                    script,
+                    &format!("{label}[{i}].cell"),
+                    &format!("(select (select {} diffAddr) diffKey)", obs[3]),
+                );
+                watch(script, &format!("{label}[{i}].active"), &obs[1]);
+                watch(script, &format!("{label}[{i}].value"), &obs[2]);
+            }
+        }
+        if !guards.contains(&"true") {
+            diff.unknown.push(format!("(not (or {}))", guards.join(" ")));
+        }
+    }
+    Ok(diff)
+}
+fn query(script: &str, entry: &str, goals: &[String], report: bool) -> Result<(), String> {
+    let script = format!(
+        "{script};@entry {entry}\n(assert (and {entry} {}))\n(check-sat-using (then (using-params simplify :blast-select-store true :expand-select-ite true) solve-eqs elim-term-ite simplify smt))",
+        goals.join(" ")
+    );
+    if script.len() > MAX_PRODUCT_BYTES {
+        return Err("heap product too large".into());
+    }
+    let mut warnings = vec![];
+    super::decide(&script, &mut warnings, report)?;
+    if !warnings.is_empty() {
+        return Err("inconclusive entry feasibility".into());
+    }
+    Ok(())
+}
 pub(super) fn compare(a: &Function, b: &Function) -> Result<(), String> {
     if a.is_async != b.is_async
         || a.params != b.params
@@ -155,112 +310,77 @@ pub(super) fn compare(a: &Function, b: &Function) -> Result<(), String> {
     {
         return Err("incompatible collection signatures".into());
     }
+    if super::schedule_product::applies(a) || super::schedule_product::applies(b) {
+        return super::schedule_product::compare(a, b);
+    }
     let l = side(a)?;
-    let mut r = side(b)?;
+    let r = side(b)?;
     if l.prefix != r.prefix || l.entry != r.entry {
         return Err("collection entry domains or signatures differ".into());
     }
-    let common = l.code.iter().zip(&r.code).take_while(|(a, b)| a == b).count();
-    let mut names = BTreeSet::new();
-    for tail in [&l.code[common..], &r.code[common..]] {
-        for line in tail {
-            if !line.starts_with("(define-fun ") {
-                return Err("allocation, abstraction or schedule constraints diverged".into());
-            }
-        }
-    }
-    for line in &r.code[common..] {
-        names.insert(line.split_whitespace().nth(1).ok_or("invalid definition")?);
-    }
     let mut script = l.prefix.clone();
     script.push('\n');
-    for line in &l.code {
-        let _ = writeln!(script, "{line}");
-    }
-    for line in &r.code[common..] {
-        let _ = writeln!(script, "{}", rename(line, &names));
-    }
-    for obs in r.exits.iter_mut().chain(&mut r.events) {
-        for term in &mut obs[1..] {
-            *term = rename(term, &names);
-        }
-    }
+    let mut plans = alignment::Plans::new(&l, &r, &mut script)?;
     for line in &l.watches {
         let _ = writeln!(script, "{line}");
     }
-    let _ = writeln!(script, ";@entry {}", l.entry);
-    script.push_str("(declare-const diffAddr Int)\n(declare-const diffKey V)\n(declare-const otherKey V)\n(define-fun relRank ((ord Order)(base Order)(k V)) Int (let ((stamp (select (select ord diffAddr) (key k)))) (ite (> stamp 0) stamp (- (abs (select (select base diffAddr) (key k)))))))\n");
     watch(&mut script, "heap.address", "diffAddr");
     watch(&mut script, "heap.key", "diffKey");
-    let mut bad = vec![];
-    let mut guard_changes = vec![];
-    for (label, side) in [("before", &l), ("after", &r)] {
-        let mut guards = vec![];
-        for (i, obs) in side.exits.iter().enumerate() {
-            guards.push(obs[1].as_str());
-            watch(
-                &mut script,
-                &format!("{label}[{i}].cell"),
-                &format!("(select (select {} diffAddr) diffKey)", obs[3]),
-            );
-            watch(&mut script, &format!("{label}[{i}].active"), &obs[1]);
-            watch(&mut script, &format!("{label}[{i}].value"), &obs[2]);
+    let mut violations = vec![];
+    let mut certain = vec![];
+    let mut has_unknown = false;
+    // A counterexample must defeat every bijection on ONE common input and
+    // schedule. Each bijection may have its own distinguishing heap cell.
+    // UNSAT for a subset of mappings is already a sound positive result.
+    let mut budget = 0;
+    for index in 0.. {
+        let other = plans.instantiate(&r, &mut script, index)?;
+        script.push_str(&selectors(SELECTORS, index));
+        let diff = differences(&l, &other, &mut script, index)?;
+        // Report the kind of observation that distinguishes the first
+        // correspondence, even when both functions return the same object.
+        let mut known = "(or false".to_owned();
+        for (name, terms) in
+            [("exit", diff.concrete), ("event", diff.events), ("layout", diff.layout)]
+        {
+            if terms.is_empty() {
+                continue;
+            }
+            let key = format!("diff_{name}_{index}");
+            let goal = selectors(&terms.join(" "), index);
+            let _ = writeln!(script, "(define-fun {key} () Bool (or {goal}))");
+            if index == 0 {
+                watch(&mut script, &format!("difference.{name}"), &key);
+            }
+            let _ = write!(known, " {key}");
         }
-        // Missing paths are never evidence of a difference or equivalence.
-        let coverage = format!(
-            "{script}(assert (and {} (not (or {}))))\n(check-sat)",
-            l.entry,
-            guards.join(" ")
-        );
-        if guards != ["true"] && solve(&coverage, &mut vec![]).is_err() {
-            return Err(format!("{label} exit coverage inconclusive"));
+        known.push(')');
+        let unknown = diff.unknown.join(" ");
+        has_unknown |= !unknown.is_empty();
+        let _ = writeln!(script, "(define-fun difference{index} () Bool {known})");
+        certain.push(format!("difference{index}"));
+        violations.push(format!("(or difference{index} {unknown})"));
+        budget += violations[index].len();
+        if script.len() + budget > MAX_PRODUCT_BYTES {
+            return Err("heap bijection search budget exhausted".into());
+        }
+        let more = plans.advance();
+        if more && !matches!(index, 0 | 7 | 63 | 511) {
+            continue;
+        }
+        let result = query(&script, l.entry, &violations, !more && !has_unknown);
+        if !matches!(&result, Err(e) if e.starts_with("Z3 found a counterexample")) {
+            return result;
+        }
+        if !more {
+            if !has_unknown {
+                return result;
+            }
+            return match query(&script, l.entry, &certain, true) {
+                Ok(()) => Err("inconclusive layout, handler or exit coverage".into()),
+                other => other,
+            };
         }
     }
-    for x in &l.exits {
-        for y in &r.exits {
-            bad.push(format!("(and {} {} {})", x[1], y[1], mismatch(x, y)));
-        }
-    }
-    if l.events.len() != r.events.len() {
-        return Err("unaligned Proxy or queue trace".into());
-    }
-    for (x, y) in l.events.iter().zip(&r.events) {
-        if x[0] != y[0] {
-            return Err("unaligned Proxy or queue events".into());
-        }
-        if x[1] != y[1] {
-            guard_changes.push(format!("(distinct {} {})", x[1], y[1]));
-        }
-        bad.push(format!("(and {} {} {})", x[1], y[1], mismatch(x, y)));
-    }
-    if !guard_changes.is_empty() {
-        let alignment = format!(
-            "{script}(assert (and {} (or {})))\n(check-sat)",
-            l.entry,
-            guard_changes.join(" ")
-        );
-        if solve(&alignment, &mut vec![]).is_err() {
-            return Err("unaligned event guards".into());
-        }
-    }
-    let _ = writeln!(
-        script,
-        "(assert (and {} (or {})))\n(check-sat-using (then simplify solve-eqs elim-term-ite simplify smt))",
-        l.entry,
-        bad.join(" ")
-    );
-    if script.len() > 4_000_000 {
-        return Err("heap product too large".into());
-    }
-    let mut warnings = vec![];
-    solve(&script, &mut warnings)?;
-    if !warnings.is_empty() {
-        return Err("inconclusive entry feasibility".into());
-    }
-    if l.handlers != r.handlers
-        || (!l.handlers.is_empty() && (!names.is_empty() || l.code.len() != common))
-    {
-        return Err("unmatched handler or event guards".into());
-    }
-    Ok(())
+    unreachable!()
 }

@@ -543,7 +543,7 @@ fn proof_equivalence_and_contract_strength() {
     let diff = compare("return x+0;");
     assert!(!diff.status.success());
     assert!(String::from_utf8_lossy(&diff.stdout).contains("counterexample"), "{diff:?}");
-    let unsupported = compare("while(x>0){while(x>1){x=x-1;}x=x-1;}return x;");
+    let unsupported = compare("\n// @assume x > 0\nreturn x;");
     assert!(!unsupported.status.success());
     assert!(String::from_utf8_lossy(&unsupported.stdout).contains(r#""equivalent":null"#));
     std::fs::write(
@@ -557,31 +557,40 @@ fn proof_equivalence_and_contract_strength() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[test]
-fn proof_products_cover_loops_aliased_heaps_traps_and_schedules() {
-    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
-        return;
+struct ProductCheck(std::path::PathBuf);
+
+impl ProductCheck {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("tsrs-products-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
     }
-    let dir = std::env::temp_dir().join(format!("tsrs-products-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let invoke = |args: &[&str]| {
+
+    fn invoke(&self, args: &[&str]) -> std::process::Output {
         Command::new(env!("CARGO_BIN_EXE_tsrs"))
-            .current_dir(&dir)
+            .current_dir(&self.0)
             .arg("--proof")
             .args(args)
             .output()
             .unwrap()
-    };
-    let compare = |a: &str, b: &str, expected: &str| {
-        std::fs::write(dir.join("a.ts"), a).unwrap();
-        std::fs::write(dir.join("b.ts"), b).unwrap();
-        let out = invoke(&["--proof-equivalent", "a.ts", "b.ts", "--proof-json"]);
+    }
+
+    fn compare(&self, a: &str, b: &str, expected: &str) -> String {
+        std::fs::write(self.0.join("a.ts"), a).unwrap();
+        std::fs::write(self.0.join("b.ts"), b).unwrap();
+        let out = self.invoke(&["--proof-equivalent", "a.ts", "b.ts", "--proof-json"]);
         let text = String::from_utf8_lossy(&out.stdout);
         assert_eq!(out.status.success(), expected == "true", "{text} {:?}", out.stderr);
         assert!(text.contains(&format!(r#""equivalent":{expected}"#)), "{text}");
-    };
-    let strength = |label: &str| {
-        let out = invoke(&["--proof-strength", "a.ts"]);
+        if expected == "false" {
+            assert!(text.contains("counterexample"), "{text}");
+        }
+        text.into_owned()
+    }
+
+    fn survivor(&self, a: &str, label: &str) {
+        std::fs::write(self.0.join("a.ts"), a).unwrap();
+        let out = self.invoke(&["--proof-strength", "a.ts"]);
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(
             out.status.success()
@@ -589,31 +598,44 @@ fn proof_products_cover_loops_aliased_heaps_traps_and_schedules() {
             "{text} {:?}",
             out.stderr
         );
-    };
+    }
+}
+
+impl Drop for ProductCheck {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn proof_products_cover_loops_aliased_heaps_traps_and_schedules() {
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    let check = ProductCheck::new("basic");
     let looped = "function f(x:boolean):boolean{while(x){x=false;}return x;}";
-    compare(looped, &looped.replace("x=false;", "x=!x;"), "true");
-    compare(looped, &looped.replace("return x;", "return true;"), "false");
-    std::fs::write(dir.join("a.ts"), format!("// @ensures result || !result\n{looped}")).unwrap();
-    strength("return true");
+    check.compare(looped, &looped.replace("x=false;", "x=!x;"), "true");
+    check.compare(looped, &looped.replace("return x;", "return true;"), "false");
+    check.survivor(&format!("// @ensures result || !result\n{looped}"), "return true");
     let endless = "function f(x:boolean):boolean{while(x){x=true;}return false;}";
-    compare(endless, "function f(x:boolean):boolean{return false;}", "null");
+    check.compare(endless, "function f(x:boolean):boolean{return false;}", "null");
     let record = "// @collections\n// @ensures result === a\nexport function f(a: { value: unknown },b:object):object{a.value=b;return a;}";
-    compare(record, &record.replace("a.value=b;", "const c=b;a.value=c;"), "true");
-    compare(record, &record.replace("a.value=b;", "a.value=a;"), "false");
-    strength("omit effect");
+    check.compare(record, &record.replace("a.value=b;", "const c=b;a.value=c;"), "true");
+    check.compare(record, &record.replace("a.value=b;", "a.value=a;"), "false");
+    check.survivor(record, "omit effect");
     let aliased = record.replace("// @ensures", "// @requires a === b\n// @ensures");
-    compare(&aliased, &aliased.replace("a.value=b;", "a.value=a;"), "true");
-    compare(record, &record.replace("return a;", "return b;"), "false");
-    compare(record, &record.replace("return a;", "throw b;"), "false");
+    check.compare(&aliased, &aliased.replace("a.value=b;", "a.value=a;"), "true");
+    check.compare(record, &record.replace("return a;", "return b;"), "false");
+    check.compare(record, &record.replace("return a;", "throw b;"), "false");
     let ordered = "// @collections\n// @ensures result === m\nfunction f(m:Set<object>,a:object,b:object):Set<object>{m.add(a);m.add(b);return m;}";
-    compare(ordered, &ordered.replace("m.add(a);m.add(b);", "m.add(b);m.add(a);"), "false");
+    check.compare(ordered, &ordered.replace("m.add(a);m.add(b);", "m.add(b);m.add(a);"), "false");
     let proxy = record.replace(
         "a.value=b;",
         "const p=new Proxy(a,{get(t,k){t.value=b;return b;}});const v=p.value;",
     );
-    compare(&proxy, &proxy, "true");
-    compare(&proxy, &proxy.replace("t.value=b", "t.value=t"), "false");
-    strength("clear slot");
+    check.compare(&proxy, &proxy, "true");
+    check.compare(&proxy, &proxy.replace("t.value=b", "t.value=t"), "false");
+    check.survivor(&proxy, "clear slot");
     let jobs = include_str!("../../../tsrs_proof/tests/fixtures/progress.ts")
         .split("// @collections")
         .next()
@@ -621,13 +643,152 @@ fn proof_products_cover_loops_aliased_heaps_traps_and_schedules() {
     let race = format!(
         "{jobs}// @collections\n// @schedule q\n// @total\n// @ensures result || !result\nexport function f(q:Jobs):Promise<boolean>{{q.post(\"a\",()=>{{q.resolveWhen(true,true);}});q.post(\"b\",()=>{{q.resolveWhen(true,false);}});q.drain();return q.result();}}"
     );
-    compare(&race, &race.replace("true,true", "true,!false"), "true");
-    compare(&race, &race.replace("true,true", "true,false"), "false");
-    strength("flip boolean");
-    compare(&race, &race.replace("\"a\"", "\"b\""), "null");
+    check.compare(&race, &race.replace("true,true", "true,!false"), "true");
+    check.compare(&race, &race.replace("true,true", "true,false"), "false");
+    check.survivor(&race, "flip boolean");
+    check.compare(&race, &race.replace("\"a\"", "\"b\""), "null");
     let reaction = "export async function f():Promise<number>{let x=0;Promise.resolve(0).then(()=>{x=x+1;});await 0;return x;}";
-    compare(reaction, &reaction.replace("x+1", "x+2"), "false");
-    std::fs::write(dir.join("a.ts"), format!("// @ensures result >= 0\n{reaction}")).unwrap();
-    strength("zero literal");
-    let _ = std::fs::remove_dir_all(dir);
+    check.compare(reaction, &reaction.replace("x+1", "x+2"), "false");
+    check.survivor(&format!("// @ensures result >= 0\n{reaction}"), "zero literal");
+}
+
+#[test]
+fn proof_nested_loop_products_and_private_heap() {
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    let check = ProductCheck::new("heads");
+    check.survivor("interface Link { value: number; next: Link | null }\n// @heap\n// @ensures result >= 0\nexport function read():number {const a:Link={value:1,next:null}; return a.value;}","zero literal");
+    // There are nonterminating inputs. Finite agreement cannot prove this pair.
+    let nested = "function f(x:boolean,y:boolean):boolean{outer:while(x){let t=y;while(t){if(x){y=false;continue outer;}break;}x=x;}while(y){y=false;}return x||y;}";
+    check.compare(nested, &nested.replace("while(y){y=false;}", "while(y){y=!y;}"), "true");
+    let endless =
+        "function f(x:boolean,y:boolean):boolean{while(x){while(y){y=true;}x=false;}return false;}";
+    check.compare(endless, &endless.replace("y=true", "y=false"), "null");
+    let signed =
+        "function f(x:boolean,y:boolean):number{while(x){while(y){return -0;}x=false;}return 0;}";
+    check.compare(signed, &signed.replace("-0", "0"), "false");
+    let branched = "// @ensures result || !result\nfunction f(x:boolean,y:boolean):boolean{if(x){while(x){while(y){return true;}x=false;}}return false;}";
+    check.survivor(branched, "flip boolean");
+    let heap = include_str!("../../../tsrs_proof/tests/fixtures/heap.ts");
+    check.compare(heap, heap, "true");
+    check.compare(
+        heap,
+        &heap.replace("target.next!.value = 5;", "target.next!.value = 6;"),
+        "false",
+    );
+}
+
+#[test]
+fn proof_graph_correspondence_preserves_aliases_and_cycles() {
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    let check = ProductCheck::new("cycles");
+    let head = "interface Link {next:unknown;value: unknown}\n// @collections\n// @ensures result === result\nexport function graph(t:object,u:object):object{";
+    let left = format!(
+        "{head}const a: Link={{next:null,value:t}};const b: Link={{next:null,value:u}};a.next=b;b.next=a;return a;}}"
+    );
+    let right = format!(
+        "{head}const second: Link={{next:null,value:u}};const first: Link={{next:null,value:t}};first.next=second;second.next=first;return first;}}"
+    );
+    check.compare(&left, &right, "true");
+    check.compare(&left, &right.replace("second.next=first", "second.next=second"), "false");
+    check.compare(&left, &right.replace("return first", "return second"), "false");
+    check.survivor(&left, "link to self");
+    let fresh = "interface Box { x: unknown }\n// @collections\n// @ensures result === result\nexport function f(a:Box):boolean{const b:Box={ x: null };return a.x===b;}";
+    check.compare(fresh, &fresh.replace("a.x===b", "false"), "true");
+    let key = fresh.replace("const b:Box={ x: null }", "const b=Symbol()");
+    check.compare(&key, &key.replace("a.x===b", "false"), "true");
+    // Neither single renaming works on all inputs. For each input there
+    // must be one bijection for both the returned root and every edge.
+    let symmetric = left.replace("u:object", "flag:boolean").replace("value:u", "value:t");
+    check.compare(
+        &symmetric.replace("return a;", "if(flag){return a;}return b;"),
+        &symmetric,
+        "true",
+    );
+}
+
+#[test]
+fn proof_live_proxy_state_and_symbol_identity() {
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    let check = ProductCheck::new("handlers");
+    let guarded = "interface Box { x: unknown }\n// @collections\n// @ensures result === result\nexport function read(t: Box,flag:boolean):unknown {const p:Box=new Proxy(t,{get(){return t.x;}});return p.x;}";
+    check.compare(
+        guarded,
+        &guarded.replace("return p.x;", "if(flag){return p.x;}return p.x;"),
+        "true",
+    );
+    check.compare(
+        guarded,
+        &guarded.replace("return p.x;", "if(flag){const extra=p.x;}return p.x;"),
+        "false",
+    );
+    let head = "interface Box {x: unknown}\n// @collections\n// @ensures result === result\nexport function test(t: Box):unknown {";
+    let live = format!(
+        "{head}let cap:unknown=t;const h:ProxyHandler<Box>={{get(){{return cap;}}}};const p:Box=new Proxy(t,h);h.get=()=>{{return cap;}};cap=t;return p.x;}}"
+    );
+    check.compare(&live, &live.replace("cap=t;", "cap=cap;"), "true");
+    check.compare(&live, &live.replace("cap=t;", "cap=t.x;"), "false");
+    // A closure can differ even before an invocation.
+    let dormant = live.replace("h.get=()=>{return cap;};", "").replace("return p.x", "return t");
+    check.compare(&dormant, &dormant.replace("cap=t;", "cap=t.x;"), "false");
+    check.compare(&dormant, &dormant.replace("return cap;", "return t;"), "null");
+    let desc = format!(
+        r#"{head}const h:ProxyHandler<Box> = {{get(){{return t;}}}}; Object.defineProperty(h,"selected",{{get(){{return t;}},configurable:true,enumerable:true}}); const p:Box=new Proxy(t,h); return t;}}"#
+    );
+    check.compare(&desc, &desc.replace("enumerable:true", "enumerable:false"), "false");
+    check.survivor(&desc, "flip boolean");
+    let sym = format!("{head}const k=Symbol('a');return k;}}");
+    check.compare(&sym, &sym, "true");
+    check.compare(&sym, &sym.replace("'a'", "'b'"), "false");
+}
+
+#[test]
+fn proof_recurring_event_products() {
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    let check = ProductCheck::new("events");
+    let extract = |src: &str, name: &str| {
+        let mut parts = src.split("// @collections");
+        let decls = parts.next().unwrap();
+        let body = parts.find(|s| s.contains(name)).unwrap();
+        format!("{decls}// @collections{body}")
+    };
+    let tasks = include_str!("../../../tsrs_proof/tests/fixtures/schedules.ts");
+    let events = extract(tasks, "function arbitraryEvents");
+    let mut swapped: Vec<_> = events.lines().collect();
+    let i = swapped.iter().position(|s| s.contains("tasks.on")).unwrap();
+    swapped.swap(i, i + 1);
+    check.compare(&events, &swapped.join("\n"), "true");
+    check.compare(&events, &events.replace("cell.current = b;", "cell.current = a;"), "false");
+    check.compare(&events, &events.replace("second", "other"), "null");
+    let thrown = events
+        .replace("// @ensures", "// @signals exception === b\n// @ensures")
+        .replace("cell.current = b;", "cell.current = b; throw b;");
+    check.compare(&thrown, &thrown.replace("throw b", "throw cell.current"), "true");
+    check.compare(&thrown, &thrown.replace("throw b", "throw a"), "false");
+    let captured = extract(tasks, "function capturedEvents");
+    check.compare(&captured, &captured.replace("selected", "picked"), "true");
+    check.compare(&captured, &captured.replace("selected = b;", "selected = a;"), "false");
+    // The change is only visible after the first callback enables the second.
+    let chain = captured.replace("selected = a; });", "selected = b; });").replace(
+        "tasks.on(\"second\", () => { selected = b; });",
+        "tasks.on(\"second\", () => { if (selected === b) selected = a; });",
+    );
+    let report = check.compare(
+        &chain,
+        &chain.replace("if (selected === b) selected = a;", "if (selected === b) selected = b;"),
+        "false",
+    );
+    assert!(report.contains("event[0].source") && report.contains("event[1].source"), "{report}");
+    check.survivor(&captured, "omit effect");
+    let progress =
+        extract(include_str!("../../../tsrs_proof/tests/fixtures/progress.ts"), "function consume");
+    check.compare(&progress, &progress.replace(", true);", ", !false);"), "true");
+    check.compare(&progress, &progress.replace(", true);", ", false);"), "false");
 }

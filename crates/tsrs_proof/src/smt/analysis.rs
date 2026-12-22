@@ -43,7 +43,10 @@ fn checkpoints(f: &Function) -> (Function, usize) {
     let count = f.body.len() - copy.body.len();
     (copy, count)
 }
-fn compare(a: &Function, b: &Function, arithmetic: Arithmetic) -> Result<(), String> {
+pub(super) fn compare(a: &Function, b: &Function, arithmetic: Arithmetic) -> Result<(), String> {
+    if a.heap || b.heap {
+        return super::local_heap::compare(a, b, arithmetic);
+    }
     if a.arithmetic == Arithmetic::Collections || b.arithmetic == Arithmetic::Collections {
         return super::heap_product::compare(a, b);
     }

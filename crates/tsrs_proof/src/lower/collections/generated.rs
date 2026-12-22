@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct Body {
     site: P<Node>,
     text: String,
-    strict: bool,
+    pub(super) strict: bool,
     pub(super) file: P<super::SourceFile>,
     pub(super) node: P<Node>,
     pub(super) captures: BTreeMap<String, Term>,

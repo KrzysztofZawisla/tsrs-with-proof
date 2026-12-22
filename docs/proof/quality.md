@@ -114,14 +114,21 @@ Kernel numeric comparisons use real polynomial SMT, IEEE comparisons use binary6
 proof failures. `inconclusive` includes solver limits. These findings are advisory. A finite set of
 mutations cannot establish completeness. The verifier never executes these replacement bodies.
 
-For a function with a top-level loop, an async function or an explicit collection contract,
-`--proof-strength` also probes up to eight edits from the TypeScript syntax tree. These include
-omitting an effect, clearing a slot, changing a comparison boundary, zeroing a literal or flipping
-a Boolean inside a trap, task or reaction. Each candidate goes through type checking and lowering
-again, including linked sources in project mode. Source files remain untouched. The mutation must
-verify before the relational checker looks for a difference. A changed inferred collection
-contract is inconclusive. An invalid mutant is reported separately. Read
-`quality.functions[name].mutations` for the individual verdicts and source locations.
+For functions with loops (including loops inside a branch), async functions, `@heap` and
+`@collections`, `--proof-strength` also tries up to 12 edits to the TypeScript syntax tree.
+It collects up to 512 sites and tries one of each kind first. Edits can omit effects, clear
+a slot, replace a field assignment with a self-reference, invert `===` or `!==`, move a
+comparison boundary, zero a literal or flip a Boolean inside a trap, task or reaction.
+For example, the mutation `a.next = a` can expose a contract that checks the returned
+root but says nothing about a cycle reachable from it.
+
+The checker type-checks and lowers each edit independently, including linked sources in
+project mode. It leaves source files untouched. A changed inferred collection contract
+is inconclusive. An invalid or unsupported edit has its own verdict. A surviving mutation
+must verify and have a distinguishing execution under the same observations as the
+relational check below. A failed induction, an incomplete object correspondence or a
+different queue topology alone cannot establish this. Inspect
+`quality.functions[name].mutations` for individual verdicts and source locations.
 
 ## Equivalence checking
 
@@ -147,20 +154,36 @@ Check it against the JavaScript host before treating it as an executable defect.
 
 ### Loop equivalence
 
-Compare `function f(x: boolean): boolean { while (x) { x = false; } return x; }` against
-the same function using `x = !x;`. The update expressions differ outside the loop, but both
-produce false under its guard. The checker establishes equal initial bindings and starts
-both loop bodies at one arbitrary shared head. It compares all possible transitions.
-Two returns must agree, two back edges must restore equality, and a return paired with
-another iteration fails the lockstep argument. Breaks execute the suffix and continues
-return to the head. This argument covers arbitrarily many iterations and permits matching
-divergence. It does not certify termination.
+The checker splits the lowered scalar control flow at every loop test. It pairs loop heads,
+then compares the paths from entry and from an arbitrary common state at each paired head.
+Both executions must return the same value or reach the same next head with matching
+bindings under the same conditions. Local variables are paired by lexical position. A
+labeled jump discards the scopes it exits and resumes at its target. The argument covers
+arbitrarily many visits, including matching divergence. Termination is a separate property.
 
-The induction pass handles one top-level scalar loop, a straight-line prefix, branches in
-the body and a pure suffix. It uses no user invariant as a premise. If induction is inconclusive,
-the checker tries 1, 2 and 5 loop-head visits from the actual entry. A difference requires two
-reachable exits. Bounded agreement is sufficient only when the solver also proves that neither
-side can continue. Remaining paths, unsupported jumps, nested loops or solver limits can yield null.
+```ts
+function f(x: boolean, y: boolean): boolean {
+    outer: while (x) {
+        while (y) {
+            y = false;
+            continue outer;
+        }
+        x = false;
+    }
+    return x || y;
+}
+```
+
+Replace `y = false` by `y = !y`. The updates agree whenever that statement executes.
+A nested loop can also return early, break to an outer loop or be followed by another loop.
+The proof uses the lowered tests and assignments, without assuming user loop invariants.
+
+When this argument fails, the checker tries concrete entry paths after 1, 2, 5, 10 and 20
+loop tests across all nesting levels. A negative result requires two reachable returns.
+A positive bounded result requires a proof that neither side can continue. A reachable
+frontier, unmatched divergence, unsupported control flow or an exhausted solver budget
+can produce `null`. A single induction state that violates the relation never suffices
+for a counterexample.
 
 ### Heap identity and Proxy
 
@@ -185,20 +208,65 @@ Both versions return the same reference. A distinguishing input has distinct ide
 `a` and `b`. Try adding `// @requires a === b` to both functions. This removes that witness.
 Two separately serialized object trees would lose this distinction.
 
-The product shares input addresses, the initial heap, prototype links and insertion order.
-It compares normal and exceptional exits and all modeled cells using an arbitrary address and
-key, including holes, sizes, links and the relative order of live Map and Set keys. Incoming
-aliases and cycles remain possible. A witness can include `heap.address`, `heap.key` and selected
-before/after cells. Those selectors need not differ if the witness concerns a different observation.
-The comparison covers the modeled heap including local allocations. This can distinguish internal
-state invisible to a caller. It does not search for an arbitrary renaming of fresh objects.
+**Open graphs.** Both `@collections` executions start from shared input addresses, cells,
+sizes, prototype links and insertion order. A symbolic address and key can distinguish
+any two modeled stores without traversing or unfolding the input graph. This includes
+cycles, shared children, holes, sizes, links and the relative order of live Map and Set
+keys. Incoming cells, keys and prototype links cannot contain a newly allocated object
+or Symbol. The comparison observes normal and exceptional exits and the whole modeled
+heap, including local allocations. This can distinguish changes that a caller cannot see.
 
-Proxy observations include actual trap calls, arguments, normal trap results and heap effects.
-Revocation uses the same modeled storage as ordinary verification. Descriptor layouts, handler
-code, captures and allocation constraints must align for a positive result. Changes to trap
-code can still yield a concrete counterexample. Otherwise unmatched executable layouts,
-unpaired event guards, abstract external choices, recursive summaries and divergent allocation
-prefixes are inconclusive. The checker limits each side to 64 exits and 512 event observations.
+**Fresh identities.** The checker searches for a one-to-one correspondence within each
+allocation kind. Variable names are search hints. The correspondence can depend on the input
+and must agree across the returned root, every observed edge and every active event on that
+execution. One input must defeat all candidates to establish a difference. For instance,
+swap the two declarations in this example and rename both locals consistently. The cycle
+still matches. Changing `b.next = a` to `b.next = b` breaks it even though the root stays
+the same. Use `--proof-strength` to see whether the contract catches the edit.
+
+```ts
+interface Link { next: unknown; value: unknown }
+// @collections
+// @ensures result === result
+export function graph(t: object, u: object): object {
+    const a: Link = { next: null, value: t };
+    const b: Link = { next: null, value: u };
+    a.next = b;
+    b.next = a;
+    return a;
+}
+```
+
+**Private graphs.** For synchronous `@heap` functions with scalar inputs and a scalar
+result, the checker expands finite numeric and Boolean storage columns into separate
+bindings. Reads select a cell by identity. Writes evaluate the receiver and value before
+updating matching slots. Bounds are checked under the relevant branch and short-circuit
+guards. Only the result can escape this private heap. See the [cyclic and conditional
+examples](../../crates/tsrs_proof/tests/fixtures/heap.ts). This path accepts nonempty
+top-level columns of at most 256 slots each. A failed bounds check or an allocation that
+grows storage during execution can leave the result unresolved.
+
+**Live Proxy handlers.** The checker compares trap invocations in execution order,
+including guarded events, arguments, outcomes and heap effects. It observes targets,
+handler references, revocation state, accessor and method identities, descriptor flags,
+prototype links, fresh Symbol descriptions and captured values. Two closures sharing
+a mutable location must still share it on the other side. Replacing a trap while a Proxy
+is live can change later observations. Even a dormant getter can expose a change to the
+captured state in this model.
+
+A model may show `heap.address`, `heap.key`, before/after cells and `difference.exit`,
+`difference.event` or `difference.layout` for the first candidate correspondence.
+Identical return values or selected cells can accompany a layout difference. Model
+projection is best effort. A solver may decide satisfiability without returning the values.
+
+**Limits.** Different allocation counts or kinds, incompatible entry constraints,
+unresolved captures, opaque effects and recursive summaries can give `null`. Different
+handler code can expose an execution difference. Otherwise a matching executable layout
+is required for a proof. The search can be factorial in the number of interchangeable
+allocations. The product limits each side to 128 exits and 4,096 event observations,
+guard-dependent matching to 16,384 event pairs and the SMT query to 4,000,000 bytes.
+An incomplete search can prove equivalence when its candidates already cover the domain.
+It cannot establish that no correspondence exists.
 
 ### Promise interleavings
 
@@ -210,12 +278,34 @@ both executions. Every aligned dispatch compares the resulting heap and, for `@t
 first settlement. A failure can show `job[0].turn` and `job[1].turn` in its model. Swapping
 independent schedules on just one side cannot create a witness.
 
-See [finite task queues](../../crates/tsrs_proof/tests/fixtures/schedules.ts) and
-[settlement examples](../../crates/tsrs_proof/tests/fixtures/progress.ts). Extract a single
-matching pair and the interface declarations when exploring a particular race. Different task
-topologies, recurring sources, arbitrary host thenables and unbounded asynchronous contexts
-are outside this relational check. Normal verification can still check individual contracts
-for some of these cases. No implementation is run by the comparison command.
+For a recurring `@schedule`, both versions must use the same set of source names. The
+registration order of distinct recurring sources can change. The checker relates the
+initial states, then checks each possible source from an arbitrary related state that
+satisfies the independently checked invariants. Each step must preserve the relation on
+the heap and captured cells, or deliver matching exceptions or settlements. There is no
+fixed event count in this induction and no assumption that a particular source gets a turn.
+
+- `run()` requires `@invariant`. The queue may stop at any point, including before the
+  first event. The checker compares the continuation on every possible stop.
+- `@total` with `untilSettled()` requires `@decreases`. Each implementation must prove
+  progress while pending. The comparison checks the first fulfillment or rejection
+  and the heap at each dispatch, including the winning turn.
+
+If induction fails, the checker separately looks for reachable differences from the
+actual entry through up to five dispatches. For `run()` it also checks stopping before
+each of these dispatches. A projected witness can include `event[0].source`,
+`event[1].source`, `before.throw`, `after.throw`, return or thrown values and selected
+cells. An undefined final source indicates a stop. If model conversion fails, the checker
+can recover the event sequence by rechecking each choice with all prior choices fixed.
+Agreement on those prefixes alone leaves the result unresolved.
+
+See [finite queues and recurring callbacks](../../crates/tsrs_proof/tests/fixtures/schedules.ts)
+and [settlement examples](../../crates/tsrs_proof/tests/fixtures/progress.ts). Extract one
+matching function and the interface declarations when exploring a particular race. The
+explicit queue supports one scheduling phase per function. Mixing posted and recurring
+jobs, changing the source set, carrying dynamic handler layouts through recurring
+boundaries, arbitrary host thenables and general host scheduling remain outside this
+comparison. No implementation is run by the comparison command.
 
 ## Advanced inference
 

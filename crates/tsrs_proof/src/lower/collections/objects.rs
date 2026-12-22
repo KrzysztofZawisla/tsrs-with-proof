@@ -4,6 +4,7 @@ use super::{
     Builder, Kind, Node, P, Result, State, Term, Ty, check_binding, field, ident, proxy::text_key,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Shape {
@@ -12,6 +13,45 @@ pub(super) struct Shape {
     locked: BTreeSet<String>,
     enumerable: BTreeSet<String>,
     access: BTreeMap<String, (Option<usize>, Option<usize>)>,
+}
+impl Shape {
+    // The heap contains data cells; accessor functions and descriptor bits
+    // live in the dispatch table. Record their *callable object values*
+    // rather than unstable indices into the lowerer's method vector.
+    pub(super) fn observation(
+        &self,
+        owner: &str,
+        methods: &[Method],
+    ) -> crate::smt::proxy_product::Node {
+        use crate::smt::proxy_product::{Descriptor, Node as Observation};
+        let value = |id: usize| methods[id].value.1.clone();
+        // All ordinary data fields in this fragment have default attributes.
+        // Their presence is represented by the cell rather than by a shape
+        // entry, including after a computed write or delete.
+        let keys = self.access.keys().chain(self.methods.keys()).collect::<BTreeSet<_>>();
+        let descriptors = keys
+            .into_iter()
+            .map(|key| {
+                let (get, set) = self.access.get(key).copied().unwrap_or_default();
+                Descriptor {
+                    key: key.clone(),
+                    locked: self.locked.contains(key),
+                    enumerable: self.enumerable.contains(key),
+                    accessor: self.access.contains_key(key),
+                    getter: get.map(value),
+                    setter: set.map(value),
+                    method: self.methods.get(key).copied().map(value),
+                }
+            })
+            .collect();
+        Observation {
+            owner: owner.to_owned(),
+            kind: "shape".into(),
+            edges: BTreeMap::from([("prototype".into(), self.parent.1.clone())]),
+            descriptors,
+            ..Observation::default()
+        }
+    }
 }
 // A site denotes code and invariant captures, never a shared function
 // identity. Each evaluation and each summarized exit allocates anew.
@@ -203,6 +243,11 @@ impl Builder {
             return Ok(Some(id));
         }
         let addr = self.arbitrary("Int");
+        if crate::smt::recording() {
+            // An existing declaration may already occur in the input graph.
+            let key = super::super::source_hash(&name);
+            let _ = writeln!(self.script, ";@couple {addr} declaration {key}\n;@fresh");
+        }
         self.assume(&format!("(= (kind {addr}) 6)"));
         let value = Term(Ty::Callable, format!("(obj {addr})"));
         let others = self
@@ -213,6 +258,9 @@ impl Builder {
             .collect::<Vec<_>>();
         for other in others {
             self.assume(&format!("(distinct {} {other})", value.1));
+        }
+        if crate::smt::recording() {
+            self.script.push_str(";@endFresh\n");
         }
         self.methods.push(Method { file, node, captures: BTreeMap::new(), value });
         Ok(Some(self.methods.len() - 1))
@@ -1351,6 +1399,8 @@ impl Builder {
         }
         if let Some(rhs) = rhs {
             let existing = if let Some(id) = self.generated_method(st, rhs)? {
+                Some(id)
+            } else if let Some(id) = self.source_callback(st, rhs)? {
                 Some(id)
             } else if rhs.kind() == Kind::Identifier {
                 st.binding(&ident(rhs)?).and_then(|v| self.replacement(v))

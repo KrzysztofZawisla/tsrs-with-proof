@@ -2,6 +2,9 @@
 //! Only generated identifiers reach SMT-LIB. Rechecking always invokes Z3.
 mod analysis;
 mod heap_product;
+mod local_heap;
+pub mod proxy_product;
+mod schedule_product;
 thread_local! {static OBSERVE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 pub struct Recording(bool);
 impl Drop for Recording {
@@ -205,7 +208,8 @@ fn witness(query: &str) -> Option<String> {
             "(check-sat)",
         );
     }
-    let full = full_heap() && query.contains("(declare-const h0 Heap)");
+    let full = full_heap()
+        && (query.contains("(declare-const h0 Heap)") || query.contains("(define-fun h0 () Heap"));
     let mut labels = Vec::new();
     for line in query.lines().filter_map(|s| s.strip_prefix(";@watch ")).take(if full {
         usize::MAX
@@ -260,6 +264,12 @@ fn witness(query: &str) -> Option<String> {
 }
 
 fn solve(query: &str, warnings: &mut Vec<String>) -> Result<()> {
+    decide(query, warnings, true)
+}
+
+// A speculative correspondence can fail without yielding a counterexample.
+// Only project an SMT model for a definitive failure.
+fn decide(query: &str, warnings: &mut Vec<String>, report: bool) -> Result<()> {
     // A reset separates the two obligations while sharing process startup.
     // The second query includes only the declarations and entry premises.
     let combined = query.split_once(";@entry ").map(|(prefix, rest)| {
@@ -271,7 +281,10 @@ fn solve(query: &str, warnings: &mut Vec<String>) -> Result<()> {
     match results.next().unwrap_or("") {
         "unsat" => {}
         "sat" => {
-            let model = witness(query).map_or_else(String::new, |v| format!(" (SMT model: {v})"));
+            let model = report
+                .then(|| witness(query))
+                .flatten()
+                .map_or_else(String::new, |v| format!(" (SMT model: {v})"));
             return Err(format!("Z3 found a counterexample{model}"));
         }
         "unknown" => return Err("Z3 returned unknown".into()),

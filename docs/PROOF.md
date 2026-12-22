@@ -15,8 +15,8 @@ tool.
 ## Find the right check
 
 - [Proof Quality and CI](proof/quality.md) explains conditional coverage, axiom drift, Contract Strength,
-  inference, [loop equivalence](proof/quality.md#loop-equivalence), [heap identity and Proxy](proof/quality.md#heap-identity-and-proxy),
-  [Promise interleavings](proof/quality.md#promise-interleavings) and automation. See the [report reference](proof/quality.md#report-reference).
+  inference, [nested loop equivalence](proof/quality.md#loop-equivalence), [heap graphs and live Proxy handlers](proof/quality.md#heap-identity-and-proxy),
+  [finite and recurring Promise schedules](proof/quality.md#promise-interleavings) and automation. See the [report reference](proof/quality.md#report-reference).
 - [Project verification](#project-verification-and-proof-coverage) covers linking, incremental checks and budgets.
 - [Executable counterexamples](#executable-counterexamples) and [independent checks](#independent-checks-and-mutation-campaigns)
   cover reproduction, certificates and differential testing.

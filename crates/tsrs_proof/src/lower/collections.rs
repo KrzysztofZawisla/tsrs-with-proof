@@ -228,7 +228,8 @@ struct Builder {
     iterations: Vec<Iteration>,
     handles: BTreeMap<String, (Term, Term)>,
     revokers: BTreeMap<String, Term>,
-    symbols: Vec<String>,
+    symbols: Vec<(String, String)>,
+    allocation_paths: BTreeMap<String, String>,
     errors: Vec<(State, Term)>,
     returns: Vec<(State, Term)>,
     defer: Option<usize>,
@@ -304,24 +305,7 @@ impl Builder {
             [kind, &st.path, value, &st.heap, &st.sizes, &st.links, &st.order, &st.base_order];
         let encoded = serde_json::to_string(&snapshot).expect("serializable observation");
         let _ = writeln!(self.script, ";@observe {encoded}");
-        // For heaps containing executable values, compare the code, descriptor
-        // layouts, target references and captured locations conservatively.
-        if matches!(kind, "return" | "throw")
-            && (!self.proxies.is_empty() || !st.shapes.is_empty() || !self.methods.is_empty())
-        {
-            let mut layout =
-                format!("{:?} {:?} {:?} {:?}", st.shapes, st.lexical, self.handles, self.revokers);
-            for (id, p) in &self.proxies {
-                let _ = write!(layout, "{id} {:?} {:?} {:?}", p.target, p.handler, p.captures);
-            }
-            for m in &self.methods {
-                let span = super::source_span(m.file, m.node);
-                let code = m.file.text().get(span.start as usize..span.end as usize).unwrap_or("");
-                let _ =
-                    write!(layout, "{:?} {:?} {}", m.value, m.captures, super::source_hash(code));
-            }
-            let _ = writeln!(self.script, ";@handler {}", super::source_hash(&layout));
-        }
+        self.observe_handlers(st);
     }
     fn fresh(&mut self) -> String {
         self.next += 1;
@@ -1413,7 +1397,13 @@ impl Builder {
         // may still alias it in the abstraction, which only weakens proofs.
         let id = self.arbitrary("Int");
         let _ = writeln!(self.script, ";@couple {id} allocation {ty:?}");
+        if crate::smt::recording() {
+            self.script.push_str(";@fresh\n");
+        }
         let v = Term(ty, format!("(obj {id})"));
+        if crate::smt::recording() {
+            self.allocation_paths.insert(v.1.clone(), st.path.clone());
+        }
         let kind = match ty {
             Ty::Proxy => 5,
             Ty::Callable => 6,
@@ -1459,6 +1449,9 @@ impl Builder {
             ) {
                 let _ = writeln!(self.script, "(assert (distinct {} {}))", v.1, x.1);
             }
+        }
+        if crate::smt::recording() {
+            self.script.push_str(";@endFresh\n");
         }
         self.update(st, &v, cells, size);
         v
@@ -2236,6 +2229,14 @@ impl Builder {
                     } else {
                         value
                     };
+                    if crate::smt::recording()
+                        && let Some(id) =
+                            value.1.strip_prefix("(obj ").and_then(|s| s.strip_suffix(')'))
+                        && id.starts_with('v')
+                        && id[1..].bytes().all(|c| c.is_ascii_digit())
+                    {
+                        let _ = writeln!(self.script, ";@bind {id} {}", super::source_hash(&name));
+                    }
                     if st.env.insert(name, value).is_some() {
                         return Err("shadowed symbolic binding".into());
                     }
@@ -2511,6 +2512,7 @@ fn obligations(
         handles: BTreeMap::new(),
         revokers: BTreeMap::new(),
         symbols: Vec::new(),
+        allocation_paths: BTreeMap::new(),
         errors: Vec::new(),
         returns: Vec::new(),
         defer: None,

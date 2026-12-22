@@ -2,8 +2,10 @@
 //! handler in a separate lexical frame over the caller's live stores.
 use super::{AnnotationKind, annotations_for_node, assigned, formula};
 use super::{Builder, Kind, Node, P, Result, State, Term, Ty, check_binding, field, ident};
+use crate::smt::proxy_product::{Capture, Layout, Node as Observation};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+mod captures;
 
 pub(super) const TRAPS: [&str; 13] = [
     "get",
@@ -28,6 +30,7 @@ pub(super) struct Proxy {
     pub(super) handler: Option<Term>,
     pub(super) captures: BTreeMap<String, Term>,
     traps: BTreeMap<String, P<Node>>,
+    callable: Option<P<Node>>,
 }
 
 pub(super) fn text_key(s: &str) -> String {
@@ -48,7 +51,135 @@ fn missing() -> Term {
     Term(Ty::Js, "undef".into())
 }
 
+fn observe_code(
+    obs: &mut Observation,
+    st: &State,
+    file: P<super::SourceFile>,
+    node: P<Node>,
+    op: &str,
+    captures: &BTreeMap<String, Term>,
+) -> Option<()> {
+    let span = super::super::source_span(file, node);
+    let source = file.text().get(span.start as usize..span.end as usize)?;
+    if source.is_empty() {
+        return None;
+    }
+    obs.code.insert(op.to_owned(), super::super::source_hash(source));
+    for name in captures::names(node)? {
+        let Some(t) = captures.get(&name) else {
+            // Only intrinsics with fixed meaning in this fragment can be
+            // absent from a closed environment. In particular direct eval,
+            // later unresolved bindings and untracked helpers are opaque.
+            if matches!(
+                name.as_str(),
+                "undefined"
+                    | "Object"
+                    | "Reflect"
+                    | "Proxy"
+                    | "Symbol"
+                    | "TypeError"
+                    | "Array"
+                    | "Map"
+                    | "Set"
+                    | "Function"
+            ) {
+                continue;
+            }
+            return None;
+        };
+        let location = (t.0 == Ty::Binding).then(|| t.1.clone());
+        let value = if let Some(id) = &location { st.lexical.get(id)? } else { t };
+        let integer = value.0 == Ty::Integer;
+        let value = if integer { value.1.clone() } else { value.js().ok()? };
+        obs.captures.insert(name, Capture { location, value, integer });
+    }
+    Some(())
+}
+
 impl Builder {
+    pub(super) fn observe_handlers(&mut self, st: &State) {
+        let mut layout = Layout::default();
+        layout.unsupported = self.record_handlers(st, &mut layout).is_none();
+        let encoded = serde_json::to_string(&layout).expect("serializable proxy observations");
+        let _ = writeln!(self.script, ";@layout {encoded}");
+    }
+
+    fn record_handlers(&self, st: &State, layout: &mut Layout) -> Option<()> {
+        for (owner, shape) in &st.shapes {
+            layout.nodes.push(shape.observation(owner, &self.methods));
+        }
+        for (owner, p) in &self.proxies {
+            let mut obs = Observation {
+                owner: owner.clone(),
+                kind: "proxy".into(),
+                edges: BTreeMap::from([("target".into(), p.target.js().ok()?)]),
+                ..Observation::default()
+            };
+            if let Some(h) = &p.handler {
+                if h.0 == Ty::Opaque {
+                    return None;
+                }
+                obs.edges.insert("handler".into(), h.js().ok()?);
+            }
+            for (name, &trap) in &p.traps {
+                observe_code(&mut obs, st, p.file, trap, name, &p.captures)?;
+            }
+            if let Some(callable) = p.callable {
+                observe_code(&mut obs, st, p.file, callable, "target", &p.captures)?;
+            }
+            layout.nodes.push(obs);
+        }
+        for m in &self.methods {
+            if m.value.0 == Ty::ForeignAccessor || self.opaque_functions.contains(&m.node) {
+                return None;
+            }
+            let mut obs = Observation {
+                owner: m.value.js().ok()?,
+                kind: "callable".into(),
+                ..Observation::default()
+            };
+            observe_code(&mut obs, st, m.file, m.node, "call", &m.captures)?;
+            // The generated parser removes a leading strict directive.
+            if let Some(body) = self.compiled.iter().find(|body| body.node == m.node) {
+                obs.code.insert("generatedStrict".into(), body.strict.to_string());
+            }
+            layout.nodes.push(obs);
+        }
+        for (owner, (p, r)) in &self.handles {
+            layout.nodes.push(Observation {
+                owner: owner.clone(),
+                kind: "handle".into(),
+                edges: BTreeMap::from([
+                    ("proxy".into(), p.js().ok()?),
+                    ("revoke".into(), r.js().ok()?),
+                ]),
+                ..Observation::default()
+            });
+        }
+        for (owner, p) in &self.revokers {
+            layout.nodes.push(Observation {
+                owner: owner.clone(),
+                kind: "revoker".into(),
+                edges: BTreeMap::from([("proxy".into(), p.js().ok()?)]),
+                ..Observation::default()
+            });
+        }
+        for (symbol, description) in &self.symbols {
+            layout.nodes.push(Observation {
+                owner: symbol.clone(),
+                kind: "symbol".into(),
+                edges: BTreeMap::from([("description".into(), description.clone())]),
+                ..Observation::default()
+            });
+        }
+        // The builder retains dispatch information from sibling branches.
+        // A closure allocated on an inactive path has no state on this exit.
+        for n in &mut layout.nodes {
+            n.guard = self.allocation_paths.get(&n.owner).cloned();
+        }
+        Some(())
+    }
+
     pub(super) fn handle_part(&self, h: &Term, key: &str) -> Result<Term> {
         let (p, r) = self.handles.get(&h.1).ok_or("expected revocable proxy handle")?;
         match key {
@@ -159,15 +290,23 @@ impl Builder {
         }
         let id = self.arbitrary("Int");
         let s = format!("(sym {id})");
-        for old in &self.symbols {
+        if crate::smt::recording() {
+            let _ = writeln!(self.script, ";@couple {id} symbol\n;@fresh");
+            self.allocation_paths.insert(s.clone(), st.path.clone());
+        }
+        for (old, _) in &self.symbols {
             let _ = writeln!(self.script, "(assert (distinct {old} {s}))");
         }
-        for v in st.env.values().chain(self.entry.env.values()) {
+        for v in st.env.values().chain(st.lexical.values()).chain(self.entry.env.values()) {
             if matches!(v.0, Ty::Js | Ty::Key) {
                 let _ = writeln!(self.script, "(assert (distinct {} {s}))", v.1);
             }
         }
-        self.symbols.push(s.clone());
+        if crate::smt::recording() {
+            self.script.push_str(";@endFresh\n");
+        }
+        let description = if key.is_empty() { "undef".into() } else { key };
+        self.symbols.push((s.clone(), description));
         Ok(Term(Ty::Js, s))
     }
     fn revoke(&mut self, st: &mut State, revoker: &Term, args: &[P<Node>]) -> Result<Term> {
@@ -247,12 +386,6 @@ impl Builder {
                 }
             }
         }
-        if crate::smt::recording() {
-            let range = super::super::source_span(self.file, *handler);
-            let source =
-                self.file.text().get(range.start as usize..range.end as usize).unwrap_or("");
-            let _ = writeln!(self.script, ";@handler {}", super::super::source_hash(source));
-        }
         let proxy = self.allocate(st, Ty::Proxy, "((as const Cells) hole)", "0");
         // Mutable lexical bindings capture their location, not the current value.
         let captures = st
@@ -263,7 +396,14 @@ impl Builder {
             .collect();
         self.proxies.insert(
             proxy.1.clone(),
-            Proxy { file: self.file, target, handler: live, captures, traps },
+            Proxy {
+                file: self.file,
+                target,
+                handler: live,
+                captures,
+                traps,
+                callable: (source.kind() == Kind::FunctionExpression).then_some(*source),
+            },
         );
         Ok(proxy)
     }
