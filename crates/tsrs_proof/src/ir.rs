@@ -777,6 +777,7 @@ pub struct Param {
 pub enum Arithmetic {
     #[default]
     Kernel,
+    Collections,
     Nonlinear,
     Ieee754,
 }
@@ -786,6 +787,9 @@ pub enum Arithmetic {
 pub struct Function {
     #[serde(default)]
     pub arithmetic: Arithmetic,
+    /// Generated exclusively by the checked collection frontend. Never accept SMT from serialized IR.
+    #[serde(skip)]
+    pub(crate) collection_query: Option<String>,
     #[serde(default)]
     pub heap: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

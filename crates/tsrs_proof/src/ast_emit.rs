@@ -1549,6 +1549,12 @@ fn emit_ts_inner(
     program: &Program,
     exports: Option<&BTreeMap<String, String>>,
 ) -> Result<String, String> {
+    if program.functions.iter().any(|f| f.arithmetic == crate::ir::Arithmetic::Collections) {
+        return Err(
+            "symbolic collections require static verification, use normal TypeScript emission"
+                .to_owned(),
+        );
+    }
     validate_calls(program)?;
     let function_names: BTreeSet<String> =
         program.functions.iter().map(|function| function.name.clone()).collect();

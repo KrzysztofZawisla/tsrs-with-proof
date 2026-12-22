@@ -3,6 +3,7 @@
 //! The lowering is a trusted front end, just like Rattle's source-to-MIR
 //! lowering: proofs are about the IR produced here.
 
+mod collections;
 mod finite;
 mod heap;
 mod protocol;
@@ -1633,6 +1634,7 @@ pub(super) fn lower_header(
     let offset = tsrs_scanner::get_token_pos_of_node(node, file, false);
     let line = line_number_at(source, offset);
     let anns = annotations_for_node(file, node);
+    let symbolic = anns.iter().any(|a| a.kind == AnnotationKind::Collections);
     let predicates = crate::contracts::Predicates::from_annotations(&anns)?;
     let mut requires = Vec::new();
     let mut ensures = Vec::new();
@@ -1649,7 +1651,19 @@ pub(super) fn lower_header(
     let mut decreases = None;
     let mut decreases_span = None;
     for annotation in &anns {
+        if symbolic {
+            match annotation.kind {
+                AnnotationKind::Collections | AnnotationKind::Verified => {
+                    arithmetic = crate::ir::Arithmetic::Collections;
+                    verified = true;
+                }
+                AnnotationKind::Requires | AnnotationKind::Ensures => {}
+                _ => return Err("unsupported annotation with @collections".to_owned()),
+            }
+            continue;
+        }
         match annotation.kind {
+            AnnotationKind::Collections => unreachable!(),
             AnnotationKind::Requires => {
                 requires.push(attach_bool_formula(
                     crate::contracts::parse_condition(&annotation.text, false, &predicates)?,
@@ -1710,7 +1724,7 @@ pub(super) fn lower_header(
         }
     }
     let mut bounds = BTreeMap::new();
-    if let Some(parameters) = declaration.type_parameters() {
+    if !symbolic && let Some(parameters) = declaration.type_parameters() {
         for parameter in parameters.nodes() {
             let parameter = parameter.as_type_parameter_declaration();
             let ty = lower_type(
@@ -1758,7 +1772,8 @@ pub(super) fn lower_header(
         let Some(type_node) = parameter.type_() else {
             return Err(format!("parameter {parameter_name} needs a type annotation"));
         };
-        let ty = signature_type(type_node)?;
+        let ty =
+            if symbolic { collections::signature(type_node) } else { signature_type(type_node)? };
         let default = if let Some(initializer) = parameter.initializer() {
             seen_default = true;
             Some(lower_scalar_literal(initializer, ty)?)
@@ -1776,7 +1791,9 @@ pub(super) fn lower_header(
         return Err(format!("function {name} needs a return type annotation"));
     };
     let type_node = skip_type_parentheses(type_node);
-    let return_type = if is_promise_type(type_node) {
+    let return_type = if symbolic {
+        collections::signature(type_node)
+    } else if is_promise_type(type_node) {
         if !is_async {
             return Err("Promise return types require an async function".to_owned());
         }
@@ -1791,13 +1808,16 @@ pub(super) fn lower_header(
         }
         signature_type(type_node)?
     };
-    if params
-        .iter()
-        .any(|param| matches!(param.ty, Type::NumberArray | Type::StringArray | Type::BooleanArray))
+    if !symbolic
+        && params.iter().any(|param| {
+            matches!(param.ty, Type::NumberArray | Type::StringArray | Type::BooleanArray)
+        })
     {
         return Err(format!("array parameters are not supported in {name}"));
     }
-    if matches!(return_type, Type::NumberArray | Type::StringArray | Type::BooleanArray) {
+    if !symbolic
+        && matches!(return_type, Type::NumberArray | Type::StringArray | Type::BooleanArray)
+    {
         return Err(format!("array return types are not supported in {name}"));
     }
     let resolve = |identifier: &str| -> Option<Type> {
@@ -1825,6 +1845,11 @@ pub(super) fn lower_header(
         .collect();
     Ok(Function {
         heap,
+        collection_query: if symbolic {
+            Some(collections::lower(node, file, &anns)?)
+        } else {
+            None
+        },
         finite: anns.iter().any(|a| a.kind == AnnotationKind::Finite),
         arithmetic,
         source_name: Some(name.clone()),
@@ -2807,6 +2832,14 @@ fn proof_body(
 ) -> Result<Vec<Stmt>, String> {
     let annotations = types.annotations(node);
     types.predicates = crate::contracts::Predicates::from_annotations(&annotations)?;
+    if function.collection_query.is_some() {
+        for name in ["undefined", "NaN", "Infinity", "Map", "Set", "Array", "Object", "Number"] {
+            if !builtin(name, types) {
+                return Err(format!("shadowed builtin {name}"));
+            }
+        }
+        return Ok(Vec::new());
+    }
     if function.finite {
         return finite::lower(body, types, function);
     }
@@ -2944,7 +2977,7 @@ fn lower_stmt_inner(
     let predicates = &types.predicates;
     for annotation in anns {
         match annotation.kind {
-            AnnotationKind::Finite | AnnotationKind::Predicate => {
+            AnnotationKind::Collections | AnnotationKind::Finite | AnnotationKind::Predicate => {
                 return Err("function annotation inside body".to_owned());
             }
             AnnotationKind::Ghost => prefix.push(ghost_statement(&annotation.text, types)?),

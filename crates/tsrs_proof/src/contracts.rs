@@ -17,6 +17,7 @@ use crate::ir::{BoolExpr, CmpOp, Expr, NumExpr, SourceSpan, StringExpr};
 /// The kind of a contract annotation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnnotationKind {
+    Collections,
     Finite,
     Predicate,
     Ghost,
@@ -190,6 +191,7 @@ fn parse_annotation(rest: &str) -> Option<Annotation> {
     let tag = parts.next().unwrap_or("");
     let text = parts.next().unwrap_or("").trim();
     let kind = match tag {
+        "collections" => AnnotationKind::Collections,
         "finite" => AnnotationKind::Finite,
         "predicate" => AnnotationKind::Predicate,
         "ghost" => AnnotationKind::Ghost,

@@ -44,6 +44,7 @@ fn has_proof_annotations(text: &str) -> bool {
         "@heap",
         "@ieee754",
         "@nonlinear",
+        "@collections",
         "@finite",
         "@predicate",
         "@ghost",

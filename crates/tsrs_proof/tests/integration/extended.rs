@@ -309,3 +309,102 @@ fn report_records_explicit_and_specialization_assumptions() {
         "shadowed ghost name",
     );
 }
+
+#[test]
+fn symbolic_collection_inputs() {
+    let source = include_str!("../fixtures/collections.ts");
+    let program = tsrs_proof::lower::lower_source("collections.ts", source).unwrap();
+    assert!(tsrs_proof::js::emit_js(&program).unwrap_err().contains("static verification"));
+    assert!(tsrs_proof::lean::export(&program).is_err());
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    verified(source, 18);
+}
+
+#[test]
+fn collection_counterexamples() {
+    rejected(
+        "// @collections
+    // @ensures forall(i, )
+    function f(a: number[]): boolean {return true;}",
+        "quantifier",
+    );
+    rejected(
+        "// @collections
+    // @ensures forall(i, i === i)
+    function f(i: number): number {return i;}",
+        "shadows",
+    );
+    rejected(
+        "// @collections
+    // @ensures result
+    function f(a: number[]): boolean {return a.some(x => (a[0] = x) === 1);}",
+        "operator",
+    );
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    for src in [
+        "// @collections
+        // @requires !b.has(x)
+        // @ensures !b.has(x)
+        function f(a: Set<object>, b: Set<object>, x: object): void {a.add(x);}",
+        "// @collections
+        // @ensures result === x
+        function f(m: Map<number,number>, x: number): number {m.set(x,x);return m.get(x)!;}",
+        "// @collections
+        // @ensures forall(i, i < 1000000)
+        function f(a: unknown[]): number {return a.length;}",
+        "// @collections
+        // @ensures (0 in a)
+        function f(a: unknown[]): void {delete a[0];}",
+        "// @collections
+        // @ensures result
+        function f(a: unknown[]): boolean {return a.includes(undefined);}",
+        "// @collections
+        // @ensures result === 0
+        function f(a: number[]): number {
+            // @invariant a.length === 0
+            while(a.length > 0) {a.pop();}
+            return a.length;
+        }",
+    ] {
+        rejected(src, "counterexample");
+    }
+}
+
+#[test]
+fn collection_witnesses_in_javascript() {
+    let source = include_str!("../fixtures/collections.ts");
+    let plain = tsrs_proof::compiler::emit_js("collections.ts", source).unwrap();
+    let cases = r"
+        const a = [], key = {}, other = {}, m = new Map(), s = new Set();
+        const check = (v) => {if (!v) throw Error('failed collection witness')};
+        check(writeFirst(a, a, key) === key && a[0] === key);
+        check(put(m, m, key, undefined) && m.has(key) && !m.has(other));
+        check(hasValue(m, undefined));
+        check(keyIdentity(m, key, key) && !keyIdentity(m, key, other));
+        check(empty(m) && !m.size);
+        check(nested([m],m,key,s) === s);
+        check(linkSelf(a) === a);
+        check(zeroAndNan(s) && s.size === 2);
+        check(remove(s, NaN) && !remove(s, NaN) && remove(s, -0));
+        check(wrap(s).has(s));
+        check(Object.is(roundTrip(a, -0), -0));
+        check(hole(a) === 1 && !(0 in a) && !contains(a, undefined));
+        check(allDefined(a) && member(a, undefined) && member([NaN], NaN));
+        check(dynamic(a, 1000001, a) === a);
+        const b = cloneSparse(a);
+        check(b !== a && b.length === 1000002 && !(0 in b) && b[1000001] === a);
+        check(drain(b) === b && b.length === 0);
+    ";
+    match std::process::Command::new("node")
+        .args(["--input-type=module", "-e", &format!("{plain}\n{cases}")])
+        .output()
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("{e}"),
+        Ok(out) => assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr)),
+    }
+}

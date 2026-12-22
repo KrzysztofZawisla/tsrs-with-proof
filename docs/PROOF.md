@@ -34,6 +34,86 @@ These reductions are trusted steps before kernel checking. A certificate checks 
 obligations. It does not certify the reductions themselves or the equivalence of the emitted
 JavaScript with all observable behavior of the input.
 
+### Symbolic collection inputs and unbounded quantifiers
+
+Use `@collections` with the [Z3 setup](#optional-z3-arithmetic) and an
+`@ensures` clause on a synchronous function. Run the
+[collection examples](../crates/tsrs_proof/tests/fixtures/collections.ts) with
+
+```sh
+target/debug/tsrs --proof --proof-mode strict crates/tsrs_proof/tests/fixtures/collections.ts
+```
+
+```ts
+// @collections
+// @ensures m.has(k) && sameValue(m.get(k), v)
+// @ensures m !== b || sameValue(b.get(k), v)
+// @ensures forallValue(t, sameValueZero(t,k) || sameValue(m.get(t), old(m.get(t))))
+export function put<K,V>(m: Map<K,V>, b: Map<K,V>, k: K, v: V): void {
+  m.set(k, v);
+}
+
+// @collections
+// @requires isIndex(i)
+// @ensures sameValue(a[i], v) && (i in a)
+// @ensures forall(j, j === asIndex(i) || sameValue(a[j], old(a[j])))
+export function write<T>(a: T[], i: number, v: T): void {
+  a[i] = v;
+}
+```
+
+The solver receives universal and existential quantifiers directly. There is
+no enumeration bound on input size or binder ranges. JS array length still
+has its native maximum of 4294967295. The symbolic mode uses TypeScript
+expression syntax in contracts. Use `!p || q` for implication and strict
+equality for JS comparisons. A binder cannot shadow a visible name. The range form
+`forall(i, 0, a.length, P)` or `exists(i, lo, hi, P)` uses a symbolic
+half-open integer range without the kernel expansion limit.
+
+| Expression | Meaning |
+| --- | --- |
+| `forall(i, P)`, `exists(i, P)` | All mathematical integers, including negative values. Integer operations with a bound index and integer literals or array lengths stay exact. `asNumber(i)` converts to binary64. |
+| `forallValue(k, P)`, `existsValue(k, P)` | The JS value domain, including references. Guard a property of the members of a set with `!s.has(k) || P`. |
+| `old(expr)` | Evaluate using the entry heap and original parameters, retaining quantifier bindings. |
+| `isIndex(i)` | A binary64 number representing a valid array index. `asIndex(i)` checks this and returns the exact mathematical index. Normal code must prove this for dynamic array access. Mathematical lookup outside the array returns undefined. |
+| `isNumber`, `isBoolean`, `isString`, `isObject` | Tests on tagged values. `isObject` matches references. Use `isArray`, `isMap` and `isSet` for nested collection reads. |
+| `sameValue(x,y)`, `sameValueZero(x,y)` | Object.is semantics and collection key equality, respectively. Both identify NaNs. Only the latter identifies both signed zeros. |
+
+Every parameter may share identity with other compatible references. All
+writes update the same heap. Array holes are distinct from present undefined
+values. Indexed writes can extend an array with holes. Map membership is
+independent of the stored value. Numeric arithmetic uses binary64, including
+rounding, infinities and NaN. Pure conditions must produce booleans. JS loose
+equality is limited to nullish checks and the numeric index fragment.
+The model assumes ordinary mutable builtins without proxies, overrides,
+indexed prototype properties, accessors or resource exhaustion.
+
+Supported operations include array index access, `in`, delete, length,
+single-item push, pop, includes, some, every and map. Expression callbacks
+must be synchronous and pure. Map supports get, set, has, delete, clear and
+size. Set supports add, has, delete, clear and size. Local array literals,
+empty Map/Set constructors, aliases, conditionals, `@assert` and returns
+are supported. A pure for-of search may return a constant boolean under
+a single if, including for `[key, value]` pairs. A while loop requires
+`@invariant`. Verification checks initialization and preservation over
+arbitrary loop heads and partial correctness on exit. Restate any needed
+heap facts in the invariant.
+
+The abstraction allows extra states. In particular it does not reconstruct
+a complete enumeration from a symbolic size or infer element types from
+generic arguments. An unproved condition can therefore reflect missing
+invariants or a spurious counterexample. References in cells can be stored,
+returned and compared. Access through a nested collection reference requires
+proof of its kind, for example `@requires isMap(rows[0])`. Arbitrary record traversal, order-dependent
+iteration, mutating callbacks, general interprocedural effects and arbitrary
+iterable implementations remain outside this mode. Unsupported expressions,
+timeouts and unknown results fail verification. Unrestricted quantified
+formulas have no complete decision procedure.
+
+This mode trusts the translation and Z3. It does not issue kernel
+certificates, export Lean goals or synthesize runtime checks. Compile the
+original TypeScript normally to preserve native collection behavior.
+
 ### Typed local data and finite specialization
 
 [Finite examples](../crates/tsrs_proof/tests/fixtures/finite.ts) use `@finite` on
@@ -537,7 +617,7 @@ subset:
   explicit independent copies `const copy = [...a]`, local `push`/`pop`
   statements and `let n = a.push(e)` / `let last = a.pop()` bindings (pop
   rejects an empty array on the current path), and array reads inside loops;
-  arrays are local variables only (no array parameters, returns, aliases or
+  outside [symbolic collections](#symbolic-collection-inputs-and-unbounded-quantifiers), arrays are local variables only (no array parameters, returns, aliases or
   string-array dynamic indices; `push`/`pop`/writes inside a loop over the
   mutated array are rejected);
 * fixed-size local boolean arrays (`boolean[]`): array literals with evaluated
@@ -580,7 +660,7 @@ subset:
   `map.has(key)`, `map.size`, `set.has(element)` and `set.size` with scalar
   literal keys/elements (missing or dynamic keys are rejected), constructor
   values evaluated in source order including overwritten duplicate keys;
-  outside [finite specialization](#typed-local-data-and-finite-specialization), Map/Set mutation (`set`/`add`/`delete`/`clear`), iteration, heap aliases,
+  outside [finite specialization](#typed-local-data-and-finite-specialization) and [symbolic collections](#symbolic-collection-inputs-and-unbounded-quantifiers), Map/Set mutation (`set`/`add`/`delete`/`clear`), iteration, heap aliases,
   non-literal keys/elements and constructor forms other than one array
   literal are rejected because they require heap/identity modeling;
 * trailing literal default parameters (`function f(x: number = 2)`, with

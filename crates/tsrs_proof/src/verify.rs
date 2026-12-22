@@ -107,6 +107,9 @@ pub fn trusted_base_report(program: &Program, report: &ProgramReport) -> Trusted
                 ),
             }
         }
+        if function.arithmetic == crate::ir::Arithmetic::Collections {
+            assumptions.push("ordinary mutable collections, standard builtins, no accessors or prototype changes".to_owned());
+        }
         if function.finite {
             assumptions.push(
                 "finite specialization assumes standard builtins and boolean inputs".to_owned(),

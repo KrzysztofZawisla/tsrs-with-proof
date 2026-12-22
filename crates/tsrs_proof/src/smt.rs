@@ -498,7 +498,9 @@ fn lookup(env: &Env, name: &str, ty: Type) -> Result<String> {
 
 pub fn verify(function: &Function) -> FunctionReport {
     let fp = function.arithmetic == Arithmetic::Ieee754;
-    let logic = if fp {
+    let logic = if function.arithmetic == Arithmetic::Collections {
+        "ALL"
+    } else if fp {
         "QF_FP"
     } else if function.heap {
         "ALL"
@@ -514,7 +516,16 @@ pub fn verify(function: &Function) -> FunctionReport {
         loops: Vec::new(),
         guard: "true".to_owned(),
     };
-    let error = query.run().err();
+    let error = if function.arithmetic == Arithmetic::Collections {
+        function
+            .collection_query
+            .as_deref()
+            .ok_or_else(|| "missing collection query".to_owned())
+            .and_then(solve)
+            .err()
+    } else {
+        query.run().err()
+    };
     let span = function.span;
     FunctionReport {
         name: function.name.clone(),
