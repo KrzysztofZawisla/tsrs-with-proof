@@ -106,14 +106,14 @@ impl Builder {
     fn proxy_name(&self, st: &State, n: P<Node>) -> Option<Term> {
         if n.kind() == Kind::PropertyAccessExpression {
             let p = n.as_property_access_expression();
-            let h = st.env.get(&ident(p.expression()).ok()?)?;
+            let h = st.binding(&ident(p.expression()).ok()?)?;
             if h.0 == Ty::Handle && ident(p.name()).ok()? == "proxy" {
                 return self.handle_part(h, "proxy").ok();
             }
             return None;
         }
         let id = if n.kind() == Kind::ThisKeyword { "this".to_owned() } else { ident(n).ok()? };
-        st.env.get(&id).filter(|v| v.0 == Ty::Proxy).cloned()
+        st.binding(&id).filter(|v| v.0 == Ty::Proxy).cloned()
     }
     pub(super) fn symbol_new(
         &mut self,
@@ -170,7 +170,7 @@ impl Builder {
             if live_handler(*handler) { Some(self.dynamic_literal(st, *handler)?) } else { None }
         } else {
             let h = self.expr(st, *handler)?;
-            if h.0 != Ty::Dynamic {
+            if !matches!(h.0, Ty::Dynamic | Ty::Opaque) {
                 return Err("expected an inline handler or local ProxyHandler".into());
             }
             Some(h)
@@ -228,15 +228,11 @@ impl Builder {
             }
         }
         let proxy = self.allocate(st, Ty::Proxy, "((as const Cells) hole)", "0");
-        // Stable bindings are captured by identity. Mutable contents stay
-        // in the shared heap. Never snapshot a reassigned lexical variable.
+        // Mutable lexical bindings capture their location, not the current value.
         let captures = st
             .env
             .iter()
-            .filter(|(name, v)| {
-                !matches!(v.0, Ty::Integer | Ty::Bound)
-                    && !self.file.statements.nodes().iter().any(|&stmt| assigned(stmt, name))
-            })
+            .filter(|(name, v)| self.capturable(name, v))
             .map(|(name, v)| (name.clone(), v.clone()))
             .collect();
         self.proxies.insert(proxy.1.clone(), Proxy { target, handler: live, captures, traps });
@@ -290,7 +286,7 @@ impl Builder {
         let body = trap.body().ok_or("missing trap body")?;
         let captures =
             method.map_or(&self.proxies[&receiver.1].captures, |i| &self.methods[i].captures);
-        if captures.keys().any(|name| assigned(body, name)) {
+        if captures.iter().any(|(name, v)| v.0 != Ty::Binding && assigned(body, name)) {
             return Err("cannot assign a captured proxy binding".into());
         }
         let anns = annotations_for_node(self.file, trap);
@@ -304,7 +300,7 @@ impl Builder {
             if (matches!(op.as_str(), "get" | "set")
                 && args.last().is_none_or(|a| a.1 != receiver.1))
                 || trap.parameters().len() > args.len()
-                || local.env.keys().any(|name| assigned(body, name))
+                || local.env.iter().any(|(name, v)| v.0 != Ty::Binding && assigned(body, name))
                 || anns.iter().any(|a| {
                     !matches!(
                         a.kind,
@@ -344,15 +340,21 @@ impl Builder {
             if self.trap_layouts.is_empty() {
                 self.method_bound = self.methods.len();
             }
+            let template = self.fresh_sites(&local, trap, &anns)?;
+            self.fresh.push(template);
             if !self.stable_layout(&local) {
                 return Err("recursive dispatch needs a finite set of stable methods".into());
             }
             if !self.trap_layouts.iter().any(|(id, t, layout)| {
-                id == &receiver.1 && t.pos() == trap.pos() && layout == &local.shapes
+                id == &receiver.1
+                    && t.pos() == trap.pos()
+                    && self.same_layout(layout, &local.shapes, self.method_bound)
             }) {
                 // Quantify over fresh arguments of the internal method, keeping
                 // the proxy, target and immutable captures at their addresses.
                 let mut head = local.clone();
+                self.forget_bindings(&mut head);
+                head.links = self.arbitrary("Links");
                 head.heap = self.arbitrary("Heap");
                 head.sizes = self.arbitrary("Sizes");
                 head.base_order = self.arbitrary("Order");
@@ -415,7 +417,9 @@ impl Builder {
                 self.spec = true;
                 self.entry = local.clone();
             }
-            return self.apply_summary(st, local, &anns, outer);
+            let result = self.apply_summary(st, local, &anns, outer);
+            self.fresh.pop();
+            return result;
         }
         let mark = self.errors.len();
         self.active_traps.push((receiver.1.clone(), trap));
@@ -466,7 +470,7 @@ impl Builder {
         if target.0 == Ty::External {
             return self.external_op(st, target, op, args);
         }
-        if target.0 == Ty::Dynamic {
+        if matches!(target.0, Ty::Dynamic | Ty::Opaque) {
             return self.object_op(st, target, op, args);
         }
         if target.0 != Ty::Record {
@@ -644,10 +648,16 @@ impl Builder {
             if matches!(op, "apply" | "construct") && proxy.target.0 != Ty::Callable {
                 return Err("non-callable proxy".into());
             }
+            if h.0 == Ty::Opaque {
+                return self.opaque_effect(st, Some(h), op);
+            }
             self.handler_method(st, h, op)?
         } else {
             None
         };
+        if method.is_some_and(|id| self.methods[id].value.0 == Ty::ForeignAccessor) {
+            return self.opaque_effect(st, None, op);
+        }
         let Some(trap) =
             method.map(|i| self.methods[i].node).or_else(|| proxy.traps.get(op).copied())
         else {
@@ -881,7 +891,7 @@ impl Builder {
         }
         if !construct
             && let Ok(id) = ident(callee)
-            && let Some(v) = st.env.get(&id).cloned()
+            && let Some(v) = st.binding(&id).cloned()
             && v.0 == Ty::Revoker
         {
             return self.revoke(st, &v, args).map(Some);
@@ -901,8 +911,8 @@ impl Builder {
                     return Ok(Some(h));
                 }
                 (Ok("Symbol"), "for") => return self.symbol_new(st, args, true).map(Some),
-                (Ok(id), "revoke") if st.env.get(id).is_some_and(|v| v.0 == Ty::Handle) => {
-                    let r = self.handle_part(&st.env[id], "revoke")?;
+                (Ok(id), "revoke") if st.binding(id).is_some_and(|v| v.0 == Ty::Handle) => {
+                    let r = self.handle_part(st.binding(id).ok_or("missing handle")?, "revoke")?;
                     return self.revoke(st, &r, args).map(Some);
                 }
                 _ => {}

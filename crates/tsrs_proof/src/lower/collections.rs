@@ -33,13 +33,15 @@ const PRELUDE: &str = r"
 (declare-fun kind (Int) Int)
 (declare-const objectProto Int)
 (assert (= (kind objectProto) 11))
-(declare-fun protoLink (Int) V)
-(declare-fun height (V) Int)
-(declare-fun inherited (Heap V V) V)
+(define-sort Links () (Array Int V))
+(declare-const links0 Links)
+(declare-fun height (Links V) Int)
+(declare-fun reaches (Links V V) Bool)
+(declare-fun inherited (Heap Links V V) V)
 (define-fun protoNode ((x V)) Bool
   (and ((_ is obj) x) (or (= (addr x) objectProto) (= (kind (addr x)) 4) (= (kind (addr x)) 12))))
-(define-fun parentOf ((x V)) V
-  (ite (= (addr x) objectProto) nil (ite (= (kind (addr x)) 4) (obj objectProto) (protoLink (addr x)))))
+(define-fun parentOf ((links Links) (x V)) V
+  (ite (= (addr x) objectProto) nil (ite (= (kind (addr x)) 4) (obj objectProto) (select links (addr x)))))
 (define-fun symbolKey ((x V)) Bool (or ((_ is sym) x) ((_ is registered) x) ((_ is wellKnown) x)))
 (define-fun data ((x V)) Bool (not (or (= x hole) ((_ is idx) x))))
 (define-fun key ((x V)) V (ite (= x (num (_ -zero 11 53))) (num (_ +zero 11 53)) x))
@@ -59,6 +61,7 @@ const PRELUDE: &str = r"
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ty {
+    Binding,
     Proxy,
     Handle,
     Revoker,
@@ -66,6 +69,8 @@ enum Ty {
     Dynamic,
     Intrinsic,
     External,
+    Opaque,
+    ForeignAccessor,
     Callable,
     Key,
     Array,
@@ -84,6 +89,7 @@ struct Term(Ty, String);
 impl Term {
     fn js(&self) -> Result<String> {
         Ok(match self.0 {
+            Ty::Binding => return Err("unresolved lexical location".into()),
             Ty::Bool => format!("(bit {})", self.1),
             Ty::Integer => {
                 return Err("mathematical index used as JS value; use asNumber(i)".into());
@@ -134,16 +140,24 @@ pub(super) fn signature(n: P<Node>) -> Type {
 
 #[derive(Clone)]
 struct State {
+    // Captures hold lexical locations. Values belong to the path, including
+    // abrupt completions, and survive restoring the caller's environment.
+    lexical: BTreeMap<String, Term>,
     shapes: BTreeMap<String, objects::Shape>,
     binder_depth: usize,
     env: BTreeMap<String, Term>,
     heap: String,
+    links: String,
     sizes: String,
     order: String,
     base_order: String,
     path: String,
 }
 impl State {
+    fn binding(&self, name: &str) -> Option<&Term> {
+        let term = self.env.get(name)?;
+        if term.0 == Ty::Binding { self.lexical.get(&term.1) } else { Some(term) }
+    }
     fn rank(&self, r: &Term, k: &str) -> String {
         let addr = r.address();
         let stamp = format!("(select (select {} {addr}) (key {k}))", self.order);
@@ -177,9 +191,11 @@ struct Iteration {
     continues: Vec<State>,
 }
 struct Builder {
+    effects: BTreeMap<(String, String), external::Effect>,
     proxies: BTreeMap<String, proxy::Proxy>,
     active_traps: Vec<(String, P<Node>)>,
     trap_rank: Option<String>,
+    fresh: Vec<Vec<objects::Fresh>>,
     method_bound: usize,
     trap_layouts: Vec<(String, P<Node>, BTreeMap<String, objects::Shape>)>,
     methods: Vec<objects::Method>,
@@ -394,8 +410,7 @@ impl Builder {
                     "NaN" => Ok(Term(Ty::Js, "(num (_ NaN 11 53))".into())),
                     "Infinity" => Ok(Term(Ty::Js, "(num (_ +oo 11 53))".into())),
                     _ => st
-                        .env
-                        .get(&name)
+                        .binding(&name)
                         .cloned()
                         .ok_or_else(|| format!("unknown collection name {name}")),
                 }
@@ -663,6 +678,29 @@ impl Builder {
                     before.path.clone_from(&st.path);
                     return self.expr(&before, *arg);
                 }
+                ("isExternalHandler" | "isExternalObject", [arg]) => {
+                    let x = self.expr(st, *arg)?.js()?;
+                    return Ok(Term(Ty::Bool, format!("((_ is obj) {x})")));
+                }
+                ("isExternalAccessor", [arg]) => {
+                    let x = self.expr(st, *arg)?.js()?;
+                    return Ok(Term(
+                        Ty::Bool,
+                        format!("(and ((_ is obj) {x}) (= (kind (addr {x})) 6))"),
+                    ));
+                }
+                ("isMutablePrototypeNode", [arg]) => {
+                    let x = self.expr(st, *arg)?.js()?;
+                    return Ok(Term(
+                        Ty::Bool,
+                        format!("(and ((_ is obj) {x}) (= (kind (addr {x})) 12))"),
+                    ));
+                }
+                ("onPrototypeChain", [start, needle]) => {
+                    let node = self.expr(st, *start)?;
+                    let target = self.expr(st, *needle)?;
+                    return Ok(Term(Ty::Bool, self.reachable(st, &node, &target)?));
+                }
                 ("isPrototypeNode", [arg]) => {
                     return Ok(Term(
                         Ty::Bool,
@@ -673,6 +711,7 @@ impl Builder {
                     let r = self.expr(st, *arg)?;
                     return self.parent_of(st, &r);
                 }
+                ("freshTrap", args) => return self.fresh_trap(st, args),
                 ("trapIs", args) => return self.trap_is(st, args),
                 ("visited", [arg]) => {
                     let key = self.expr(st, *arg)?.js()?;
@@ -923,14 +962,30 @@ impl Builder {
         self.spec = false;
         Ok(())
     }
-    fn havoc(&mut self, st: &mut State, body: P<Node>) {
+    fn capturable(&self, name: &str, v: &Term) -> bool {
+        v.0 == Ty::Binding
+            || (!matches!(v.0, Ty::Integer | Ty::Bound)
+                && !self.file.statements.nodes().iter().any(|&stmt| assigned(stmt, name)))
+    }
+    fn forget_bindings(&mut self, st: &mut State) {
+        for value in st.lexical.values_mut() {
+            *value = Term(Ty::Js, self.arbitrary("V"));
+            self.assume(&format!("(data {})", value.1));
+        }
+    }
+    fn forget_heap(&mut self, st: &mut State) {
+        self.forget_bindings(st);
         st.shapes.clear();
+        st.links = self.arbitrary("Links");
         st.heap = self.arbitrary("Heap");
         st.sizes = self.arbitrary("Sizes");
         st.order = "unstamped".into();
         st.base_order = self.arbitrary("Order");
+    }
+    fn havoc(&mut self, st: &mut State, body: P<Node>) {
+        self.forget_heap(st);
         for (name, x) in &mut st.env {
-            if assigned(body, name) {
+            if x.0 != Ty::Binding && assigned(body, name) {
                 *x = Term(Ty::Js, self.arbitrary("V"));
                 self.assume(&format!("(data {})", x.1));
             } else if matches!(x.0, Ty::Map | Ty::Set | Ty::Array) {
@@ -1262,6 +1317,11 @@ impl Builder {
             _ => 3,
         };
         self.assume(&format!("(= (kind {id}) {kind})"));
+        if ty == Ty::Callable {
+            for method in &self.methods {
+                let _ = writeln!(self.script, "(assert (distinct {} {}))", v.1, method.value.1);
+            }
+        }
         if ty == Ty::Dynamic {
             for addr in st.shapes.keys() {
                 self.assume(&format!("(distinct {} {addr})", v.1));
@@ -1271,6 +1331,8 @@ impl Builder {
             if matches!(
                 x.0,
                 Ty::Dynamic
+                    | Ty::Opaque
+                    | Ty::ForeignAccessor
                     | Ty::External
                     | Ty::Intrinsic
                     | Ty::TypeError
@@ -1491,6 +1553,8 @@ impl Builder {
         anns: &[Annotation],
         outer: State,
     ) -> Result<Term> {
+        self.forget_bindings(&mut local);
+        local.links = self.arbitrary("Links");
         local.heap = self.arbitrary("Heap");
         local.sizes = self.arbitrary("Sizes");
         local.order = "unstamped".into();
@@ -1517,6 +1581,8 @@ impl Builder {
         self.spec = false;
         caller.path = local.path;
         caller.shapes = local.shapes;
+        caller.lexical = local.lexical;
+        caller.links = local.links;
         caller.heap = local.heap;
         caller.sizes = local.sizes;
         caller.order = local.order;
@@ -1634,6 +1700,21 @@ impl Builder {
                 return Err("incompatible prototype or handler changes at branch join".into());
             }
             let guard = st.path;
+            for (id, left) in st.lexical {
+                if let Some(right) = joined.lexical.get(&id) {
+                    if right != &left {
+                        let merged = self
+                            .define("V", &format!("(ite {guard} {} {})", left.js()?, right.js()?));
+                        joined.lexical.insert(id, Term(Ty::Js, merged));
+                    }
+                } else {
+                    joined.lexical.insert(id, left);
+                }
+            }
+            if st.links != joined.links {
+                joined.links =
+                    self.define("Links", &format!("(ite {guard} {} {})", st.links, joined.links));
+            }
             joined.heap =
                 self.define("Heap", &format!("(ite {guard} {} {})", st.heap, joined.heap));
             if st.base_order != joined.base_order {
@@ -1663,6 +1744,8 @@ impl Builder {
                 Term(ty, self.define("V", &format!("(ite {guard} {} {})", v.js()?, value.js()?)));
         }
         caller.shapes = joined.shapes;
+        caller.lexical = joined.lexical;
+        caller.links = joined.links;
         caller.heap = joined.heap;
         caller.sizes = joined.sizes;
         caller.order = joined.order;
@@ -1760,7 +1843,11 @@ impl Builder {
             if !st.env.contains_key(&name) {
                 return Err("unknown assignment target".into());
             }
-            st.env.insert(name, x.clone());
+            if let Some(Term(Ty::Binding, id)) = st.env.get(&name) {
+                st.lexical.insert(id.clone(), x.clone());
+            } else {
+                st.env.insert(name, x.clone());
+            }
             return Ok(x);
         }
         if n.kind() != Kind::CallExpression
@@ -1969,6 +2056,18 @@ impl Builder {
                     {
                         self.capture(&name, &value);
                     }
+                    let value = if list.flags().intersects(tsrs_ast::NodeFlags::Let)
+                        && self
+                            .scope
+                            .last()
+                            .is_some_and(|&scope| assigned(scope, &name) && captured(scope, &name))
+                    {
+                        let id = self.fresh();
+                        st.lexical.insert(id.clone(), value);
+                        Term(Ty::Binding, id)
+                    } else {
+                        value
+                    };
                     if st.env.insert(name, value).is_some() {
                         return Err("shadowed symbolic binding".into());
                     }
@@ -2103,6 +2202,23 @@ fn single(file: P<SourceFile>, n: P<Node>) -> Result<P<Node>> {
     single(file, *stmt)
 }
 
+fn captured(n: P<Node>, name: &str) -> bool {
+    fn mentions(n: P<Node>, name: &str) -> bool {
+        ident(n).as_deref() == Ok(name) || n.for_each_child(&mut |c| mentions(c, name))
+    }
+    if matches!(
+        n.kind(),
+        Kind::ArrowFunction
+            | Kind::FunctionExpression
+            | Kind::GetAccessor
+            | Kind::SetAccessor
+            | Kind::MethodDeclaration
+    ) {
+        return mentions(n, name);
+    }
+    n.for_each_child(&mut |c| captured(c, name))
+}
+
 fn assigned(n: P<Node>, name: &str) -> bool {
     if n.kind() == Kind::BinaryExpression
         && n.as_binary_expression().operator_token().kind() == Kind::EqualsToken
@@ -2145,11 +2261,13 @@ fn obligations(
     }
     let f = node.as_function_declaration();
     let mut b = Builder {
+        effects: BTreeMap::new(),
         proxies: BTreeMap::new(),
         active_traps: Vec::new(),
         methods: Vec::new(),
         scope: Vec::new(),
         trap_rank: None,
+        fresh: Vec::new(),
         method_bound: 0,
         trap_layouts: Vec::new(),
         iterations: Vec::new(),
@@ -2164,10 +2282,12 @@ fn obligations(
         next: 0,
         failures: Vec::new(),
         entry: State {
+            lexical: BTreeMap::new(),
             shapes: BTreeMap::new(),
             binder_depth: 0,
             env: BTreeMap::new(),
             heap: "h0".into(),
+            links: "links0".into(),
             sizes: "s0".into(),
             order: "unstamped".into(),
             base_order: "order0".into(),
@@ -2189,7 +2309,11 @@ fn obligations(
     for a in anns {
         match a.kind {
             AnnotationKind::Requires => {
-                let cond = b.cond(&st, formula(&a.text)?)?;
+                let req = formula(&a.text)?;
+                if b.effect_clause(&st, req)? {
+                    continue;
+                }
+                let cond = b.cond(&st, req)?;
                 st.path = b.define("Bool", &format!("(and {} {cond})", st.path));
             }
             AnnotationKind::Ensures => b.post.push(formula(&a.text)?),

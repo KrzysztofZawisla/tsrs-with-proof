@@ -1,8 +1,7 @@
 //! Local property descriptors and prototype links are indexed by object
 //! identity. Data values themselves always live in the shared SMT heap.
 use super::{
-    Builder, Kind, Node, P, Result, State, Term, Ty, assigned, check_binding, field, ident,
-    proxy::text_key,
+    Builder, Kind, Node, P, Result, State, Term, Ty, check_binding, field, ident, proxy::text_key,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,10 +13,19 @@ pub(super) struct Shape {
     enumerable: BTreeSet<String>,
     access: BTreeMap<String, (Option<usize>, Option<usize>)>,
 }
+// A site denotes code and invariant captures, never a shared function
+// identity. Each evaluation and each summarized exit allocates anew.
+pub(super) struct Fresh {
+    start: usize,
+    handler: Term,
+    key: String,
+    node: P<Node>,
+    captures: BTreeMap<String, Term>,
+}
 pub(super) struct Method {
     pub(super) node: P<Node>,
     pub(super) captures: BTreeMap<String, Term>,
-    value: Term,
+    pub(super) value: Term,
 }
 fn intrinsic() -> Term {
     Term(Ty::Intrinsic, "(obj objectProto)".into())
@@ -33,7 +41,7 @@ fn shape<'a>(st: &'a State, obj: &Term) -> Result<&'a Shape> {
 }
 fn local(st: &State, n: P<Node>) -> Option<Term> {
     let id = if n.kind() == Kind::ThisKeyword { "this".to_owned() } else { ident(n).ok()? };
-    st.env.get(&id).filter(|v| matches!(v.0, Ty::Dynamic | Ty::External)).cloned()
+    st.binding(&id).filter(|v| matches!(v.0, Ty::Dynamic | Ty::External | Ty::Opaque)).cloned()
 }
 fn valid_parent(v: &Term) -> bool {
     matches!(v.0, Ty::External | Ty::Intrinsic | Ty::Record | Ty::Dynamic | Ty::Proxy)
@@ -57,15 +65,20 @@ impl Builder {
         {
             return Err("expected synchronous local method".into());
         }
-        let captures = st
+        let mut captures: BTreeMap<_, _> = st
             .env
             .iter()
-            .filter(|(name, v)| {
-                !matches!(v.0, Ty::Integer | Ty::Bound)
-                    && !self.file.statements.nodes().iter().any(|&stmt| assigned(stmt, name))
-            })
+            .filter(|(name, v)| self.capturable(name, v))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        if let Some(site) =
+            self.fresh.last().into_iter().flatten().find(|f| f.node.pos() == n.pos())
+        {
+            captures.retain(|name, _| site.captures.contains_key(name));
+            if captures != site.captures {
+                return Err("changing trap captures".into());
+            }
+        }
         let value = self.allocate(st, Ty::Callable, "((as const Cells) hole)", "0");
         self.methods.push(Method { node: n, captures, value });
         Ok(self.methods.len() - 1)
@@ -184,10 +197,166 @@ impl Builder {
         }
         Ok(obj)
     }
+    // Number direct assignments in source order, excluding nested functions.
+    // Two sites for the same key can have different normal/throw contracts.
+    pub(super) fn fresh_sites(
+        &mut self,
+        st: &State,
+        trap: P<Node>,
+        anns: &[super::Annotation],
+    ) -> Result<Vec<Fresh>> {
+        fn collect(n: P<Node>, slots: &BTreeSet<String>, sites: &mut Vec<(String, P<Node>)>) {
+            if matches!(
+                n.kind(),
+                Kind::ArrowFunction
+                    | Kind::FunctionExpression
+                    | Kind::FunctionDeclaration
+                    | Kind::MethodDeclaration
+                    | Kind::GetAccessor
+                    | Kind::SetAccessor
+            ) {
+                return;
+            }
+            if n.kind() == Kind::BinaryExpression {
+                let b = n.as_binary_expression();
+                if b.operator_token().kind() == Kind::EqualsToken
+                    && b.left().kind() == Kind::PropertyAccessExpression
+                    && matches!(b.right().kind(), Kind::ArrowFunction | Kind::FunctionExpression)
+                {
+                    let p = b.left().as_property_access_expression();
+                    if p.expression().kind() == Kind::ThisKeyword
+                        && let Ok(key) = field(p.name())
+                        && slots.contains(&key)
+                    {
+                        sites.push((key, b.right()));
+                    }
+                }
+            }
+            n.for_each_child(&mut |c| {
+                collect(c, slots, sites);
+                false
+            });
+        }
+        let mut slots = BTreeSet::new();
+        for a in anns.iter().filter(|a| {
+            matches!(a.kind, super::AnnotationKind::Ensures | super::AnnotationKind::Signals)
+        }) {
+            let n = super::formula(&a.text)?;
+            if n.kind() == Kind::CallExpression {
+                let c = n.as_call_expression();
+                if ident(c.expression()).as_deref() == Ok("freshTrap") {
+                    slots.insert(self.fresh_key(st, c.arguments().nodes())?.0);
+                }
+            }
+        }
+        if slots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let handler = st.env.get("this").ok_or("missing handler")?.clone();
+        let mut sites = Vec::new();
+        collect(trap.body().ok_or("missing trap body")?, &slots, &mut sites);
+        let mut captures = st.env.clone();
+        for p in trap.parameters().iter().skip(1) {
+            captures.remove(&ident(p.as_parameter_declaration().name())?);
+        }
+        captures.retain(|name, v| self.capturable(name, v));
+        Ok(sites
+            .into_iter()
+            .map(|(key, node)| Fresh {
+                start: self.methods.len(),
+                handler: handler.clone(),
+                key,
+                node,
+                captures: captures.clone(),
+            })
+            .collect())
+    }
+    fn fresh_key(&mut self, st: &State, args: &[P<Node>]) -> Result<(String, Option<usize>)> {
+        let [obj, k, rest @ ..] = args else {
+            return Err("expected freshTrap(this, name[, site])".into());
+        };
+        if obj.kind() != Kind::ThisKeyword || k.kind() != Kind::StringLiteral {
+            return Err("expected freshTrap(this, name[, site])".into());
+        }
+        let index = match rest {
+            [] => None,
+            [i] if i.kind() == Kind::NumericLiteral => Some(
+                i.as_numeric_literal()
+                    .text()
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .ok_or("site numbers start at one")?,
+            ),
+            _ => return Err("expected a positive trap site number".into()),
+        };
+        Ok((self.property_key(st, *k)?.1, index))
+    }
+    fn selected_site(&self, (key, index): (String, Option<usize>)) -> Result<&Fresh> {
+        let mut sites = self.fresh.last().into_iter().flatten().filter(|f| f.key == key);
+        let site = sites.nth(index.unwrap_or(0)).ok_or("missing fresh trap site")?;
+        if index.is_none() && sites.next().is_some() {
+            return Err("ambiguous fresh trap site, specify a site number".into());
+        }
+        Ok(site)
+    }
+    fn matches_site(&self, site: &Fresh, id: usize) -> bool {
+        let m = &self.methods[id];
+        m.node.pos() == site.node.pos() && m.captures == site.captures
+    }
+    pub(super) fn fresh_trap(&mut self, st: &State, args: &[P<Node>]) -> Result<Term> {
+        let slot = self.fresh_key(st, args)?;
+        let f = self.selected_site(slot)?;
+        let k = &f.key;
+        let ok = st.env.get("this") == Some(&f.handler)
+            && shape(st, &f.handler)?
+                .methods
+                .get(k)
+                .is_some_and(|&id| id >= f.start && self.matches_site(f, id));
+        Ok(Term(Ty::Bool, ok.to_string()))
+    }
+    fn fresh_slot(&self, obj: &str, k: &str, id: usize) -> bool {
+        self.fresh
+            .iter()
+            .flatten()
+            .any(|f| f.handler.1 == obj && f.key == k && self.matches_site(f, id))
+    }
+    pub(super) fn same_layout(
+        &self,
+        expected: &BTreeMap<String, Shape>,
+        actual: &BTreeMap<String, Shape>,
+        bound: usize,
+    ) -> bool {
+        expected.iter().all(|(obj, s)| {
+            let Some(other) = actual.get(obj) else {
+                return false;
+            };
+            if s == other {
+                return true;
+            }
+            let mut normalized = other.clone();
+            for (k, id) in &mut normalized.methods {
+                if let Some(&wanted) = s.methods.get(k)
+                    && wanted >= bound
+                    && *id >= bound
+                    && self.fresh_slot(obj, k, wanted)
+                    && self.methods[wanted].node.pos() == self.methods[*id].node.pos()
+                    && self.methods[wanted].captures == self.methods[*id].captures
+                {
+                    *id = wanted;
+                }
+            }
+            &normalized == s
+        })
+    }
     pub(super) fn stable_layout(&self, st: &State) -> bool {
         self.trap_layouts.first().is_none_or(|(_, _, root)| {
             root.keys().eq(st.shapes.keys())
-                && st.shapes.values().all(|s| s.methods.values().all(|id| *id < self.method_bound))
+                && st.shapes.iter().all(|(obj, s)| {
+                    s.methods
+                        .iter()
+                        .all(|(key, &id)| id < self.method_bound || self.fresh_slot(obj, key, id))
+                })
         })
     }
     fn replacement(&self, v: &Term) -> Option<usize> {
@@ -244,6 +413,29 @@ impl Builder {
                 continue;
             }
             let c = root.as_call_expression();
+            if ident(c.expression()).as_deref() == Ok("freshTrap") {
+                let slot = self.fresh_key(st, c.arguments().nodes())?;
+                let f = self.selected_site(slot)?;
+                let key = f.key.clone();
+                let h = f.handler.clone();
+                if st.env.get("this") != Some(&h) || !seen.insert((h.1.clone(), key.clone())) {
+                    return Err("invalid fresh effect".into());
+                }
+                let node = f.node;
+                let captures = f.captures.clone();
+                // A trap may return or throw the newly installed function.
+                let mut before = st.clone();
+                before.env.remove("result");
+                before.env.remove("exception");
+                let value =
+                    self.allocate(&mut before, Ty::Callable, "((as const Cells) hole)", "0");
+                let s = st.shapes.get_mut(&h.1).ok_or("missing handler")?;
+                s.enumerable.insert(key.clone());
+                s.methods.insert(key.clone(), self.methods.len());
+                self.store_data(st, &h, &key, &value.1);
+                self.methods.push(Method { node, captures, value });
+                continue;
+            }
             if ident(c.expression()).as_deref() != Ok("trapIs") {
                 continue;
             }
@@ -272,7 +464,11 @@ impl Builder {
         let mut expected = entry.clone();
         self.summary_methods(&mut expected, anns, kind)?;
         for (exit, _) in exits {
-            if expected.shapes.iter().any(|(obj, s)| exit.shapes.get(obj) != Some(s)) {
+            if !self.same_layout(
+                &expected.shapes,
+                &exit.shapes,
+                self.fresh.last().and_then(|sites| sites.first()).map_or(usize::MAX, |f| f.start),
+            ) {
                 self.check(exit, "false");
             }
         }
@@ -296,6 +492,11 @@ impl Builder {
                 let Some(i) = getter else {
                     return Ok(None);
                 };
+                // An external getter may itself return arbitrary trap code.
+                // Dispatch will abstract both calls as one internal operation.
+                if self.methods[i].value.0 == Ty::ForeignAccessor {
+                    return Ok(Some(i));
+                }
                 let value = self.accessor(st, h, i, None)?;
                 if let Some(id) = self.methods.iter().position(|m| m.value.1 == value.1) {
                     return Ok(Some(id));
@@ -332,6 +533,14 @@ impl Builder {
         arg: Option<&Term>,
     ) -> Result<Term> {
         let method = &self.methods[id];
+        if method.value.0 == Ty::ForeignAccessor {
+            let source = method.value.clone();
+            return self.opaque_effect(
+                st,
+                Some(&source),
+                if arg.is_some() { "set" } else { "get" },
+            );
+        }
         let node = method.node;
         if self.active_traps.iter().any(|(_, t)| t.pos() == node.pos()) {
             self.check(st, "false");
@@ -449,6 +658,9 @@ impl Builder {
         args: &[Term],
     ) -> Result<Term> {
         self.spend()?;
+        if target.0 == Ty::Opaque {
+            return self.opaque_effect(st, Some(target), op);
+        }
         if target.0 == Ty::External {
             return self.external_op(st, target, op, args);
         }
@@ -715,6 +927,13 @@ impl Builder {
                         Kind::Identifier | Kind::PropertyAccessExpression
                     ) {
                         let method = self.effect(st, value)?;
+                        if method.0 == Ty::ForeignAccessor && self.replacement(&method).is_none() {
+                            self.methods.push(Method {
+                                node: value,
+                                captures: BTreeMap::new(),
+                                value: method.clone(),
+                            });
+                        }
                         Some(
                             self.replacement(&method)
                                 .ok_or("expected a known accessor identity")?,
@@ -884,7 +1103,7 @@ impl Builder {
         }
         if let Some(rhs) = rhs {
             let existing = if rhs.kind() == Kind::Identifier {
-                st.env.get(&ident(rhs)?).and_then(|v| self.replacement(v))
+                st.binding(&ident(rhs)?).and_then(|v| self.replacement(v))
             } else if rhs.kind() == Kind::PropertyAccessExpression {
                 let p = rhs.as_property_access_expression();
                 if let Some(r) = local(st, p.expression())

@@ -893,3 +893,117 @@ fn deeply_forwarded_prototypes_keep_receiver() {
         verified(&src, 1);
     }
 }
+
+#[test]
+fn open_prototype_and_handler_effects() {
+    let src = include_str!("../fixtures/open-effects.ts");
+    let js = tsrs_proof::compiler::emit_js("open-effects.ts", src).unwrap();
+    run_effects_js(
+        &js,
+        r"
+        const x={}, token={}, parent={value: token};
+        if(relink(x,parent)!==token || Object.getPrototypeOf(x)!==parent) throw Error('relink');
+        if(!rejectCycle(x,Object.create(x)) || Object.getPrototypeOf(x)!==parent) throw Error('cycle');
+        if(!detach(x) || Object.getPrototypeOf(x)!==null) throw Error('detach');
+        const t={x:0};
+        if(trapGetter(t,()=>()=>42)!==t || trapGetter(t,()=>{throw token;})!==t) throw Error('handler lookup');
+        if(!installOnThrow({items:[1,2]})) throw Error('fresh on throw');
+        if(!unknownTrap(t,{ get(target){target.x++;throw target;} }) || t.x!==1) throw Error('trap');
+        if(!unknownTrap(t,{}) || !unknownGetter(()=>token) || !unknownGetter(()=>{throw token;})) throw Error('getter');
+        const o={set x(v){if(v===this)t.x++; throw v;}};
+        if(unknownWrite(o)!==o || t.x!==2) throw Error('setter');
+        for(const n of [0,1,100]) if(!install({items:Array(n)})) throw Error('fresh function');
+    ",
+    );
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    verified(src, 9);
+    let case = |name: &str| src.split("// @collections").find(|s| s.contains(name)).unwrap();
+    let relink = case("function relink(");
+    rejected(
+        &format!(
+            "// @collections{}",
+            relink.replace("prototypeOf(x) === p", "prototypeOf(x) === old(prototypeOf(x))")
+        ),
+        "counterexample",
+    );
+    let trap = case("function unknownTrap(");
+    rejected(
+        &format!(
+            "// @collections{}",
+            trap.replace("@ensures result", "@ensures sameValue(t.x, old(t.x))")
+        ),
+        "counterexample",
+    );
+    rejected(
+        &format!("// @collections{}", trap.replace("return alias === t;", "return false;")),
+        "counterexample",
+    );
+    let install = case("function install(");
+    for bad in [
+        install.replace("previous !== current", "previous === current"),
+        install.replace("this.get = () => t;", "this.get = () => t; this.get = previous;"),
+        install.replace("first !== last", "first === last"),
+    ] {
+        rejected(
+            &format!("interface Bag {{ items: unknown[] }}\n// @collections{bad}"),
+            "counterexample",
+        );
+    }
+}
+
+#[test]
+fn shared_closures_and_external_footprints() {
+    let source = include_str!("../fixtures/shared-closures.ts");
+    let js = tsrs_proof::compiler::emit_js("shared-closures.ts", source).unwrap();
+    run_effects_js(
+        &js,
+        r"
+        const token={}, a={x: 1,y: token}, b={x: 2,y: token};
+        for(const n of [0,1,25]){
+            if(!multi({items:Array(n)},token))throw Error('shared cell');
+            for(const fail of [true,false])if(!branchSites({items:Array(n)},fail))throw Error('site');
+        }
+        for(const flag of [false,true])if(!joinedCell({x: token},a,b,flag))throw Error('join');
+        if(!sharedAccessor(a,b))throw Error('unwind');
+        if(framedGet(a,{get(){return token;}},token)!==token || a.x!==1)throw Error('read');
+        if(!framedThrow(a,()=>{a.x=token;throw token;},token)||a.x!==token||a.y!==token)throw Error('throw');
+        const o={set key(v){v.x=0;b.x=3;}};
+        if(!framedWrite(o,a,b)||a.x!==0||b.x!==3||a.y!==token||b.y!==token)throw Error('writes');
+    ",
+    );
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    verified(source, 7);
+    let case = |name: &str| source.split("// @collections").find(|s| s.contains(name)).unwrap();
+    let multi = case("function multi(");
+    let bag = "interface Bag { items: unknown[] }\n// @collections";
+    for bad in [
+        multi.replace("first !== last", "first === last"),
+        multi.replace("shared = value;", "shared = false;"),
+        multi.replace("get\", 2", "get\", 1"),
+        multi.replace("shared = t;", "shared = false;"),
+        case("function branchSites(").replace("get\", 1", "get\", 2"),
+    ] {
+        rejected(&format!("{bag}{bad}"), "counterexample");
+    }
+    rejected(&format!("{bag}{}", multi.replace("get\", 2", "get\"")), "ambiguous fresh trap site");
+    let pair = "interface Pair { x: unknown; y: unknown }\n// @collections";
+    let write = case("function framedWrite(");
+    rejected(&format!("{pair}{}", write.replace("a.y", "a.x")), "counterexample");
+    let throw = case("function framedThrow(");
+    rejected(
+        &format!("{pair}{}", throw.replace("alias.x === token", "alias.x !== token")),
+        "counterexample",
+    );
+    let get = case("function framedGet(");
+    rejected(
+        &format!(
+            "// @collections{}",
+            get.replace("externalReadsOnly(h, \"get\")", "externalReadsOnly(h, \"has\")")
+        ),
+        "counterexample",
+    );
+}

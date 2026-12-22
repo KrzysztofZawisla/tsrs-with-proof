@@ -263,8 +263,9 @@ induction rules below. Symbolic execution budgets and solver limits apply.
 [Prototype examples](../crates/tsrs_proof/tests/fixtures/prototype-graphs.ts)
 use a separate `@requires isPrototypeNode(x)` for each `object` or
 `unknown` input with an open prototype chain. The contract assumes
-ordinary objects with writable, configurable data properties, stable
-prototype links and no hidden Proxy or accessor code. Chains can end at
+ordinary extensible objects with writable, configurable data properties
+and no hidden Proxy or accessor code, except for the standard terminal
+Object.prototype. Chains can end at
 null or Object.prototype and can share ancestors. The model imposes no
 input size or depth bound. Use `prototypeOf(x)` in contracts,
 `Object.getPrototypeOf` or `Reflect.getPrototypeOf` in code, and
@@ -286,8 +287,58 @@ The solver models a parent function on object identities. Heights
 decrease on observed links. Each lookup expands the own-property rule
 at visible nodes in the current heap. A symbolic lookup represents the
 remaining suffix. Bind intermediate nodes when a proof depends on
-their contents. The checker does not infer general reachability or
-support rewriting unknown external links.
+their contents.
+
+[Open effects](../crates/tsrs_proof/tests/fixtures/open-effects.ts)
+use `@requires isMutablePrototypeNode(x)` for a rewritable ordinary node.
+A proposed parent may be another input, Object.prototype or null.
+`onPrototypeChain(p, x)` includes p itself and is false for null.
+A cycle makes `Reflect.setPrototypeOf` return false and
+`Object.setPrototypeOf` throw TypeError. Both leave the graph unchanged.
+Successful writes update a shared table by identity. The entry table
+remains available to `old(prototypeOf(x))`. Reachability beyond visible
+nodes stays symbolic, so a proof may need an explicit non-cycle premise.
+
+Use separate input clauses `@requires isExternalHandler(h)` for an
+unknown Proxy handler, `@requires isExternalObject(o)` for effectful
+property access, or `@requires isExternalAccessor(read)` for a function
+installed as a getter or setter by Object.defineProperty. These inputs
+model synchronous calls. The checker considers both a normal completion
+and an arbitrary thrown JS value, including effects before the throw.
+An unknown trap includes the lookup of the handler method and possible
+forwarding. By default a call forgets heap contents, sizes, insertion
+order, mutable captures, prototype links and tracked descriptor layouts.
+Reference identities remain intact. Later operations needing a lost
+layout can fail to verify. External code must preserve the declared
+representation of modeled inputs and standard builtins.
+
+[External contracts](../crates/tsrs_proof/tests/fixtures/shared-closures.ts)
+are trusted standalone `@requires` premises on the verified function.
+They apply to every invocation of that operation through the specified
+input and its direct aliases, across keys and receivers. Include all
+effects of lookup, forwarding, callbacks and reentry. A contract on a
+getter that retrieves a trap does not constrain the subsequent trap
+call. The checker does not verify external implementations or termination.
+
+```ts
+// @requires isExternalAccessor(read)
+// @requires externalStores(read, "get", t, "x", token)
+// @requires externalThrows(read, "get", token)
+```
+
+Here the getter writes the entry value of `token` to `t.x` before throwing
+that same value. The write is visible through every alias in `catch`.
+Choose at most one write clause and one completion clause per input and
+operation. Omitting either leaves that aspect unrestricted.
+
+| Clause | Assumed effect |
+| --- | --- |
+| `externalReadsOnly(h, "get")` | All tracked state is preserved. |
+| `externalWrites(h, "set", a, "x", b, "y")` | Only the listed ordinary record fields may change or disappear. Supply one or more record and literal field pairs. |
+| `externalStores(h, "get", a, "x", v)` | Only this field changes and its final value equals the entry value of `v`. |
+| `externalNoThrow(h, "set")` | Normal completion with an unspecified valid result. |
+| `externalReturns(h, "get", v)` | Normal completion with the entry value of `v` for get or apply. |
+| `externalThrows(h, "get", e)` | Exceptional completion with the entry value of `e`. |
 
 #### Recursive traps and exceptional exits
 
@@ -309,15 +360,33 @@ with a standalone `@ensures trapIs(this, "get", next.get)` or
 handler and undefined denotes removal of the own method. Every normal
 or exceptional exit must prove the corresponding table. Unmentioned
 entries retain their method identities. Re-entry with a different
-table creates another induction case. Recursive edges must use a finite
-set of pre-existing methods and tracked objects. Creating fresh closures
-on each cycle, changing accessor layouts during induction and merging
-incompatible layouts at a call join remain unsupported.
+table creates another induction case. Recursive edges use a finite
+set of code sites and tracked objects.
+
+A measured method can install multiple fresh functions. Use one
+`@ensures freshTrap(this, "set")` per changed slot, or `@signals` for an
+exceptional exit. If several assignments target the same slot, select
+the one that must be installed on that exit. For example,
+`@ensures freshTrap(this, "get", 2)` and
+`@signals freshTrap(this, "get", 1)` select different bodies. Number
+direct `this.get = ...` arrow and function expressions from one in
+source order, including branches and excluding nested functions. Each
+evaluation creates a distinct function. Induction compares code sites
+and captured locations. Each exit must establish its declared site.
+
+[Shared closure examples](../crates/tsrs_proof/tests/fixtures/shared-closures.ts)
+use initialized outer `let` bindings. Traps and accessors share the same
+location with the declaring scope. A write remains visible across
+normal returns, exceptions and subsequent reassignments. Measured calls
+generalize cell values, so specify any required final value in the
+postcondition. Summarized closures can capture the target, handler and
+outer bindings, including shared cells. Arbitrary frame-local captures,
+changing accessor layouts during induction and merging incompatible
+layouts at a call join remain unsupported.
 
 Use stable parameter bindings and the original receiver for measured
-get and set traps. An inline method can capture a local proxy, revoker
-or handle declared with `const` and other bindings that the checker can
-show are never reassigned. Updates to the contents of captured objects
+get and set traps. An inline method can also capture a local proxy,
+revoker or handle declared with `const`. Updates to captured objects
 remain visible to all aliases. Measured traps can inline ordinary
 same-file `@collections` helpers. For mutual recursion, bind both
 proxies with top-level `const` declarations inside the function before
