@@ -753,6 +753,19 @@ The real polynomial model still excludes binary64 rounding and overflow.
 Scalar IEEE-754 and symbolic collection arithmetic share binary64 operators.
 They preserve the distinction between JS equality and SameValue.
 
+For symbolic collections, use `// @collections infer` in place of
+`// @collections` to request [checked heap and recursion candidates](../crates/tsrs_proof/tests/fixtures/progress.ts).
+The checker derives reference equalities from simple returns, field writes,
+Map updates and Set insertion. It tries to preserve prior writes across
+`while` loops. For an array drained with `pop()` it tries an upper bound
+from the entry length, zero length at exit and strict decrease on each
+back edge. A tail call after a pop can use the same length as its
+recursive measure. Every inferred summary is checked in the function body,
+including base cases, entry premises and calls to measured functions.
+The solver checks aliasing in the ordinary shared heap. If a candidate
+fails, verification fails. Supply explicit clauses for other traversals,
+branches, writes that invalidate earlier facts or different measures.
+
 ### Concrete graphs and schedules
 
 [Node observation helpers](../tools/proof-runtime.mjs) work on original
@@ -853,6 +866,50 @@ more work. They are called synchronously and return values are ignored.
 Supply an async `checkpoint` alongside `finish` to drain host work between
 jobs. The helper does not control timers, I/O or the native event loop.
 Neither helper issues a static proof verdict.
+
+#### Reconstructing hidden state by replay
+
+Use `replaySession` when you control construction and can reproduce all
+operations from a fresh start. The implementation uses native JS allocation,
+including private brands, closure cells and revocable proxies. No class
+adapter, closure registration or proxy wrapper is required.
+
+```js
+import { replaySession } from "./tools/proof-runtime.mjs";
+
+const history = replaySession(() => {
+    let calls = 0;
+    class Box {
+        #count = 0;
+        inc() { calls++; return ++this.#count; }
+    }
+    const box = new Box();
+    return { box, pair: Proxy.revocable(box, {}), calls: () => calls };
+});
+const box = history.get(history.root, "box");
+const inc = history.get(box, "inc");
+const first = history.call(inc, box);
+const mark = history.snapshot();
+history.call(inc, box);
+const values = history.restore(mark);
+console.assert(values[first.index] === 1 && values[0].calls() === 1);
+console.assert(values[0].box === values[box.index]);
+```
+
+Record synchronous `get`, `set`, `call` and `construct` operations with
+primitives or handles from this session. A handle records its slot and
+whether the operation threw. Restore returns the fresh root at index zero
+and subsequent results or thrown values in operation order. The replay
+compares completions, primitive values and aliasing between observed handles.
+A mismatch aborts reconstruction. Allocate all observed objects and
+functions inside the factory. Unique symbols must be reproducible by
+identity. Native Promise results are unsupported.
+
+Restore re-executes the factory and the entire recorded prefix, including
+traps and getters. Only use deterministic, isolated code without I/O,
+external mutations or asynchronous work. The checks cannot detect all
+hidden divergence. An arbitrary running VM or an existing unrecorded
+object cannot be reconstructed this way.
 
 ### Checking semantics and changes in trust
 
@@ -1010,6 +1067,34 @@ register further jobs unconditionally. Local declarations inside callbacks,
 direct eval, dynamic registration and mixing the two modes are unsupported. A throw
 aborts dispatch. These rules describe this explicit queue. Native timers,
 I/O fairness and arbitrary host schedulers are outside the model.
+
+#### Proving Promise settlement
+
+[Progress examples](../crates/tsrs_proof/tests/fixtures/progress.ts) combine
+`@collections`, `@schedule q` and `@total` on a synchronous function
+returning `q.result()`, a native `Promise<boolean>`. In a callback,
+`q.resolveWhen(condition, value)` fulfills with a Boolean and
+`q.rejectWhen(condition)` rejects with `null`. The first enabled settlement
+wins. Arguments must be pure Boolean expressions. Use `@ensures` for the
+fulfilled result and `@signals` for rejection. Synchronous failure before
+returning the promise violates the proof.
+
+* With `post`, `microtask` and `drain()`, the checker rules out a pending
+  result on every legal permutation of the finite job set.
+* With `on` and `untilSettled()`, put `@decreases` and any necessary
+  `@invariant` clauses immediately before dispatch. From an arbitrary
+  pending state satisfying the invariant, each handler must either settle
+  the promise or preserve the invariant and strictly decrease a common
+  nonnegative integer measure. Even repeatedly selecting just one source
+  must make progress. For concrete execution, the host follows the
+  `events` prefix then repeats the first registered source.
+
+The host must keep dispatching while pending. It can select any registered
+source at every step. A host that stops delivering events can leave a
+promise pending forever. This proof excludes arbitrary native event loops,
+uncontrolled thenable adoption and asynchronous callbacks. Only run
+`untilSettled()` on a verified or otherwise terminating scenario, since an
+unproductive handler can block the calling thread.
 
 ### Runtime checks for native protocols
 

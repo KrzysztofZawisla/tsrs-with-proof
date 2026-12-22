@@ -110,3 +110,21 @@ export interface ScheduleScenario<R> {
 /** Each interleaving calls create with fresh queues. Posted jobs run synchronously. */
 export function schedules<R>(create: (post: Post) => ScheduleScenario<R>):
     AsyncGenerator<{ order: string[]; result: Awaited<R> }, void, unknown>;
+
+declare const replayBrand: unique symbol;
+export interface ReplayHandle {
+    readonly [replayBrand]: "handle";
+    readonly index: number;
+    readonly threw: boolean;
+}
+export interface ReplayCheckpoint { readonly [replayBrand]: "checkpoint" }
+type Input = ReplayHandle | string | symbol | bigint | number | boolean | undefined | null;
+export function replaySession<T extends object>(create: () => T): {
+    readonly root: ReplayHandle;
+    get(target: ReplayHandle, key: Input): ReplayHandle;
+    set(target: ReplayHandle, key: Input, value: Input): ReplayHandle;
+    call(fn: ReplayHandle, receiver: Input, ...args: Input[]): ReplayHandle;
+    construct(fn: ReplayHandle, ...args: Input[]): ReplayHandle;
+    snapshot(): ReplayCheckpoint;
+    restore(mark: ReplayCheckpoint): [T, ...unknown[]];
+};

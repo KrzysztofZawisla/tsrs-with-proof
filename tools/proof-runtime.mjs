@@ -449,3 +449,84 @@ export async function* schedules(create) {
         yield { order, result: await finish() };
     }
 }
+
+// Deterministic reconstruction by executing the original allocation and
+// operation history. No inspection of proxies, brands or lexical cells.
+export function replaySession(create) {
+    const log = [];
+    const snapshots = new WeakMap();
+    const slots = new WeakMap();
+    const observed = new WeakSet();
+    const live = [];
+    const reference = v => typeof v === "function" || (v !== null && typeof v === "object");
+    function token(index, threw) {
+        const handle = Object.freeze({ index, threw });
+        slots.set(handle, index);
+        return handle;
+    }
+    function append(values, invoke, aliases) {
+        let value, threw = false;
+        try { value = invoke(); }
+        catch (reason) { threw = true; value = reason; }
+        if (types.isPromise(value)) throw new TypeError("Replay requires synchronous operations");
+        const index = values.length;
+        if (aliases) {
+            const expected = live[index];
+            if (threw !== (log[index - 1]?.threw ?? false)) throw new Error("Replay completion changed");
+            if (reference(expected)) {
+                if (!reference(value) || typeof value !== typeof expected || observed.has(value) ||
+                    (aliases.forward.has(expected) && aliases.forward.get(expected) !== value) ||
+                    (aliases.reverse.has(value) && aliases.reverse.get(value) !== expected)) {
+                    throw new Error("Replay identity changed");
+                }
+                aliases.forward.set(expected, value);
+                aliases.reverse.set(value, expected);
+            } else if (!Object.is(value, expected)) {
+                throw new Error("Replay primitive changed");
+            }
+        } else if (reference(value)) observed.add(value);
+        values.push(value);
+        return threw;
+    }
+    if (append(live, create) || !reference(live[0])) throw new TypeError("Expected a fresh root");
+    let active = false;
+    function record(op, args) {
+        if (active) throw new Error("Reentrant recording");
+        for (const arg of args) {
+            if (reference(arg) && !slots.has(arg)) throw new TypeError("Use a handle from this session");
+        }
+        const run = values => op(...args.map(arg => slots.has(arg) ? values[slots.get(arg)] : arg));
+        active = true;
+        const threw = append(live, () => run(live));
+        active = false;
+        log.push({ run, threw });
+        return token(log.length, threw);
+    }
+    return Object.freeze({
+        root: token(0, false),
+        get: (target, key) => record(Reflect.get, [target, key]),
+        set: (target, key, value) => record(Reflect.set, [target, key, value]),
+        call: (fn, receiver, ...args) => record((f, self, ...xs) => Reflect.apply(f, self, xs), [fn, receiver, ...args]),
+        construct: (fn, ...args) => record((f, ...xs) => Reflect.construct(f, xs), [fn, ...args]),
+        snapshot() {
+            if (active) throw new Error("Incomplete recording");
+            const mark = Object.freeze({});
+            snapshots.set(mark, log.length);
+            return mark;
+        },
+        restore(mark) {
+            if (active || !snapshots.has(mark)) throw new TypeError("Expected a checkpoint from this session");
+            const values = [];
+            const aliases = { forward: new Map(), reverse: new Map() };
+            active = true;
+            try {
+                append(values, create, aliases);
+                for (let i = 0; i < snapshots.get(mark); i++) {
+                    append(values, () => log[i].run(values), aliases);
+                }
+                for (const value of values) if (reference(value)) observed.add(value);
+                return values;
+            } finally { active = false; }
+        },
+    });
+}

@@ -5,7 +5,14 @@ export function taskQueue({ order = [], events = [] } = {}) {
     const stream = [...events];
     const queues = new Map(), handlers = new Map(), microtasks = [];
     let draining = false;
+    let outcome, settled = false;
+    function completion() {
+        return outcome ??= Promise.withResolvers();
+    }
     return Object.freeze({
+        resolveWhen(condition, value) { if (condition) { completion().resolve(value); settled = true; } },
+        rejectWhen(condition) { if (condition) { completion().reject(null); settled = true; } },
+        result() { return completion().promise; },
         post(source, callback) {
             if (!queues.has(source)) queues.set(source, []);
             queues.get(source).push(callback);
@@ -31,6 +38,21 @@ export function taskQueue({ order = [], events = [] } = {}) {
                     if (!pending) throw new Error("Source is not ready");
                     const job = pending.shift();
                     if (pending.length === 0) queues.delete(source);
+                    job();
+                }
+            } finally {
+                draining = false;
+            }
+        },
+        untilSettled() {
+            if (draining) throw new Error("Cannot reenter dispatch");
+            draining = true;
+            try {
+                let step = 0;
+                while (!settled) {
+                    const source = stream[step++] ?? handlers.keys().next().value;
+                    const job = handlers.get(source);
+                    if (!job) throw new Error("Unknown event source");
                     job();
                 }
             } finally {

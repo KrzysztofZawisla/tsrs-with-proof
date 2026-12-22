@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { heapSession, schedules } from "./proof-runtime.mjs";
+import { heapSession, replaySession, schedules } from "./proof-runtime.mjs";
 
 test("identity, cycles, descriptors, key order and detached objects", async () => {
     const session = heapSession();
@@ -278,4 +278,55 @@ test("private brand survives a detached prototype and a cycle through a trap clo
     assert.equal(frame.p.any, frame.p);
     assert.equal(frame.calls, 1);
     assert.equal(env.calls, 0);
+});
+
+test("replay reconstructs native hidden state and preserves aliases without adapters", () => {
+    const s = replaySession(() => {
+        let calls = 0;
+        class Box {
+            #link;
+            link(x) { this.#link = x; return this; }
+            read() { return this.#link; }
+        }
+        const box = new Box();
+        const pair = Proxy.revocable(box, { get(t, key) { calls++; return t[key]; } });
+        return { box, pair, count: () => calls };
+    });
+    const box = s.get(s.root, "box");
+    const pair = s.get(s.root, "pair");
+    const p = s.get(pair, "proxy");
+    const alias = s.call(s.get(p, "link"), box, p);
+    const before = s.snapshot();
+    s.call(s.get(pair, "revoke"), pair);
+    const failure = s.get(p, "read");
+    assert.equal(failure.threw, true);
+    const after = s.snapshot();
+    const a = s.restore(before), b = s.restore(after);
+    assert.equal(a[0].box, a[alias.index]);
+    assert.notEqual(a[0].box, b[0].box);
+    assert.equal(a[0].box.read(), a[p.index]);
+    assert.equal(a[0].count(), 1);
+    assert.equal(a[p.index].read, a[0].box.read);
+    assert.equal(a[0].count(), 2);
+    assert.equal(b[0].count(), 1);
+    assert(b[failure.index] instanceof TypeError);
+    assert.throws(() => b[p.index].read, TypeError);
+    assert.throws(() => s.set(box, "x", {}), TypeError);
+    assert.throws(() => s.restore({}), TypeError);
+});
+
+test("replay detects diverging identities and primitive completions", () => {
+    let count = 0;
+    const s = replaySession(() => ({ n: count++ }));
+    s.get(s.root, "n");
+    assert.throws(() => s.restore(s.snapshot()), /primitive/);
+    let same = true;
+    const t = replaySession(() => {
+        const a = {};
+        return { a, b: same ? a : {} };
+    });
+    t.get(t.root, "a");
+    t.get(t.root, "b");
+    same = false;
+    assert.throws(() => t.restore(t.snapshot()), /identity/);
 });

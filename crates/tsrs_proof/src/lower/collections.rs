@@ -5,6 +5,7 @@ mod completion;
 mod external;
 mod frame;
 mod generated;
+mod infer;
 mod objects;
 mod proxy;
 mod schedule;
@@ -198,6 +199,8 @@ struct Iteration {
 }
 pub(super) type Sources = BTreeMap<String, (P<SourceFile>, P<Node>)>;
 struct Builder {
+    infer_heap: bool,
+    total_queue: Option<String>,
     async_root: bool,
     frame: frame::Frame,
     // Candidates are hints only. Calling through a symbolic field always
@@ -1258,7 +1261,21 @@ impl Builder {
         let test = self.cond(&st, w.expression())?;
         let mut entered = st.clone();
         entered.path = self.define("Bool", &format!("(and {} {test})", st.path));
+        let rank = if self.infer_heap
+            && let Some(base) = infer::pop_target(w.statement())
+        {
+            let text = format!("{base}.length");
+            let before = self.measure(&entered, &text)?;
+            let _ = writeln!(self.script, ";@inferred loop @decreases {text}");
+            Some((text, before))
+        } else {
+            None
+        };
         for mut tail in self.statement(entered, w.statement())? {
+            if let Some((text, before)) = &rank {
+                let after = self.measure(&tail, text)?;
+                self.check(&tail, &format!("(< {after} {before})"));
+            }
             self.invariants(&mut tail, inv, false)?;
         }
         st.path = self.define("Bool", &format!("(and {} (not {test}))", st.path));
@@ -1697,7 +1714,8 @@ impl Builder {
                     && f.name().is_some_and(|id| ident(id).as_ref() == Ok(&name))
             })
             .ok_or("expected a same-file collection function")?;
-        let anns = annotations_for_node(self.file, node);
+        let mut anns = annotations_for_node(self.file, node);
+        infer::expand(node, &mut anns)?;
         if !anns.iter().any(|a| a.kind == AnnotationKind::Collections) {
             return Err("callee must use @collections".into());
         }
@@ -2087,6 +2105,16 @@ impl Builder {
             self.check(&st, &goal);
             self.spec = false;
         }
+        if self.infer_heap
+            && inv.is_empty()
+            && n.kind() == Kind::WhileStatement
+            && self.exits.is_empty()
+        {
+            for text in infer::invariants(*self.scope.last().ok_or("missing loop scope")?, n) {
+                inv.push(formula(&text)?);
+                let _ = writeln!(self.script, ";@inferred @invariant {text}");
+            }
+        }
         if let Some(call) = for_each {
             return self.traverse(st, call, &inv);
         }
@@ -2381,12 +2409,19 @@ pub(super) fn lower(
     let mut queries = Vec::new();
     while let Some(current) = pending.pop() {
         let name = ident(current.name().ok_or("missing function name")?)?;
-        if !checked.insert(name) {
+        if !checked.insert(name.clone()) {
             continue;
         }
         let annotations =
             if current == node { anns.to_vec() } else { annotations_for_node(file, current) };
-        queries.push(obligations(current, file, &annotations, &mut pending, imports)?);
+        let mut expanded = annotations.clone();
+        infer::expand(current, &mut expanded)?;
+        let mut script = obligations(current, file, &expanded, &mut pending, imports)?;
+        for a in &expanded[annotations.len()..] {
+            let tag = if a.kind == AnnotationKind::Ensures { "ensures" } else { "decreases" };
+            let _ = writeln!(script, ";@inferred {name} @{tag} {}", a.text);
+        }
+        queries.push(script);
     }
     Ok(queries)
 }
@@ -2403,6 +2438,12 @@ fn obligations(
     let f = node.as_function_declaration();
     let schedule = schedule::parameter(node, anns)?;
     let mut b = Builder {
+        infer_heap: anns.iter().any(|a| a.kind == AnnotationKind::Collections && a.text == "infer"),
+        total_queue: if anns.iter().any(|a| a.kind == AnnotationKind::Total) {
+            Some(schedule.ok_or("@total collections require @schedule")?.to_owned())
+        } else {
+            None
+        },
         async_root: is_async_function(node),
         frame: frame::Frame::default(),
         field_candidates: BTreeMap::new(),

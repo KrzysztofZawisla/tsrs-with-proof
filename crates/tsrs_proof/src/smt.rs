@@ -969,7 +969,13 @@ pub fn verify(function: &Function) -> FunctionReport {
                 if queries.is_empty() {
                     return Err("empty collection proof".to_owned());
                 }
-                queries.iter().try_for_each(|q| solve(q, &mut warnings))
+                queries.iter().try_for_each(|q| solve(q, &mut warnings))?;
+                for q in queries {
+                    for fact in q.lines().filter_map(|s| s.strip_prefix(";@inferred ")) {
+                        warnings.push(format!("inferred and checked {fact}"));
+                    }
+                }
+                Ok(())
             })
             .err()
     } else {

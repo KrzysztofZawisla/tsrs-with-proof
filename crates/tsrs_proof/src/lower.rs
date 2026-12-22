@@ -1685,6 +1685,7 @@ fn header_impl(
                     arithmetic = crate::ir::Arithmetic::Collections;
                     verified = true;
                 }
+                AnnotationKind::Total => total = true,
                 AnnotationKind::Schedule
                 | AnnotationKind::Pure
                 | AnnotationKind::Reads

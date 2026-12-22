@@ -169,13 +169,22 @@ impl Builder {
         jobs.push(Job { parent, source, actions: Vec::new() });
         for &stmt in block.as_block().statements().nodes() {
             if let Some((nested, params)) = operation(stmt, queue)? {
-                if method == "on"
-                    || nested == "on"
-                    || !annotations_for_node(self.file, stmt).is_empty()
-                {
+                if nested == "on" || !annotations_for_node(self.file, stmt).is_empty() {
                     return Err("unsupported nested event registration".into());
                 }
-                self.register(jobs, Some(index), queue, &nested, &params)?;
+                if self.total_queue.is_some()
+                    && matches!(nested.as_str(), "resolveWhen" | "rejectWhen")
+                {
+                    if params.iter().any(|&v| unsupported(v) || mentions(v, queue)) {
+                        return Err("expected pure settlement arguments".into());
+                    }
+                    jobs[index].actions.push(stmt);
+                } else {
+                    if method == "on" {
+                        return Err("unsupported nested event registration".into());
+                    }
+                    self.register(jobs, Some(index), queue, &nested, &params)?;
+                }
             } else {
                 if unsupported(stmt) {
                     return Err("unsupported scheduled callback effect".into());
@@ -186,11 +195,77 @@ impl Builder {
         Ok(())
     }
 
+    fn settle_task(&mut self, st: &mut State, stmt: P<Node>) -> Result<bool> {
+        let Some(queue) = &self.total_queue else { return Ok(false) };
+        let Some((method, args)) = operation(stmt, queue)? else { return Ok(false) };
+        let (guard, value) = match (method.as_str(), args.as_slice()) {
+            ("resolveWhen", [condition, value]) => (*condition, Some(*value)),
+            ("rejectWhen", [condition]) => (*condition, None),
+            _ => return Err("unsupported settlement".into()),
+        };
+        // Both arguments are evaluated even if another task already won.
+        let enabled = self.cond(st, guard)?;
+        let outcome =
+            if let Some(v) = value { format!("(bit {})", self.cond(st, v)?) } else { "nil".into() };
+        let old = &st.lexical["@promise"].1;
+        let next =
+            self.define("V", &format!("(ite (and (= {old} undef) {enabled}) {outcome} {old})"));
+        st.lexical.insert("@promise".into(), Term(Ty::Js, next));
+        Ok(true)
+    }
+
+    fn complete_tasks(
+        &mut self,
+        paths: Vec<State>,
+        stmt: P<Node>,
+        queue: &str,
+    ) -> Result<Vec<State>> {
+        let expr = stmt.as_return_statement().expression().ok_or("expected queue.result()")?;
+        if expr.kind() != Kind::CallExpression {
+            return Err("expected queue.result()".into());
+        }
+        let call = expr.as_call_expression();
+        let target = call.expression();
+        if !call.arguments().nodes().is_empty()
+            || call.question_dot_token().is_some()
+            || target.kind() != Kind::PropertyAccessExpression
+        {
+            return Err("expected queue.result()".into());
+        }
+        let p = target.as_property_access_expression();
+        if p.question_dot_token().is_some()
+            || ident(p.expression())? != queue
+            || ident(p.name())? != "result"
+            || !annotations_for_node(self.file, stmt).is_empty()
+        {
+            return Err("expected queue.result() without annotations".into());
+        }
+        // A synchronous throw before result() never delivers a promise.
+        for (err, _) in std::mem::take(&mut self.errors) {
+            self.check(&err, "false");
+        }
+        for mut st in paths {
+            let outcome = st.lexical["@promise"].1.clone();
+            self.check(&st, &format!("(not (= {outcome} undef))"));
+            let mut err = st.clone();
+            err.path = self.define("Bool", &format!("(and {} (= {outcome} nil))", st.path));
+            self.errors.push((err, Term(Ty::Js, "nil".into())));
+            st.path = self.define("Bool", &format!("(and {} ((_ is bit) {outcome}))", st.path));
+            self.finish(st, Term(Ty::Js, outcome))?;
+        }
+        self.scope.pop();
+        Ok(Vec::new())
+    }
+
     fn steps(&mut self, mut paths: Vec<State>, actions: &[P<Node>]) -> Result<Vec<State>> {
         for &stmt in actions {
             let mut next = Vec::new();
-            for st in paths {
-                next.extend(self.statement(st, stmt)?);
+            for mut st in paths {
+                if self.settle_task(&mut st, stmt)? {
+                    next.push(st);
+                } else {
+                    next.extend(self.statement(st, stmt)?);
+                }
             }
             if next.len() > 128 {
                 return Err("too many task branches".into());
@@ -269,6 +344,38 @@ impl Builder {
         Ok(state)
     }
 
+    // Every choice from an arbitrary pending head must either settle or
+    // strictly decrease one common natural number. No fairness between
+    // sources is needed, even for an infinite stream of one source.
+    fn until_settled(
+        &mut self,
+        mut state: State,
+        jobs: &[Job],
+        inv: &[P<Node>],
+        body: P<Node>,
+        rank: &str,
+    ) -> Result<Vec<State>> {
+        self.invariants(&mut state, inv, false)?;
+        self.havoc(&mut state, body);
+        state.lexical.insert("@promise".into(), Term(Ty::Js, "undef".into()));
+        self.invariants(&mut state, inv, true)?;
+        let before = self.measure(&state, rank)?;
+        let mut completed = Vec::new();
+        for job in jobs {
+            for mut exit in self.steps(vec![state.clone()], &job.actions)? {
+                let pending = format!("(= {} undef)", exit.lexical["@promise"].1);
+                let mut next = exit.clone();
+                next.path = self.define("Bool", &format!("(and {} {pending})", exit.path));
+                self.invariants(&mut next, inv, false)?;
+                let after = self.measure(&next, rank)?;
+                self.check(&next, &format!("(< {after} {before})"));
+                exit.path = self.define("Bool", &format!("(and {} (not {pending}))", exit.path));
+                completed.push(exit);
+            }
+        }
+        Ok(completed)
+    }
+
     pub(super) fn scheduled(
         &mut self,
         state: State,
@@ -281,13 +388,23 @@ impl Builder {
             return Err("direct eval can escape the isolated task queue".into());
         }
         let _ = writeln!(self.script, ";@schedule direct");
+        let mut state = state;
+        if self.total_queue.is_some() {
+            state.lexical.insert("@promise".into(), Term(Ty::Js, "undef".into()));
+        }
         self.scope.push(body);
         let mut paths = vec![state];
         let mut jobs = Vec::new();
         let mut events = None;
         let mut consumed = false;
         for &stmt in body.as_block().statements().nodes() {
+            if self.total_queue.is_some() && consumed && stmt.kind() == Kind::ReturnStatement {
+                return self.complete_tasks(paths, stmt, queue);
+            }
             let Some((method, args)) = operation(stmt, queue)? else {
+                if self.total_queue.is_some() {
+                    return Err("@total expects queue operations and return queue.result()".into());
+                }
                 paths = self.steps(paths, &[stmt])?;
                 continue;
             };
@@ -295,7 +412,7 @@ impl Builder {
             if consumed {
                 return Err("only one scheduling phase per function".into());
             }
-            if !matches!(method.as_str(), "run" | "drain") {
+            if !matches!(method.as_str(), "run" | "drain" | "untilSettled") {
                 if !annotations.is_empty() {
                     return Err("unexpected annotation on task registration".into());
                 }
@@ -306,21 +423,34 @@ impl Builder {
                 self.register(&mut jobs, None, queue, &method, &args)?;
                 continue;
             }
-            let recurring = method == "run";
+            let progress = method == "untilSettled";
+            let recurring = method == "run" || progress;
+            if recurring && progress != self.total_queue.is_some() {
+                return Err("untilSettled requires @total, run requires a partial contract".into());
+            }
             if !args.is_empty() || events != Some(recurring) {
                 return Err("missing or incompatible queue registrations".into());
             }
             let mut inv = Vec::new();
+            let mut measure = None;
             for ann in annotations {
+                if progress && ann.kind == AnnotationKind::Decreases && measure.is_none() {
+                    measure = Some(ann.text);
+                    continue;
+                }
                 if ann.kind != AnnotationKind::Invariant || !recurring {
                     return Err("only @invariant before run() is supported".into());
                 }
                 inv.push(formula(&ann.text)?);
             }
-            if recurring && inv.is_empty() {
+            if progress && measure.is_none() {
+                return Err("untilSettled requires @decreases".into());
+            }
+            if recurring && !progress && inv.is_empty() {
                 return Err("arbitrary event streams require @invariant".into());
             }
             let ranks = if recurring { Vec::new() } else { self.order(&jobs)? };
+            let mut completed = Vec::new();
             for st in &mut paths {
                 if !st.shapes.is_empty() {
                     return Err(
@@ -334,13 +464,23 @@ impl Builder {
                         *value = Term(Ty::Binding, slot);
                     }
                 }
+                if let Some(rank) = &measure {
+                    completed.extend(self.until_settled(st.clone(), &jobs, &inv, body, rank)?);
+                    continue;
+                }
                 *st = if recurring {
                     self.events(st.clone(), &jobs, &inv, body)?
                 } else {
                     self.drain(st.clone(), &jobs, &ranks)?
                 };
             }
+            if progress {
+                paths = completed;
+            }
             consumed = true;
+        }
+        if self.total_queue.is_some() {
+            return Err("@total requires return queue.result()".into());
         }
         if !consumed {
             return Err("scheduled tasks require an explicit drain() or run()".into());
