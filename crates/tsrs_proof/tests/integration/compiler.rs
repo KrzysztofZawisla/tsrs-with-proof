@@ -790,7 +790,7 @@ fn namespace_reexports_through_barrel_verify_and_emit() {
     let files = [
         project_file(
             "lib.ts",
-            "// @verified\n// @ensures result == x + 1\nexport function inc(x: number): number { return x + 1; }\n// @verified\n// @ensures result == x + 2\nexport function split(x: number): number { return x + 2; }\n",
+            "// @verified\n// @ensures result == x + 1\nexport function inc(x: number): number { return x + 1; }\n// @verified\n// @ensures result == x + 2\nexport function split(x: number): number { return x + 2; }\n// @verified\n// @ensures result == x + 1\nexport async function ainc(x: number): Promise<number> { return x + 1; }\n",
         ),
         project_file(
             "barrel.ts",
@@ -798,7 +798,7 @@ fn namespace_reexports_through_barrel_verify_and_emit() {
         ),
         project_file(
             "entry.ts",
-            "import { math as m, alt } from \"./barrel\";\n// @verified\n// @ensures result == 2\nexport function main(): number { return m.inc(1) + alt.split(1) - 3; }\n",
+            "import { math as m, alt } from \"./barrel\";\n// @verified\n// @ensures result == 2\nexport function main(): number { return m.inc(1) + alt.split(1) - 3; }\n// @verified\n// @ensures result == 2\nexport async function amain(): Promise<number> { return await m.ainc(1); }\n",
         ),
     ];
     let outcome =
@@ -830,6 +830,22 @@ fn namespace_reexport_entry_exports_and_preconditions_are_checked() {
             .expect_err("entry namespace export should be rejected");
     assert!(error.contains("namespace object, not a function"), "{error}");
 
+    let unawaited = [
+        project_file(
+            "lib.ts",
+            "// @verified\n// @ensures result == x\nexport async function id(x: number): Promise<number> { return x; }\n",
+        ),
+        project_file("barrel.ts", "export * as math from \"./lib\";\n"),
+        project_file(
+            "entry.ts",
+            "import { math as m } from \"./barrel\";\nexport async function main(): Promise<number> { return m.id(1) as unknown as number; }\n",
+        ),
+    ];
+    let error =
+        verify_project(&unawaited, "entry.ts", Mode::Gradual, &ProofCompilerOptions::default())
+            .expect_err("unawaited namespace async call should be rejected");
+    assert!(error.contains("must be awaited"), "{error}");
+
     let failing = [
         project_file(
             "lib.ts",
@@ -845,4 +861,92 @@ fn namespace_reexport_entry_exports_and_preconditions_are_checked() {
         verify_project(&failing, "entry.ts", Mode::Gradual, &ProofCompilerOptions::default())
             .expect("namespace project should verify");
     assert!(report.has_failures(), "{}", tsrs_proof::verify::format_report(&report));
+}
+
+#[test]
+fn local_records_and_destructuring_verify_and_emit_publicly() {
+    let source = "// @verified\n// @requires x == 1\n// @ensures result == 3\nfunction f(x: number): number { const p = { a: x, b: 2 }; const { a, b } = p; return a + b; }\n// @verified\n// @ensures result == 4\nfunction g(): number { let p: { a: number; ok: boolean } = { a: 1, ok: true }; p = { a: 4, ok: false }; return p.a; }\n";
+    let report =
+        verify_source("records.ts", source, Mode::Gradual).expect("records should verify publicly");
+    assert!(!report.has_failures(), "{}", tsrs_proof::verify::format_report(&report));
+    let program = lower_source("records.ts", source).expect("records should lower");
+    let typescript = emit_ts(&program).expect("records should emit TypeScript");
+    let diagnostics =
+        check_source_with_options("records.ts", &typescript, &ProofCompilerOptions::default())
+            .expect("instrumented records check should run");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let javascript = emit_js("records.ts", &typescript).expect("records should emit JavaScript");
+    assert!(javascript.contains("function f"), "{javascript}");
+    assert!(javascript.contains("function g"), "{javascript}");
+}
+
+#[test]
+fn redesigned_aggregate_collections_and_arrays_verify_and_emit_publicly() {
+    let source = "// @verified\n// @requires i == 0 || i == 1\n// @ensures result == 5\nfunction dyn(i: number): number { let a = [10, 20]; a[i] = 5; return a[i]; }\n// @verified\n// @ensures result == 1\nfunction copies(): number { let a = [1, 2]; const copy = [...a]; a[0] = 9; return copy[0]; }\n// @verified\n// @ensures result == 26\nfunction pushPop(): number { let a = [1, 2]; let n = a.push(3); let last = a.pop()!; return a.length * 10 + last + n; }\n// @verified\n// @ensures result == 6\nfunction collections(): number { const m = new Map<string, number>([[\"a\", 1], [\"b\", 2]]); const s = new Set<number>([1, 2, 2]); return m.get(\"a\")! + m.size + s.size + (s.has(2) ? 1 : 0); }\n";
+    let report = verify_source("aggregates.ts", source, Mode::Gradual)
+        .expect("aggregate redesign should verify publicly");
+    assert!(!report.has_failures(), "{}", tsrs_proof::verify::format_report(&report));
+    let program = lower_source("aggregates.ts", source).expect("aggregate source should lower");
+    let typescript = emit_ts(&program).expect("aggregate source should emit TypeScript");
+    let diagnostics =
+        check_source_with_options("aggregates.ts", &typescript, &ProofCompilerOptions::default())
+            .expect("instrumented aggregate check should run");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let javascript =
+        emit_js("aggregates.ts", &typescript).expect("aggregate source should emit JavaScript");
+    assert!(javascript.contains("function dyn"), "{javascript}");
+    assert!(javascript.contains("function collections"), "{javascript}");
+}
+
+#[test]
+fn namespace_binding_is_shadowed_by_local_parameter() {
+    let files = [
+        project_file(
+            "lib.ts",
+            "// @verified\n// @ensures result == 1\nexport function indexOf(x: string): number { return 1; }\n",
+        ),
+        project_file(
+            "entry.ts",
+            "import * as ns from \"./lib\";\n// @verified\n// @ensures result == 0\nfunction f(): number { let ns: string = \"abc\"; return ns.indexOf(\"a\"); }\n",
+        ),
+    ];
+    let report =
+        verify_project(&files, "entry.ts", Mode::Gradual, &ProofCompilerOptions::default())
+            .expect("shadowed namespace binding should verify");
+    assert!(!report.has_failures(), "{}", tsrs_proof::verify::format_report(&report));
+}
+
+#[test]
+fn tuple_types_and_mixed_destructuring_verify_and_emit_publicly() {
+    let source = "// @verified\n// @requires x == 2\n// @ensures result == 3\nfunction tuple(x: number): number { const t: [number, boolean] = [x, x > 0]; return t[1] ? t[0] + 1 : 0; }\n// @verified\n// @ensures result == 1\nfunction mixed(): number { const [a, b] = [1, true]; return b ? a : 0; }\n";
+    let report = verify_source("tuples.ts", source, Mode::Gradual)
+        .expect("tuple source should verify publicly");
+    assert!(!report.has_failures(), "{}", tsrs_proof::verify::format_report(&report));
+    let program = lower_source("tuples.ts", source).expect("tuple source should lower");
+    let typescript = emit_ts(&program).expect("tuple source should emit TypeScript");
+    let diagnostics =
+        check_source_with_options("tuples.ts", &typescript, &ProofCompilerOptions::default())
+            .expect("instrumented tuple check should run");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let javascript =
+        emit_js("tuples.ts", &typescript).expect("tuple source should emit JavaScript");
+    assert!(javascript.contains("function tuple"), "{javascript}");
+    assert!(javascript.contains("function mixed"), "{javascript}");
+}
+
+#[test]
+fn restricted_for_in_verifies_and_emits_publicly() {
+    let source = "// @verified\n// @ensures result == 12\nfunction keys(): number { const p = { b: 1, a: 2 }; let out = 0; for (const k in p) { out = out * 10 + (k == \"b\" ? 1 : 2); } return out; }\n";
+    let report = verify_source("forin.ts", source, Mode::Gradual)
+        .expect("for-in source should verify publicly");
+    assert!(!report.has_failures(), "{}", tsrs_proof::verify::format_report(&report));
+    let program = lower_source("forin.ts", source).expect("for-in source should lower");
+    let typescript = emit_ts(&program).expect("for-in source should emit TypeScript");
+    let diagnostics =
+        check_source_with_options("forin.ts", &typescript, &ProofCompilerOptions::default())
+            .expect("instrumented for-in check should run");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let javascript =
+        emit_js("forin.ts", &typescript).expect("for-in source should emit JavaScript");
+    assert!(javascript.contains("function keys"), "{javascript}");
 }

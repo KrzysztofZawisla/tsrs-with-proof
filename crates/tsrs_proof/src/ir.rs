@@ -26,6 +26,7 @@ pub enum Type {
     StringArray,
     BooleanArray,
     String,
+    Record,
 }
 
 impl Type {
@@ -59,6 +60,7 @@ pub enum NumExpr {
     Neg(Box<NumExpr>),
     Call { name: String, args: Vec<Expr>, span: SourceSpan },
     Index { name: StaticOperand<String>, index: StaticOperand<usize> },
+    DynamicIndex { name: StaticOperand<String>, index: Box<NumExpr>, span: SourceSpan },
     Length { name: StaticOperand<String> },
     StringLength(Box<StringExpr>),
     StringMethod { object: Box<StringExpr>, method: String, args: Vec<Expr> },
@@ -120,6 +122,11 @@ impl NumExpr {
                 span: *span,
             },
             NumExpr::Index { name, index } => NumExpr::Index { name: name.clone(), index: *index },
+            NumExpr::DynamicIndex { name, index, span } => NumExpr::DynamicIndex {
+                name: name.clone(),
+                index: Box::new(index.subst(values)),
+                span: *span,
+            },
             NumExpr::Length { name } => NumExpr::Length { name: name.clone() },
             NumExpr::StringLength(expression) => NumExpr::StringLength(expression.clone()),
             NumExpr::StringMethod { object, method, args } => NumExpr::StringMethod {
@@ -184,7 +191,7 @@ impl NumExpr {
                 value.neg().ok_or_else(|| "arithmetic overflow".to_owned())
             }
             NumExpr::Call { .. } => Err("calls are not allowed in contracts".to_owned()),
-            NumExpr::Index { .. } | NumExpr::Length { .. } => {
+            NumExpr::Index { .. } | NumExpr::DynamicIndex { .. } | NumExpr::Length { .. } => {
                 Err("array expression must be resolved before linear arithmetic".to_owned())
             }
             NumExpr::StringLength(_) => {
@@ -239,6 +246,7 @@ pub enum BoolExpr {
     StringMethod { object: Box<StringExpr>, method: String, args: Vec<Expr> },
     Call { name: String, args: Vec<Expr>, span: SourceSpan },
     ArrayIndex { name: StaticOperand<String>, index: StaticOperand<usize> },
+    DynamicIndex { name: StaticOperand<String>, index: Box<NumExpr>, span: SourceSpan },
     Ite { cond: Box<BoolExpr>, then_value: Box<BoolExpr>, else_value: Box<BoolExpr> },
 }
 
@@ -329,6 +337,11 @@ impl BoolExpr {
             BoolExpr::ArrayIndex { name, index } => {
                 BoolExpr::ArrayIndex { name: name.clone(), index: *index }
             }
+            BoolExpr::DynamicIndex { name, index, span } => BoolExpr::DynamicIndex {
+                name: name.clone(),
+                index: Box::new(index.subst(nums)),
+                span: *span,
+            },
         }
     }
 
@@ -411,7 +424,7 @@ impl BoolExpr {
                     Formula::and(Formula::not(cond), else_value.to_formula()?),
                 ))
             }
-            BoolExpr::ArrayIndex { .. } => {
+            BoolExpr::ArrayIndex { .. } | BoolExpr::DynamicIndex { .. } => {
                 Err("boolean array element must be resolved before formula conversion".to_owned())
             }
         }
@@ -437,6 +450,8 @@ pub enum Expr {
     StringValue(Box<StringExpr>),
     DynamicError(Box<StringExpr>),
     Error(String),
+    Record(Vec<(String, Expr)>),
+    Field { name: String, field: String },
 }
 
 impl Expr {
@@ -487,6 +502,13 @@ impl Expr {
             Expr::StringValue(expression) => Expr::StringValue(expression.clone()),
             Expr::DynamicError(expression) => Expr::DynamicError(expression.clone()),
             Expr::Error(message) => Expr::Error(message.clone()),
+            Expr::Record(fields) => Expr::Record(
+                fields
+                    .iter()
+                    .map(|(field, value)| (field.clone(), value.subst(nums, bools)))
+                    .collect(),
+            ),
+            Expr::Field { name, field } => Expr::Field { name: name.clone(), field: field.clone() },
         }
     }
 }
@@ -507,6 +529,27 @@ pub enum Stmt {
         name: StaticOperand<String>,
         index: StaticOperand<usize>,
         value: Expr,
+    },
+    AssignDynamicIndex {
+        name: StaticOperand<String>,
+        index: Box<NumExpr>,
+        value: Expr,
+        span: SourceSpan,
+    },
+    ArrayCopy {
+        source: StaticOperand<String>,
+        destination: String,
+        ty: Type,
+    },
+    ArrayPush {
+        name: StaticOperand<String>,
+        value: Expr,
+        destination: Option<String>,
+    },
+    ArrayPop {
+        name: StaticOperand<String>,
+        destination: Option<String>,
+        ty: Type,
     },
     If {
         cond: BoolExpr,
@@ -588,6 +631,8 @@ pub struct Function {
     pub verified: bool,
     pub total: bool,
     pub never_panics: bool,
+    #[serde(default)]
+    pub no_throw: bool,
     pub line: u32,
     pub span: SourceSpan,
     #[serde(default)]

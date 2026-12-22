@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::{CoreError, CoreReport, verify_function_core};
 use crate::ir::{
-    BoolExpr, Expr, Function, NumExpr, Program, ScalarLiteral, SourceSpan, Stmt, StringExpr, Type,
+    BoolExpr, CmpOp, Expr, Function, NumExpr, Program, ScalarLiteral, SourceSpan, Stmt, StringExpr,
+    Type,
 };
 use crate::kernel::{Formula, Lin, Proof, Rat, prove_checked_term, validate_formula};
 
@@ -336,6 +337,7 @@ struct State {
     arrays: BTreeMap<String, Vec<NumExpr>>,
     bool_arrays: BTreeMap<String, Vec<BoolExpr>>,
     string_arrays: BTreeMap<String, Vec<StringExpr>>,
+    records: BTreeMap<String, BTreeMap<String, (Expr, Type)>>,
     strings: BTreeMap<String, String>,
     symbolic_strings: BTreeSet<String>,
     types: BTreeMap<String, Type>,
@@ -367,6 +369,11 @@ impl State {
         self.string_arrays.insert(name, value);
     }
 
+    fn insert_record(&mut self, name: String, fields: BTreeMap<String, (Expr, Type)>) {
+        self.types.insert(name.clone(), Type::Record);
+        self.records.insert(name, fields);
+    }
+
     fn insert_string(&mut self, name: String, value: String) {
         self.types.insert(name.clone(), Type::String);
         self.symbolic_strings.remove(&name);
@@ -389,6 +396,10 @@ impl State {
 
     fn string_array_of(&self, name: &str) -> Option<&Vec<StringExpr>> {
         self.string_arrays.get(name)
+    }
+
+    fn record_of(&self, name: &str) -> Option<&BTreeMap<String, (Expr, Type)>> {
+        self.records.get(name)
     }
 
     fn string_of(&self, name: &str) -> Option<&String> {
@@ -437,6 +448,7 @@ struct VcContext<'a> {
     check_panics: bool,
     total: bool,
     never_panics: bool,
+    no_throw: bool,
     old_nums: BTreeMap<String, NumExpr>,
     old_bools: BTreeMap<String, BoolExpr>,
     try_depth: usize,
@@ -457,6 +469,7 @@ impl<'a> VcContext<'a> {
             check_panics: function.total || function.never_panics,
             total: function.total,
             never_panics: function.never_panics,
+            no_throw: function.no_throw,
             old_nums: BTreeMap::new(),
             old_bools: BTreeMap::new(),
             try_depth: 0,
@@ -753,6 +766,20 @@ fn verify_function_inner(
                     errors: vec!["boolean array parameters are not supported".to_owned()],
                 };
             }
+            Type::Record => {
+                return FunctionReport {
+                    name: function.name.clone(),
+                    module_path: function.module_path.clone(),
+                    source_name: function.source_name.clone(),
+                    source_hash: function.source_hash.clone(),
+                    span: function.span,
+                    status: FunctionStatus::Unsupported,
+                    obligations: Vec::new(),
+                    axioms: Vec::new(),
+                    warnings: Vec::new(),
+                    errors: vec!["record parameters are not supported".to_owned()],
+                };
+            }
             Type::String => {
                 state.insert_symbolic_string(param.name.clone());
             }
@@ -861,6 +888,13 @@ fn verify_function_inner(
             && let Err(error) = add_ensures_obligations(path, &mut ctx)
         {
             ctx.errors.push(error);
+        }
+    }
+    if function.no_throw {
+        for path in &fallthrough {
+            if matches!(path.flow, Flow::Throw(_)) {
+                ctx.add_obligation("no-throw", path.cond.as_slice(), Formula::False, function.span);
+            }
         }
     }
     if prove
@@ -1387,7 +1421,8 @@ fn is_declared(function: &Function) -> bool {
             || !function.requires.is_empty()
             || !function.ensures.is_empty()
             || function.total
-            || function.never_panics)
+            || function.never_panics
+            || function.no_throw)
 }
 
 pub(crate) fn is_recursive(program: &Program, function: &Function) -> bool {
@@ -1581,9 +1616,10 @@ fn collect_contract_vars(
             collect_contract_num_vars(left, out)?;
             collect_contract_num_vars(right, out)
         }
-        BoolExpr::StringEq { .. } | BoolExpr::StringMethod { .. } | BoolExpr::Call { .. } => {
-            Err("unsupported expression in contract".to_owned())
-        }
+        BoolExpr::StringEq { .. }
+        | BoolExpr::StringMethod { .. }
+        | BoolExpr::Call { .. }
+        | BoolExpr::DynamicIndex { .. } => Err("unsupported expression in contract".to_owned()),
         BoolExpr::Ite { .. } => {
             Err("conditional expressions are not allowed in contracts".to_owned())
         }
@@ -1611,6 +1647,7 @@ fn collect_contract_num_vars(
         }
         NumExpr::Call { .. }
         | NumExpr::Index { .. }
+        | NumExpr::DynamicIndex { .. }
         | NumExpr::Length { .. }
         | NumExpr::StringLength(_)
         | NumExpr::StringMethod { .. }
@@ -1627,6 +1664,7 @@ fn program_has_function(program: &Program, name: &str) -> bool {
 fn bool_expr_has_user_call(expression: &BoolExpr, program: &Program) -> bool {
     match expression {
         BoolExpr::Await(value) | BoolExpr::Not(value) => bool_expr_has_user_call(value, program),
+        BoolExpr::DynamicIndex { index, .. } => num_expr_has_user_call(index, program),
         BoolExpr::True | BoolExpr::False | BoolExpr::Var(_) | BoolExpr::ArrayIndex { .. } => false,
         BoolExpr::And(left, right)
         | BoolExpr::Or(left, right)
@@ -1660,6 +1698,7 @@ fn bool_expr_has_user_call(expression: &BoolExpr, program: &Program) -> bool {
 fn num_expr_has_user_call(expression: &NumExpr, program: &Program) -> bool {
     match expression {
         NumExpr::Await(value) | NumExpr::Neg(value) => num_expr_has_user_call(value, program),
+        NumExpr::DynamicIndex { index, .. } => num_expr_has_user_call(index, program),
         NumExpr::Const(_) | NumExpr::Var(_) | NumExpr::Index { .. } | NumExpr::Length { .. } => {
             false
         }
@@ -1706,7 +1745,11 @@ fn string_expr_has_user_call(expression: &StringExpr, program: &Program) -> bool
 fn expr_has_user_call(expression: &Expr, program: &Program) -> bool {
     match expression {
         Expr::Await(value) => expr_has_user_call(value, program),
-        Expr::Var(_) | Expr::String(_) | Expr::Index { .. } | Expr::Error(_) => false,
+        Expr::Var(_)
+        | Expr::String(_)
+        | Expr::Index { .. }
+        | Expr::Error(_)
+        | Expr::Field { .. } => false,
         Expr::Num(value) => num_expr_has_user_call(value, program),
         Expr::Bool(value) => bool_expr_has_user_call(value, program),
         Expr::Call { name, args, .. } => {
@@ -1719,6 +1762,7 @@ fn expr_has_user_call(expression: &Expr, program: &Program) -> bool {
         Expr::BoolArray(elements) => {
             elements.iter().any(|element| expr_has_user_call(element, program))
         }
+        Expr::Record(fields) => fields.iter().any(|(_, value)| expr_has_user_call(value, program)),
         Expr::StringArray(elements) => {
             elements.iter().any(|element| string_expr_has_user_call(element, program))
         }
@@ -1764,6 +1808,9 @@ fn havoc_loop_state(
                 return Err(format!(
                     "boolean array variable {name} assigned in loop is not supported"
                 ));
+            }
+            Type::Record => {
+                return Err(format!("record variable {name} assigned in loop is not supported"));
             }
             Type::String => {
                 return Err(format!("string variable {name} assigned in loop is not supported"));
@@ -1909,6 +1956,9 @@ fn add_ensures_obligations(path: &Path, ctx: &mut VcContext<'_>) -> Result<(), S
                 Expr::Array(_) | Expr::BoolArray(_) => {
                     return Err("array return values are not supported".to_owned());
                 }
+                Expr::Record(_) | Expr::Field { .. } => {
+                    return Err("object return values are not supported".to_owned());
+                }
                 Expr::StringArray(_) | Expr::StringSplit { .. } => {
                     return Err("string array return values are not supported".to_owned());
                 }
@@ -2026,6 +2076,26 @@ fn process_stmt(
                     }
                     next_state.insert_bool_array(name.clone(), booleans);
                 }
+                Expr::Record(fields) => {
+                    let mut record = BTreeMap::new();
+                    for (field, value) in fields {
+                        let ty = match &value {
+                            Expr::Num(_) => Type::Number,
+                            Expr::Bool(_) => Type::Boolean,
+                            Expr::String(_) | Expr::Var(_) => Type::String,
+                            _ => {
+                                return Err(format!(
+                                    "record field {field} for {name} must be a scalar value"
+                                ));
+                            }
+                        };
+                        record.insert(field, (value, ty));
+                    }
+                    next_state.insert_record(name.clone(), record);
+                }
+                Expr::Field { .. } => {
+                    return Err(format!("unresolved field access in let binding {name}"));
+                }
                 Expr::StringArray(elements) => {
                     next_state.insert_string_array(name.clone(), elements);
                 }
@@ -2093,8 +2163,37 @@ fn process_stmt(
                     }
                     next_state.insert_array(name.clone(), numbers);
                 }
-                Expr::BoolArray(_) => {
-                    return Err(format!("boolean array assignment to {name} is not supported"));
+                Expr::BoolArray(elements) => {
+                    let mut booleans = Vec::with_capacity(elements.len());
+                    for element in elements {
+                        let Expr::Bool(boolean) = element else {
+                            return Err(format!(
+                                "boolean array elements assigned to {name} must be booleans"
+                            ));
+                        };
+                        booleans.push(boolean);
+                    }
+                    next_state.insert_bool_array(name.clone(), booleans);
+                }
+                Expr::Record(fields) => {
+                    let mut record = BTreeMap::new();
+                    for (field, value) in fields {
+                        let ty = match &value {
+                            Expr::Num(_) => Type::Number,
+                            Expr::Bool(_) => Type::Boolean,
+                            Expr::String(_) | Expr::Var(_) => Type::String,
+                            _ => {
+                                return Err(format!(
+                                    "record field {field} for {name} must be a scalar value"
+                                ));
+                            }
+                        };
+                        record.insert(field, (value, ty));
+                    }
+                    next_state.insert_record(name.clone(), record);
+                }
+                Expr::Field { .. } => {
+                    return Err(format!("unresolved field access in assignment to {name}"));
                 }
                 Expr::StringArray(elements) => {
                     next_state.insert_string_array(name.clone(), elements);
@@ -2218,6 +2317,337 @@ fn process_stmt(
                     }
                 }
                 _ => return Err(format!("assignment target {name} is not an array")),
+            }
+            out.push(Path {
+                state: next_state,
+                cond: path.cond,
+                flow: Flow::Normal,
+                return_value: None,
+                return_span: None,
+                thrown_value: None,
+            });
+        }
+        Stmt::AssignDynamicIndex { name, index, value, span } => {
+            let name = &name.value;
+            let state = path.state.clone();
+            let index_value = eval_num(index, &state, &mut path.cond, ctx)?;
+            let (value, ty) = eval_expr(value, &state, &mut path.cond, ctx)?;
+            let Some(existing) = path.state.type_of(name) else {
+                return Err(format!("assignment to unbound array {name}"));
+            };
+            let mut next_state = path.state.clone();
+            match existing {
+                Type::NumberArray => {
+                    if ty != Type::Number {
+                        return Err(format!(
+                            "array element assignment to {name} requires a number"
+                        ));
+                    }
+                    let Expr::Num(number) = value else {
+                        return Err(format!(
+                            "array element assignment to {name} requires a number"
+                        ));
+                    };
+                    let Some(array) = path.state.array_of(name) else {
+                        return Err(format!("unbound array variable {name}"));
+                    };
+                    if let NumExpr::Const(index) = &index_value {
+                        if *index < 0 || *index >= i128::try_from(array.len()).unwrap_or(i128::MAX)
+                        {
+                            return Err(format!(
+                                "array index {index} out of bounds for {name} (length {})",
+                                array.len()
+                            ));
+                        }
+                        if let Some(array) = next_state.arrays.get_mut(name) {
+                            array[*index as usize] = number;
+                        }
+                    } else {
+                        let index_lin = index_value.to_lin()?;
+                        ctx.add_obligation(
+                            "array-index-bounds",
+                            path.cond.as_slice(),
+                            dynamic_index_membership(&index_lin, array.len()),
+                            *span,
+                        );
+                        let mut updated = Vec::with_capacity(array.len());
+                        for (slot, old) in array.iter().enumerate() {
+                            updated.push(NumExpr::Ite {
+                                cond: Box::new(BoolExpr::compare(
+                                    CmpOp::Eq,
+                                    index_value.clone(),
+                                    NumExpr::Const(slot as i128),
+                                )),
+                                then_value: Box::new(number.clone()),
+                                else_value: Box::new(old.clone()),
+                            });
+                        }
+                        next_state.insert_array(name.clone(), updated);
+                    }
+                }
+                Type::BooleanArray => {
+                    if ty != Type::Boolean {
+                        return Err(format!(
+                            "boolean array element assignment to {name} requires a boolean"
+                        ));
+                    }
+                    let Expr::Bool(boolean) = value else {
+                        return Err(format!(
+                            "boolean array element assignment to {name} requires a boolean"
+                        ));
+                    };
+                    let Some(array) = path.state.bool_array_of(name) else {
+                        return Err(format!("unbound boolean array variable {name}"));
+                    };
+                    if let NumExpr::Const(index) = &index_value {
+                        if *index < 0 || *index >= i128::try_from(array.len()).unwrap_or(i128::MAX)
+                        {
+                            return Err(format!(
+                                "boolean array index {index} out of bounds for {name} (length {})",
+                                array.len()
+                            ));
+                        }
+                        if let Some(array) = next_state.bool_arrays.get_mut(name) {
+                            array[*index as usize] = boolean;
+                        }
+                    } else {
+                        let index_lin = index_value.to_lin()?;
+                        ctx.add_obligation(
+                            "array-index-bounds",
+                            path.cond.as_slice(),
+                            dynamic_index_membership(&index_lin, array.len()),
+                            *span,
+                        );
+                        let mut updated = Vec::with_capacity(array.len());
+                        for (slot, old) in array.iter().enumerate() {
+                            updated.push(BoolExpr::Ite {
+                                cond: Box::new(BoolExpr::compare(
+                                    CmpOp::Eq,
+                                    index_value.clone(),
+                                    NumExpr::Const(slot as i128),
+                                )),
+                                then_value: Box::new(boolean.clone()),
+                                else_value: Box::new(old.clone()),
+                            });
+                        }
+                        next_state.insert_bool_array(name.clone(), updated);
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "dynamic assignment to {name} is only supported for number[] and boolean[]"
+                    ));
+                }
+            }
+            out.push(Path {
+                state: next_state,
+                cond: path.cond,
+                flow: Flow::Normal,
+                return_value: None,
+                return_span: None,
+                thrown_value: None,
+            });
+        }
+        Stmt::ArrayCopy { source, destination, ty } => {
+            let source_name = &source.value;
+            if path.state.type_of(destination).is_some() {
+                return Err(format!("shadowing variable {destination} is not supported"));
+            }
+            if path.state.type_of(source_name) != Some(*ty) {
+                return Err(format!(
+                    "array copy source {source_name} does not match copy type {ty:?}"
+                ));
+            }
+            let mut next_state = path.state.clone();
+            match ty {
+                Type::NumberArray => {
+                    let values = path
+                        .state
+                        .array_of(source_name)
+                        .ok_or_else(|| format!("unbound array variable {source_name}"))?
+                        .clone();
+                    next_state.insert_array(destination.clone(), values);
+                }
+                Type::StringArray => {
+                    let values = path
+                        .state
+                        .string_array_of(source_name)
+                        .ok_or_else(|| format!("unbound string array variable {source_name}"))?
+                        .clone();
+                    next_state.insert_string_array(destination.clone(), values);
+                }
+                Type::BooleanArray => {
+                    let values = path
+                        .state
+                        .bool_array_of(source_name)
+                        .ok_or_else(|| format!("unbound boolean array variable {source_name}"))?
+                        .clone();
+                    next_state.insert_bool_array(destination.clone(), values);
+                }
+                _ => return Err("array copies are only supported for scalar arrays".to_owned()),
+            }
+            out.push(Path {
+                state: next_state,
+                cond: path.cond,
+                flow: Flow::Normal,
+                return_value: None,
+                return_span: None,
+                thrown_value: None,
+            });
+        }
+        Stmt::ArrayPush { name, value, destination } => {
+            let source = &name.value;
+            let state = path.state.clone();
+            let (value, ty) = eval_expr(value, &state, &mut path.cond, ctx)?;
+            let Some(existing) = path.state.type_of(source) else {
+                return Err(format!("array push target {source} is not an array"));
+            };
+            if let Some(destination) = destination
+                && path.state.type_of(destination).is_some()
+            {
+                return Err(format!("shadowing variable {destination} is not supported"));
+            }
+            let mut next_state = path.state.clone();
+            let new_length = match existing {
+                Type::NumberArray => {
+                    if ty != Type::Number {
+                        return Err(format!("array push to {source} requires a number"));
+                    }
+                    let Expr::Num(number) = value else {
+                        return Err(format!("array push to {source} requires a number"));
+                    };
+                    let mut array = path
+                        .state
+                        .array_of(source)
+                        .ok_or_else(|| format!("unbound array variable {source}"))?
+                        .clone();
+                    array.push(number);
+                    let length = array.len();
+                    next_state.insert_array(source.clone(), array);
+                    length
+                }
+                Type::BooleanArray => {
+                    if ty != Type::Boolean {
+                        return Err(format!("boolean array push to {source} requires a boolean"));
+                    }
+                    let Expr::Bool(boolean) = value else {
+                        return Err(format!("boolean array push to {source} requires a boolean"));
+                    };
+                    let mut array = path
+                        .state
+                        .bool_array_of(source)
+                        .ok_or_else(|| format!("unbound boolean array variable {source}"))?
+                        .clone();
+                    array.push(boolean);
+                    let length = array.len();
+                    next_state.insert_bool_array(source.clone(), array);
+                    length
+                }
+                Type::StringArray => {
+                    if ty != Type::String {
+                        return Err(format!("string array push to {source} requires a string"));
+                    }
+                    let Expr::String(string) = value else {
+                        return Err(format!(
+                            "string array push to {source} requires a concrete string"
+                        ));
+                    };
+                    let mut array = path
+                        .state
+                        .string_array_of(source)
+                        .ok_or_else(|| format!("unbound string array variable {source}"))?
+                        .clone();
+                    array.push(StringExpr::Const(string));
+                    let length = array.len();
+                    next_state.insert_string_array(source.clone(), array);
+                    length
+                }
+                _ => return Err(format!("array push target {source} is not an array")),
+            };
+            if let Some(destination) = destination {
+                next_state.insert_num(
+                    destination.clone(),
+                    NumExpr::Const(i128::try_from(new_length).unwrap_or(i128::MAX)),
+                );
+            }
+            out.push(Path {
+                state: next_state,
+                cond: path.cond,
+                flow: Flow::Normal,
+                return_value: None,
+                return_span: None,
+                thrown_value: None,
+            });
+        }
+        Stmt::ArrayPop { name, destination, ty } => {
+            let source = &name.value;
+            if let Some(destination) = destination
+                && path.state.type_of(destination).is_some()
+            {
+                return Err(format!("shadowing variable {destination} is not supported"));
+            }
+            if path.state.type_of(source) != Some(*ty) {
+                return Err(format!("array pop target {source} does not match its array type"));
+            }
+            let mut next_state = path.state.clone();
+            match ty {
+                Type::NumberArray => {
+                    let mut array = path
+                        .state
+                        .array_of(source)
+                        .ok_or_else(|| format!("unbound array variable {source}"))?
+                        .clone();
+                    let Some(popped) = array.pop() else {
+                        return Err(format!("array pop on empty array {source}"));
+                    };
+                    let popped = resolve_stored_num(&popped, &path.state, &mut path.cond, ctx)?;
+                    next_state.insert_array(source.clone(), array);
+                    if let Some(destination) = destination {
+                        next_state.insert_num(destination.clone(), popped);
+                    }
+                }
+                Type::BooleanArray => {
+                    let mut array = path
+                        .state
+                        .bool_array_of(source)
+                        .ok_or_else(|| format!("unbound boolean array variable {source}"))?
+                        .clone();
+                    let Some(popped) = array.pop() else {
+                        return Err(format!("boolean array pop on empty array {source}"));
+                    };
+                    let popped = resolve_stored_bool(&popped, &path.state, &mut path.cond, ctx)?;
+                    next_state.insert_bool_array(source.clone(), array);
+                    if let Some(destination) = destination {
+                        next_state.insert_bool(destination.clone(), popped);
+                    }
+                }
+                Type::StringArray => {
+                    let mut array = path
+                        .state
+                        .string_array_of(source)
+                        .ok_or_else(|| format!("unbound string array variable {source}"))?
+                        .clone();
+                    let Some(popped) = array.pop() else {
+                        return Err(format!("string array pop on empty array {source}"));
+                    };
+                    next_state.insert_string_array(source.clone(), array);
+                    if let Some(destination) = destination {
+                        match popped {
+                            StringExpr::Const(string) => {
+                                next_state.insert_string(destination.clone(), string);
+                            }
+                            StringExpr::Var(_) => {
+                                next_state.insert_symbolic_string(destination.clone());
+                            }
+                            _ => {
+                                return Err(
+                                    "string array pop returned an unresolved string".to_owned()
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => return Err(format!("array pop target {source} is not an array")),
             }
             out.push(Path {
                 state: next_state,
@@ -2591,6 +3021,9 @@ fn process_stmt(
                     Expr::Array(_) | Expr::BoolArray(_) => {
                         return Err("array return values are not supported".to_owned());
                     }
+                    Expr::Record(_) | Expr::Field { .. } => {
+                        return Err("object return values are not supported".to_owned());
+                    }
                     Expr::StringArray(_) | Expr::StringSplit { .. } => {
                         return Err("string array return values are not supported".to_owned());
                     }
@@ -2668,6 +3101,7 @@ fn process_stmt(
                                     | Type::NumberArray
                                     | Type::StringArray
                                     | Type::BooleanArray
+                                    | Type::Record
                                     | Type::String => {}
                                 }
                             }
@@ -2755,7 +3189,9 @@ fn restore_scope(paths: Vec<Path>, outer_names: &BTreeSet<String>) -> Vec<Path> 
             path.state.nums.retain(|name, _| outer_names.contains(name));
             path.state.bools.retain(|name, _| outer_names.contains(name));
             path.state.arrays.retain(|name, _| outer_names.contains(name));
+            path.state.bool_arrays.retain(|name, _| outer_names.contains(name));
             path.state.string_arrays.retain(|name, _| outer_names.contains(name));
+            path.state.records.retain(|name, _| outer_names.contains(name));
             path.state.strings.retain(|name, _| outer_names.contains(name));
             path.state.symbolic_strings.retain(|name| outer_names.contains(name));
             path.state.types.retain(|name, _| outer_names.contains(name));
@@ -2804,6 +3240,7 @@ fn eval_expr_inner(
                 Type::NumberArray => Err(format!("array variable {name} used as a value")),
                 Type::StringArray => Err(format!("string array variable {name} used as a value")),
                 Type::BooleanArray => Err(format!("boolean array variable {name} used as a value")),
+                Type::Record => Err(format!("record variable {name} used as a value")),
                 Type::String if state.symbolic_strings.contains(name) => {
                     Ok((Expr::Var(name.clone()), Type::String))
                 }
@@ -2927,7 +3364,9 @@ fn eval_expr_inner(
                             array.len()
                         ));
                     }
-                    Ok((Expr::Num(array[*index].clone()), Type::Number))
+                    let element = array[*index].clone();
+                    let number = resolve_stored_num(&element, state, cond, ctx)?;
+                    Ok((Expr::Num(number), Type::Number))
                 }
                 Type::String => {
                     let string = concrete_string_of(state, name)?;
@@ -2960,6 +3399,31 @@ fn eval_expr_inner(
             Ok((Expr::Error(message), Type::Void))
         }
         Expr::Error(message) => Ok((Expr::Error(message.clone()), Type::Void)),
+        Expr::Record(fields) => {
+            let mut evaluated = Vec::with_capacity(fields.len());
+            for (field, value) in fields {
+                let (value, ty) = eval_expr(value, state, cond, ctx)?;
+                if !matches!(ty, Type::Number | Type::Boolean | Type::String)
+                    || !matches!(
+                        value,
+                        Expr::Num(_) | Expr::Bool(_) | Expr::String(_) | Expr::Var(_)
+                    )
+                {
+                    return Err(format!("record field {field} must be a scalar value"));
+                }
+                evaluated.push((field.clone(), value));
+            }
+            Ok((Expr::Record(evaluated), Type::Record))
+        }
+        Expr::Field { name, field } => {
+            let Some(record) = state.record_of(name) else {
+                return Err(format!("unbound record variable {name}"));
+            };
+            let Some((value, ty)) = record.get(field) else {
+                return Err(format!("record {name} has no field {field}"));
+            };
+            Ok((value.clone(), *ty))
+        }
     }
 }
 
@@ -2970,6 +3434,45 @@ fn eval_num(
     ctx: &mut VcContext<'_>,
 ) -> Result<NumExpr, String> {
     eval_num_inner(expression, false, state, cond, ctx)
+}
+
+fn dynamic_index_membership(index: &Lin, length: usize) -> Formula {
+    let mut options = (0..length)
+        .map(|slot| Formula::eq(index.clone(), Lin::constant(Rat::from_i128(slot as i128))));
+    match options.next() {
+        None => Formula::False,
+        Some(first) => options.fold(first, Formula::or),
+    }
+}
+
+fn resolve_stored_num(
+    expression: &NumExpr,
+    state: &State,
+    cond: &mut Vec<Formula>,
+    ctx: &mut VcContext<'_>,
+) -> Result<NumExpr, String> {
+    if matches!(expression, NumExpr::Ite { .. }) {
+        eval_num(expression, state, cond, ctx)
+    } else {
+        Ok(expression.clone())
+    }
+}
+
+fn resolve_stored_bool(
+    expression: &BoolExpr,
+    state: &State,
+    cond: &mut Vec<Formula>,
+    ctx: &mut VcContext<'_>,
+) -> Result<BoolExpr, String> {
+    if matches!(expression, BoolExpr::Ite { .. }) {
+        let mut scratch = cond.clone();
+        let value = eval_bool(expression, state, &mut scratch, ctx)?;
+        let extra = scratch.iter().skip(cond.len()).cloned().collect::<Vec<_>>();
+        cond.extend(extra);
+        Ok(value)
+    } else {
+        Ok(expression.clone())
+    }
 }
 
 fn eval_num_inner(
@@ -3103,7 +3606,40 @@ fn eval_num_inner(
                     array.len()
                 ));
             };
-            Ok(element.clone())
+            resolve_stored_num(element, state, cond, ctx)
+        }
+        NumExpr::DynamicIndex { name, index, span } => {
+            let name = &name.value;
+            let Some(array) = state.array_of(name) else {
+                return Err(format!("unbound array variable {name}"));
+            };
+            let index_value = eval_num(index, state, cond, ctx)?;
+            if let NumExpr::Const(value) = index_value {
+                if value < 0 || value >= i128::try_from(array.len()).unwrap_or(i128::MAX) {
+                    return Err(format!(
+                        "array index {value} out of bounds for {name} (length {})",
+                        array.len()
+                    ));
+                }
+                return resolve_stored_num(&array[value as usize], state, cond, ctx);
+            }
+            let index_lin = index_value.to_lin()?;
+            ctx.add_obligation(
+                "array-index-bounds",
+                cond.as_slice(),
+                dynamic_index_membership(&index_lin, array.len()),
+                *span,
+            );
+            let result = NumExpr::Var(ctx.fresh("index"));
+            let result_lin = result.to_lin()?;
+            for (slot, element) in array.iter().enumerate() {
+                let element = resolve_stored_num(element, state, cond, ctx)?;
+                let element_lin = element.to_lin()?;
+                let guard =
+                    Formula::eq(index_lin.clone(), Lin::constant(Rat::from_i128(slot as i128)));
+                cond.push(Formula::implies(guard, Formula::eq(result_lin.clone(), element_lin)));
+            }
+            Ok(result)
         }
         NumExpr::Length { name } => {
             let name = &name.value;
@@ -3222,7 +3758,7 @@ fn eval_bool_inner(
                     values.len()
                 ));
             };
-            Ok(value.clone())
+            resolve_stored_bool(value, state, cond, ctx)
         }
         BoolExpr::True => Ok(BoolExpr::True),
         BoolExpr::False => Ok(BoolExpr::False),
@@ -3325,6 +3861,42 @@ fn eval_bool_inner(
                 (Expr::Bool(boolean), Type::Boolean) => Ok(boolean),
                 _ => Err(format!("function {name} does not return a boolean")),
             }
+        }
+        BoolExpr::DynamicIndex { name, index, span } => {
+            let name = &name.value;
+            let Some(array) = state.bool_array_of(name) else {
+                return Err(format!("unbound boolean array variable {name}"));
+            };
+            let index_value = eval_num(index, state, cond, ctx)?;
+            if let NumExpr::Const(value) = index_value {
+                if value < 0 || value >= i128::try_from(array.len()).unwrap_or(i128::MAX) {
+                    return Err(format!(
+                        "boolean array index {value} out of bounds for {name} (length {})",
+                        array.len()
+                    ));
+                }
+                return resolve_stored_bool(&array[value as usize], state, cond, ctx);
+            }
+            let index_lin = index_value.to_lin()?;
+            ctx.add_obligation(
+                "array-index-bounds",
+                cond.as_slice(),
+                dynamic_index_membership(&index_lin, array.len()),
+                *span,
+            );
+            let result = BoolExpr::Var(ctx.fresh("index"));
+            let result_formula = result.to_formula()?;
+            for (slot, element) in array.iter().enumerate() {
+                let element = resolve_stored_bool(element, state, cond, ctx)?;
+                let element_formula = element.to_formula()?;
+                let guard =
+                    Formula::eq(index_lin.clone(), Lin::constant(Rat::from_i128(slot as i128)));
+                cond.push(Formula::implies(
+                    guard,
+                    Formula::iff(result_formula.clone(), element_formula),
+                ));
+            }
+            Ok(result)
         }
     }
 }
@@ -4074,6 +4646,9 @@ fn eval_call(
             Type::BooleanArray => {
                 return Err(format!("boolean array parameter in {name} is not supported"));
             }
+            Type::Record => {
+                return Err(format!("record parameter in {name} is not supported"));
+            }
             Type::String => {
                 if !matches!(value, Expr::String(_) | Expr::Var(_)) {
                     return Err(format!("expected a string argument for {name}"));
@@ -4098,6 +4673,14 @@ fn eval_call(
         }
         if !callee.never_panics && !callee.total {
             return Err(format!("never_panics function calls function {name} that may panic"));
+        }
+    }
+    if ctx.no_throw {
+        if callee_unverified {
+            return Err(format!("no_throw function calls unverified function {name}"));
+        }
+        if !callee.no_throw {
+            return Err(format!("no_throw function calls function {name} that may throw"));
         }
     }
     if callee_trusted {
@@ -4193,6 +4776,9 @@ fn eval_call(
         Type::BooleanArray => {
             return Err(format!("boolean array return type in {name} is not supported"));
         }
+        Type::Record => {
+            return Err(format!("record return type in {name} is not supported"));
+        }
     }
     for ensures in &callee.ensures {
         let formula = ensures.subst(&ens_nums, &ens_bools).to_formula()?;
@@ -4205,6 +4791,7 @@ fn eval_call(
         Type::NumberArray => Err(format!("array return type in {name} is not supported")),
         Type::StringArray => Err(format!("string array return type in {name} is not supported")),
         Type::BooleanArray => Err(format!("boolean array return type in {name} is not supported")),
+        Type::Record => Err(format!("record return type in {name} is not supported")),
         Type::String => Ok((Expr::Var(fresh), Type::String)),
     }
 }
@@ -4449,8 +5036,18 @@ fn assigned_vars(stmts: &[Stmt]) -> BTreeSet<String> {
             Stmt::Let { name, .. } | Stmt::Assign { name, .. } => {
                 names.insert(name.clone());
             }
-            Stmt::AssignIndex { name, .. } => {
+            Stmt::AssignIndex { name, .. } | Stmt::AssignDynamicIndex { name, .. } => {
                 names.insert(name.value.clone());
+            }
+            Stmt::ArrayCopy { destination, .. } => {
+                names.insert(destination.clone());
+            }
+            Stmt::ArrayPush { name, destination, .. }
+            | Stmt::ArrayPop { name, destination, .. } => {
+                names.insert(name.value.clone());
+                if let Some(destination) = destination {
+                    names.insert(destination.clone());
+                }
             }
             Stmt::If { then_branch, else_branch, .. } => {
                 names.extend(assigned_vars(then_branch));
@@ -4494,6 +5091,11 @@ pub(crate) fn collect_calls(stmts: &[Stmt]) -> BTreeSet<String> {
             | Stmt::AssignIndex { value, .. } => {
                 collect_calls_expr(value, &mut calls);
             }
+            Stmt::AssignDynamicIndex { index, value, .. } => {
+                collect_calls_num(index, &mut calls);
+                collect_calls_expr(value, &mut calls);
+            }
+            Stmt::ArrayPush { value, .. } => collect_calls_expr(value, &mut calls),
             Stmt::If { cond, then_branch, else_branch } => {
                 collect_calls_bool(cond, &mut calls);
                 calls.extend(collect_calls(then_branch));
@@ -4530,7 +5132,11 @@ pub(crate) fn collect_calls(stmts: &[Stmt]) -> BTreeSet<String> {
             Stmt::Assert(formula, _) | Stmt::Assume(formula, _) => {
                 collect_calls_bool(formula, &mut calls);
             }
-            Stmt::Break | Stmt::Continue | Stmt::Return(None, _) => {}
+            Stmt::ArrayCopy { .. }
+            | Stmt::ArrayPop { .. }
+            | Stmt::Break
+            | Stmt::Continue
+            | Stmt::Return(None, _) => {}
         }
     }
     calls
@@ -4550,6 +5156,11 @@ fn collect_calls_expr(expression: &Expr, calls: &mut BTreeSet<String>) {
         Expr::Array(elements) | Expr::BoolArray(elements) => {
             for element in elements {
                 collect_calls_expr(element, calls);
+            }
+        }
+        Expr::Record(fields) => {
+            for (_, value) in fields {
+                collect_calls_expr(value, calls);
             }
         }
         Expr::StringArray(elements) => {
@@ -4572,12 +5183,17 @@ fn collect_calls_expr(expression: &Expr, calls: &mut BTreeSet<String>) {
         Expr::DynamicError(expression) | Expr::StringValue(expression) => {
             collect_calls_string_expr(expression, calls);
         }
-        Expr::Var(_) | Expr::String(_) | Expr::Index { .. } | Expr::Error(_) => {}
+        Expr::Field { .. }
+        | Expr::Var(_)
+        | Expr::String(_)
+        | Expr::Index { .. }
+        | Expr::Error(_) => {}
     }
 }
 
 fn collect_calls_num(expression: &NumExpr, calls: &mut BTreeSet<String>) {
     match expression {
+        NumExpr::DynamicIndex { index, .. } => collect_calls_num(index, calls),
         NumExpr::Const(_) | NumExpr::Var(_) | NumExpr::Index { .. } | NumExpr::Length { .. } => {}
         NumExpr::StringLength(expression) => collect_calls_string_expr(expression, calls),
         NumExpr::StringMethod { object, args, .. } => {
@@ -4610,6 +5226,7 @@ fn collect_calls_num(expression: &NumExpr, calls: &mut BTreeSet<String>) {
 
 fn collect_calls_bool(expression: &BoolExpr, calls: &mut BTreeSet<String>) {
     match expression {
+        BoolExpr::DynamicIndex { index, .. } => collect_calls_num(index, calls),
         BoolExpr::True | BoolExpr::False | BoolExpr::Var(_) | BoolExpr::ArrayIndex { .. } => {}
         BoolExpr::StringEq { left, right } => {
             collect_calls_string_expr(left, calls);

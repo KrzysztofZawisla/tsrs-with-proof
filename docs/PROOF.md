@@ -176,6 +176,7 @@ function abs(x: number): number {
 | `@verified` | function | verify the function even without contracts |
 | `@total` | function | termination and no-panic obligations; a standalone `@total` function is verified, and a `@total` caller requires an explicit `@total` on its callees |
 | `@never_panics` | function | no-panic obligations (division by zero in the subset); a standalone `@never_panics` function is verified, and a `@never_panics` caller requires `@never_panics` or `@total` on its callees |
+| `@no_throw` | function | verifies that no explicit `throw` escapes (throws caught by `try`/`catch` are allowed); calls in a `@no_throw` function must target verified or trusted functions that are also `@no_throw` |
 
 Formulas use `true`, `false`, integer literals, variables, `result`, `old(x)`,
 `+`, `-`, `*`, `/`, comparisons, `&&`, `||`, `!`, `=>` and `<=>`.
@@ -235,7 +236,9 @@ subset:
   `f` returns `Promise<number>`. Use `(await f()) + 1` for arithmetic.
   In `await (f() + 1)` the addition would use a Promise, so lowering fails.
   An array access can await the local receiver or literal index, as in
-  `(await a)[await 0]`. Dynamic indices remain unsupported;
+  `(await a)[await 0]`. Dynamic indices on local `number[]`/`boolean[]`
+  variables are supported when neither the receiver nor the index is awaited;
+  dynamic string-array indices and awaited dynamic indices are rejected;
 * `let`/`const` declarations with an initializer (block lexical bindings are
   predeclared, so using a name before its declaration is rejected as TDZ),
   assignment, `if`/`else`,
@@ -284,23 +287,69 @@ subset:
   `Math.LOG2E` (`1 < Math.LOG2E < 2`) and `Math.LOG10E`
   (`0 < Math.LOG10E < 1`);
 * fixed-size numeric arrays (`number[]`): array literals, constant indexing
-  `a[i]`, `.length`, element assignment `a[i] = e`, conditional element
-  assignment `a[i] = flag ? e1 : e2`, fresh whole-array reassignment from a
-  literal (including conditional literals), and array reads inside loops;
-  arrays are local variables only (no array parameters, returns, aliases,
-  dynamic indices or `push`/`pop`);
+  `a[i]`, dynamic read indexing `a[i]` with an exact membership obligation
+  `array-index-bounds` (`i == 0 || ... || i == n - 1`, so fractional rational
+  indices fail), dynamic writes `a[i] = e` that update slots functionally with
+  `ite(i == k, value, a[k])`, `.length`, constant element assignment
+  `a[i] = e`, conditional element assignment `a[i] = flag ? e1 : e2`, fresh
+  whole-array reassignment from a literal (including conditional literals),
+  explicit independent copies `const copy = [...a]`, local `push`/`pop`
+  statements and `let n = a.push(e)` / `let last = a.pop()` bindings (pop
+  rejects an empty array on the current path), and array reads inside loops;
+  arrays are local variables only (no array parameters, returns, aliases or
+  string-array dynamic indices; `push`/`pop`/writes inside a loop over the
+  mutated array are rejected);
 * fixed-size local boolean arrays (`boolean[]`): array literals with evaluated
   boolean elements (including symbolic parameter-derived booleans), constant
-  indexing `a[i]` in boolean contexts, element assignment and conditional
-  element assignment, `.length`, fresh whole-array reassignment from a
-  literal, and `for-of`/`for await` over a literal or local variable with
+  and dynamic read indexing `a[i]` in boolean contexts with exact membership
+  obligations, dynamic and constant element assignment and conditional
+  element assignment, `.length`, fresh whole-array reassignment from a literal
+  (including `flags = [false]`), explicit `[...flags]` copies, local
+  `push`/`pop`, and `for-of`/`for await` over a literal or local variable with
   snapshot semantics; boolean arrays are local variables only (no parameters,
-  returns, aliases, dynamic indices or `push`/`pop`);
+  returns, aliases or string-array dynamic indices);
+* local immutable records (`const p = { a: 1, b: true }`, or annotated with an
+  object type literal `{ a: number; b: boolean }`): object literals with
+  scalar `number`/`boolean`/`string` property values (shorthand properties
+  accepted), fields flattened to independent scalar bindings in source
+  evaluation order, field reads, record reassignment with the same field
+  layout (`p = { a: 2, b: false }`), and object destructuring
+  `const { a, b: renamed } = p` / `const { a } = { a: 1 }` with optional
+  object-type annotations; mutations (`p.a = ...`), aliases (`const q = p`),
+  record parameters/returns, getters/setters/methods, computed names, spreads,
+  optional fields, nested patterns, defaults and rest elements are rejected;
+* local array destructuring `const [a, b] = ...` from array literals (including
+  mixed scalar element types such as `[1, true]`), local
+  `number[]`/`string[]`/`boolean[]` variables, local tuples or string `split`
+  results, binding scalar variables in index order with bounds checks and
+  source-order evaluation (all literal elements are evaluated even when the
+  pattern is shorter); too-long literal patterns, defaults, rest and nested
+  patterns are rejected;
+* local tuple types (`const t: [number, boolean] = [x, x > 0]`): scalar
+  `number`/`boolean`/`string` elements flattened to independent scalar
+  bindings, constant indexing `t[0]`, `.length`, tuple destructuring
+  `const [a, ok]: [number, boolean] = t`, and mixed array-literal
+  destructuring; tuple parameters/returns, aliases, element assignment,
+  dynamic indices, awaited tuple access, rest/optional/named tuple members
+  and tuple type mismatches are rejected;
+* local closed `Map` and `Set` values from literal constructors
+  (`new Map<string, number>([["a", 1], ["b", x]])`,
+  `new Set<number>([1, 2, 2])`) flattened to scalar values: `map.get(key)`,
+  `map.has(key)`, `map.size`, `set.has(element)` and `set.size` with scalar
+  literal keys/elements (missing or dynamic keys are rejected), constructor
+  values evaluated in source order including overwritten duplicate keys;
+  Map/Set mutation (`set`/`add`/`delete`/`clear`), iteration, heap aliases,
+  non-literal keys/elements and constructor forms other than one array
+  literal are rejected because they require heap/identity modeling;
 * trailing literal default parameters (`function f(x: number = 2)`, with
   numeric, boolean or string literals) are expanded at call sites, checked
   against preconditions and emitted as JavaScript defaults; the callee body
   must still verify for every input; optional parameters, rest parameters,
   non-literal defaults and required parameters after a default are rejected;
+* restricted `for-in` over a local closed record variable enumerates its own
+  keys in creation order (snapshot string array, including `break`/`continue`
+  and `return`); `for-in` over arrays, strings, object literals, awaited
+  iterables, typed loop bindings and loop annotations is rejected;
 * `for-of` and, in async functions, `for await (... of ...)` over an array
   literal (`for (const x of [1, 2, 3])`, a string array literal
   `for (const x of ["a", "b"])` or a boolean array literal
@@ -407,7 +456,7 @@ subset:
   `endsWith`/`includes`/`indexOf`/`lastIndexOf`, non-constant position
   arguments, non-string arguments to `concat`, non-ASCII `concat`, string
   variables assigned in loops, string array parameters/returns/assignment in
-  loops/element assignment in loops/non-string element assignment/copy/dynamic
+  loops/element assignment in loops/non-string element assignment/dynamic
   indexing, `split` with more than 2
   arguments, non-string separator, non-constant/negative/too-large limit or
   non-ASCII input, split result indexing with a non-constant or out-of-bounds
@@ -471,9 +520,11 @@ mixed-type
 elements in either form of `for-of`, element assignment to the iterable
 array inside the loop, loop annotations on either form,
 `try` without `catch` or `finally`, classes,
-destructuring, conditionals with string/array branches, method calls other than the
-supported `Math.*` built-ins and string methods, property access other than the
-supported `Math` constants and `.length`, string
+conditionals with string/array branches, method calls other than the
+supported `Math.*` built-ins, string methods, local closed `Map`/`Set`
+`get`/`has` queries and local array `push`/`pop`, property access other than
+the supported `Math` constants, `.length`, local record fields and closed
+`Map`/`Set` `.size`, string
 plus number, dynamic string
 indices, string index assignment, unsupported string methods, nested methods on
 non-string expressions, `.length` on non-string expressions, string switch
@@ -488,15 +539,22 @@ index, extra arguments to `startsWith`/`endsWith`/`includes`/
 `indexOf`/`lastIndexOf`, non-constant position arguments, non-string arguments
   to `concat`, non-ASCII `concat`, string variables assigned in loops, `new Error`
   with a non-string expression, string array parameters/returns/assignment in
-  loops/element assignment in loops/non-string element assignment/copy/dynamic
+  loops/element assignment in loops/non-string element assignment/dynamic
   indexing, `split` with no separator or more than 2 arguments, non-string
   separator, non-constant/negative/too-large limit or
   non-ASCII input, split result indexing with a non-constant or out-of-bounds
   index, strings in contracts,
-objects, records/interfaces/classes/generics/type parameters/unions/enums,
-destructuring and tuples, arrays beyond the fixed-size local numeric, boolean
-and string subsets (array parameters/returns/aliases/dynamic indices/push/pop),
-general `for-in`, labels and labeled break/continue, full Promise/async
+general objects with heap identity, records with identity/aliases/mutation or
+record parameters/returns, interfaces/classes/generics/type parameters/
+unions/enums, tuple parameters/returns/aliases/mutation/rest/optional/named
+members, destructuring beyond the supported flat local array/object/tuple
+patterns, exceptional postconditions (`@signals`) and interprocedural
+throwing-call modeling, arrays beyond the fixed-size local numeric, boolean and
+string subsets (array parameters/returns/aliases, string-array dynamic
+indices, awaited dynamic indices, array constructors/methods beyond `push`/
+`pop`), closed Map/Set mutation, dynamic keys/elements, iteration and
+non-literal constructors, `for-in` beyond local closed records, labels and
+labeled break/continue, full Promise/async
 iterator/generator/event/scheduler/I/O modeling, bare package imports, full
 runtime module objects, arbitrary thrown objects, IEEE-754/NaN/Infinity and
 JavaScript coercion, nonlinear arithmetic, strings in contract formulas, and

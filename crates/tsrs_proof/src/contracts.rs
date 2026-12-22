@@ -25,6 +25,7 @@ pub enum AnnotationKind {
     Verified,
     Total,
     NeverPanics,
+    NoThrow,
     Assert,
     Assume,
 }
@@ -190,6 +191,7 @@ fn parse_annotation(rest: &str) -> Option<Annotation> {
         "verified" => AnnotationKind::Verified,
         "total" => AnnotationKind::Total,
         "never_panics" => AnnotationKind::NeverPanics,
+        "no_throw" => AnnotationKind::NoThrow,
         "assert" => AnnotationKind::Assert,
         "assume" => AnnotationKind::Assume,
         _ => return None,
@@ -308,6 +310,9 @@ fn as_bool(expression: Expr) -> Result<BoolExpr, String> {
         Expr::Array(_) | Expr::BoolArray(_) | Expr::StringArray(_) | Expr::StringSplit { .. } => {
             Err("arrays are not allowed in contracts".to_owned())
         }
+        Expr::Record(_) | Expr::Field { .. } => {
+            Err("objects are not allowed in contracts".to_owned())
+        }
         Expr::String(_)
         | Expr::StringConcat { .. }
         | Expr::StringValue(_)
@@ -328,6 +333,9 @@ fn as_num(expression: Expr) -> Result<NumExpr, String> {
         Expr::Call { .. } => Err("calls are not allowed in contracts".to_owned()),
         Expr::Array(_) | Expr::BoolArray(_) | Expr::StringArray(_) | Expr::StringSplit { .. } => {
             Err("arrays are not allowed in contracts".to_owned())
+        }
+        Expr::Record(_) | Expr::Field { .. } => {
+            Err("objects are not allowed in contracts".to_owned())
         }
         Expr::String(_)
         | Expr::StringConcat { .. }

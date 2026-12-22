@@ -41,6 +41,12 @@ struct Types<'a> {
     namespaces: &'a BTreeMap<String, BTreeMap<String, String>>,
     file: P<SourceFile>,
     scopes: std::cell::RefCell<Vec<BTreeMap<String, Binding>>>,
+    record_shapes: std::cell::RefCell<Vec<BTreeMap<String, BTreeMap<String, Type>>>>,
+    record_fields: std::cell::RefCell<Vec<BTreeMap<String, BTreeMap<String, (String, Type)>>>>,
+    record_order: std::cell::RefCell<Vec<BTreeMap<String, Vec<String>>>>,
+    map_entries: std::cell::RefCell<Vec<BTreeMap<String, BTreeMap<String, (String, Type)>>>>,
+    set_entries: std::cell::RefCell<Vec<BTreeMap<String, BTreeSet<String>>>>,
+    tuple_elements: std::cell::RefCell<Vec<BTreeMap<String, Vec<(String, Type)>>>>,
     fresh: std::cell::RefCell<NameAllocator>,
 }
 
@@ -63,6 +69,12 @@ impl<'a> Types<'a> {
             namespaces,
             file,
             scopes: std::cell::RefCell::new(vec![initial]),
+            record_shapes: std::cell::RefCell::new(vec![BTreeMap::new()]),
+            record_fields: std::cell::RefCell::new(vec![BTreeMap::new()]),
+            record_order: std::cell::RefCell::new(vec![BTreeMap::new()]),
+            map_entries: std::cell::RefCell::new(vec![BTreeMap::new()]),
+            set_entries: std::cell::RefCell::new(vec![BTreeMap::new()]),
+            tuple_elements: std::cell::RefCell::new(vec![BTreeMap::new()]),
             fresh: std::cell::RefCell::new(NameAllocator::new(used)),
         }
     }
@@ -134,12 +146,175 @@ impl<'a> Types<'a> {
         }
     }
 
+    fn declare_record(
+        &self,
+        name: &str,
+        shape: BTreeMap<String, Type>,
+        fields: BTreeMap<String, (String, Type)>,
+        order: Vec<String>,
+    ) {
+        self.declare(name, Type::Record);
+        if let Some(scope) = self.record_shapes.borrow_mut().last_mut() {
+            scope.insert(name.to_owned(), shape);
+        }
+        if let Some(scope) = self.record_fields.borrow_mut().last_mut() {
+            scope.insert(name.to_owned(), fields);
+        }
+        if let Some(scope) = self.record_order.borrow_mut().last_mut() {
+            scope.insert(name.to_owned(), order);
+        }
+    }
+
+    fn record_scope_index(&self, name: &str) -> Option<usize> {
+        let scopes = self.scopes.borrow();
+        for (index, scope) in scopes.iter().enumerate().rev() {
+            if let Some(binding) = scope.get(name) {
+                return (binding.initialized && binding.ty == Some(Type::Record)).then_some(index);
+            }
+        }
+        None
+    }
+
+    fn record_field(&self, name: &str, field: &str) -> Option<Type> {
+        let index = self.record_scope_index(name)?;
+        let shapes = self.record_shapes.borrow();
+        shapes.get(index)?.get(name)?.get(field).copied()
+    }
+
+    fn record_shape(&self, name: &str) -> Option<BTreeMap<String, Type>> {
+        let index = self.record_scope_index(name)?;
+        let shapes = self.record_shapes.borrow();
+        shapes.get(index)?.get(name).cloned()
+    }
+
+    fn record_field_binding(&self, name: &str, field: &str) -> Option<(String, Type)> {
+        let index = self.record_scope_index(name)?;
+        let fields = self.record_fields.borrow();
+        fields.get(index)?.get(name)?.get(field).cloned()
+    }
+
+    fn record_keys(&self, name: &str) -> Option<Vec<String>> {
+        let index = self.record_scope_index(name)?;
+        self.record_order.borrow().get(index)?.get(name).cloned()
+    }
+
+    fn declare_map(&self, name: &str, entries: BTreeMap<String, (String, Type)>) {
+        self.declare(name, Type::Record);
+        if let Some(scope) = self.map_entries.borrow_mut().last_mut() {
+            scope.insert(name.to_owned(), entries);
+        }
+    }
+
+    fn declare_set(&self, name: &str, keys: BTreeSet<String>) {
+        self.declare(name, Type::Record);
+        if let Some(scope) = self.set_entries.borrow_mut().last_mut() {
+            scope.insert(name.to_owned(), keys);
+        }
+    }
+
+    fn map_scope_index(&self, name: &str) -> Option<usize> {
+        let scopes = self.scopes.borrow();
+        for (index, scope) in scopes.iter().enumerate().rev() {
+            if let Some(binding) = scope.get(name) {
+                let maps = self.map_entries.borrow();
+                let is_map = binding.initialized
+                    && binding.ty == Some(Type::Record)
+                    && maps.get(index).is_some_and(|scope| scope.contains_key(name));
+                return is_map.then_some(index);
+            }
+        }
+        None
+    }
+
+    fn set_scope_index(&self, name: &str) -> Option<usize> {
+        let scopes = self.scopes.borrow();
+        for (index, scope) in scopes.iter().enumerate().rev() {
+            if let Some(binding) = scope.get(name) {
+                let sets = self.set_entries.borrow();
+                let is_set = binding.initialized
+                    && binding.ty == Some(Type::Record)
+                    && sets.get(index).is_some_and(|scope| scope.contains_key(name));
+                return is_set.then_some(index);
+            }
+        }
+        None
+    }
+
+    fn map_entry(&self, name: &str, key: &str) -> Option<(String, Type)> {
+        let index = self.map_scope_index(name)?;
+        self.map_entries.borrow().get(index)?.get(name)?.get(key).cloned()
+    }
+
+    fn is_map(&self, name: &str) -> bool {
+        self.map_scope_index(name).is_some()
+    }
+
+    fn is_set(&self, name: &str) -> bool {
+        self.set_scope_index(name).is_some()
+    }
+
+    fn map_has_key(&self, name: &str, key: &str) -> Option<bool> {
+        let index = self.map_scope_index(name)?;
+        Some(self.map_entries.borrow().get(index)?.get(name)?.contains_key(key))
+    }
+
+    fn map_size(&self, name: &str) -> Option<usize> {
+        let index = self.map_scope_index(name)?;
+        Some(self.map_entries.borrow().get(index)?.get(name)?.len())
+    }
+
+    fn set_has_key(&self, name: &str, key: &str) -> Option<bool> {
+        let index = self.set_scope_index(name)?;
+        Some(self.set_entries.borrow().get(index)?.get(name)?.contains(key))
+    }
+
+    fn set_size(&self, name: &str) -> Option<usize> {
+        let index = self.set_scope_index(name)?;
+        Some(self.set_entries.borrow().get(index)?.get(name)?.len())
+    }
+
+    fn declare_tuple(&self, name: &str, elements: Vec<(String, Type)>) {
+        self.declare(name, Type::Record);
+        if let Some(scope) = self.tuple_elements.borrow_mut().last_mut() {
+            scope.insert(name.to_owned(), elements);
+        }
+    }
+
+    fn tuple_bindings(&self, name: &str) -> Option<Vec<(String, Type)>> {
+        let scopes = self.scopes.borrow();
+        for (index, scope) in scopes.iter().enumerate().rev() {
+            if let Some(binding) = scope.get(name) {
+                if !(binding.initialized && binding.ty == Some(Type::Record)) {
+                    return None;
+                }
+                return self.tuple_elements.borrow().get(index)?.get(name).cloned();
+            }
+        }
+        None
+    }
+
+    fn is_tuple(&self, name: &str) -> bool {
+        self.tuple_bindings(name).is_some()
+    }
+
     fn push_scope(&self) {
         self.scopes.borrow_mut().push(BTreeMap::new());
+        self.record_shapes.borrow_mut().push(BTreeMap::new());
+        self.record_fields.borrow_mut().push(BTreeMap::new());
+        self.record_order.borrow_mut().push(BTreeMap::new());
+        self.map_entries.borrow_mut().push(BTreeMap::new());
+        self.set_entries.borrow_mut().push(BTreeMap::new());
+        self.tuple_elements.borrow_mut().push(BTreeMap::new());
     }
 
     fn pop_scope(&self) {
         self.scopes.borrow_mut().pop();
+        self.record_shapes.borrow_mut().pop();
+        self.record_fields.borrow_mut().pop();
+        self.record_order.borrow_mut().pop();
+        self.map_entries.borrow_mut().pop();
+        self.set_entries.borrow_mut().pop();
+        self.tuple_elements.borrow_mut().pop();
     }
 }
 
@@ -1074,6 +1249,9 @@ fn attach_bool_span(expression: BoolExpr, spans: &mut DivisionSpans<'_>) -> Bool
             span: if call_span == SourceSpan::default() { spans.fallback } else { call_span },
         },
         BoolExpr::ArrayIndex { name, index } => BoolExpr::ArrayIndex { name, index },
+        BoolExpr::DynamicIndex { name, index, span } => {
+            BoolExpr::DynamicIndex { name, index: Box::new(attach_num_span(*index, spans)), span }
+        }
         BoolExpr::Ite { cond, then_value, else_value } => BoolExpr::Ite {
             cond: Box::new(attach_bool_span(*cond, spans)),
             then_value: Box::new(attach_bool_span(*then_value, spans)),
@@ -1113,6 +1291,9 @@ fn attach_num_span(expression: NumExpr, spans: &mut DivisionSpans<'_>) -> NumExp
             span: if call_span == SourceSpan::default() { spans.fallback } else { call_span },
         },
         NumExpr::Index { name, index } => NumExpr::Index { name, index },
+        NumExpr::DynamicIndex { name, index, span } => {
+            NumExpr::DynamicIndex { name, index: Box::new(attach_num_span(*index, spans)), span }
+        }
         NumExpr::Length { name } => NumExpr::Length { name },
         NumExpr::StringLength(value) => {
             NumExpr::StringLength(Box::new(attach_string_span(*value, spans)))
@@ -1128,7 +1309,7 @@ fn attach_num_span(expression: NumExpr, spans: &mut DivisionSpans<'_>) -> NumExp
 fn attach_expr_span(expression: Expr, spans: &mut DivisionSpans<'_>) -> Expr {
     match expression {
         Expr::Await(value) => Expr::Await(Box::new(attach_expr_span(*value, spans))),
-        Expr::Var(_) | Expr::Error(_) | Expr::String(_) => expression,
+        Expr::Var(_) | Expr::Error(_) | Expr::String(_) | Expr::Field { .. } => expression,
         Expr::Num(value) => Expr::Num(attach_num_span(value, spans)),
         Expr::Bool(value) => Expr::Bool(attach_bool_span(value, spans)),
         Expr::Call { name, args, span: call_span } => Expr::Call {
@@ -1162,6 +1343,12 @@ fn attach_expr_span(expression: Expr, spans: &mut DivisionSpans<'_>) -> Expr {
         Expr::DynamicError(value) => {
             Expr::DynamicError(Box::new(attach_string_span(*value, spans)))
         }
+        Expr::Record(fields) => Expr::Record(
+            fields
+                .into_iter()
+                .map(|(field, value)| (field, attach_expr_span(value, spans)))
+                .collect(),
+        ),
     }
 }
 
@@ -1194,6 +1381,10 @@ fn offset_span(file: P<SourceFile>, start: u32, end: u32) -> SourceSpan {
 fn ensure_num_initialized(expression: &NumExpr, types: &Types<'_>) -> Result<(), String> {
     match expression {
         NumExpr::Await(value) | NumExpr::Neg(value) => ensure_num_initialized(value, types),
+        NumExpr::DynamicIndex { name, index, .. } => {
+            types.ensure_initialized(&name.value)?;
+            ensure_num_initialized(index, types)
+        }
         NumExpr::Const(_) => Ok(()),
         NumExpr::Var(name) => {
             if name != "result" && !name.starts_with("old(") {
@@ -1229,6 +1420,10 @@ fn ensure_num_initialized(expression: &NumExpr, types: &Types<'_>) -> Result<(),
 fn ensure_bool_initialized(expression: &BoolExpr, types: &Types<'_>) -> Result<(), String> {
     match expression {
         BoolExpr::Await(value) | BoolExpr::Not(value) => ensure_bool_initialized(value, types),
+        BoolExpr::DynamicIndex { name, index, .. } => {
+            types.ensure_initialized(&name.value)?;
+            ensure_num_initialized(index, types)
+        }
         BoolExpr::True | BoolExpr::False => Ok(()),
         BoolExpr::Var(name) => {
             if name != "result" && !name.starts_with("old(") {
@@ -1276,7 +1471,7 @@ fn ensure_bool_initialized(expression: &BoolExpr, types: &Types<'_>) -> Result<(
 fn ensure_expr_initialized(expression: &Expr, types: &Types<'_>) -> Result<(), String> {
     match expression {
         Expr::Await(value) => ensure_expr_initialized(value, types),
-        Expr::Var(name) => types.ensure_initialized(name),
+        Expr::Var(name) | Expr::Field { name, .. } => types.ensure_initialized(name),
         Expr::Error(_) | Expr::String(_) => Ok(()),
         Expr::Num(value) => ensure_num_initialized(value, types),
         Expr::Bool(value) => ensure_bool_initialized(value, types),
@@ -1289,6 +1484,12 @@ fn ensure_expr_initialized(expression: &Expr, types: &Types<'_>) -> Result<(), S
         Expr::Array(elements) | Expr::BoolArray(elements) => {
             for element in elements {
                 ensure_expr_initialized(element, types)?;
+            }
+            Ok(())
+        }
+        Expr::Record(fields) => {
+            for (_, value) in fields {
+                ensure_expr_initialized(value, types)?;
             }
             Ok(())
         }
@@ -1368,6 +1569,7 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
     let mut verified = false;
     let mut total = false;
     let mut never_panics = false;
+    let mut no_throw = false;
     let mut decreases = None;
     let mut decreases_span = None;
     for annotation in &anns {
@@ -1392,6 +1594,7 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
             AnnotationKind::Verified => verified = true,
             AnnotationKind::Total => total = true,
             AnnotationKind::NeverPanics => never_panics = true,
+            AnnotationKind::NoThrow => no_throw = true,
             AnnotationKind::Decreases => {
                 if decreases.is_some() {
                     return Err(format!("multiple @decreases annotations on {name}"));
@@ -1508,6 +1711,7 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
         verified,
         total,
         never_panics,
+        no_throw,
         line,
         span: source_span(file, node),
         module_path: None,
@@ -1598,7 +1802,387 @@ fn lower_type(node: P<Node>) -> Result<Type, String> {
         Kind::TypeReference if is_promise_type(node) => {
             Err("Promise<T> is only supported as an async function return type".to_owned())
         }
+        Kind::TypeLiteral => Err("record types are only supported for local variables".to_owned()),
         other => Err(format!("unsupported type {other:?}")),
+    }
+}
+
+fn record_type_shape(node: P<Node>) -> Result<BTreeMap<String, Type>, String> {
+    let node = skip_type_parentheses(node);
+    if node.kind() != Kind::TypeLiteral {
+        return Err("record type annotation must be an object type literal".to_owned());
+    }
+    let mut shape = BTreeMap::new();
+    for member in node.as_type_literal_node().members().nodes() {
+        if member.kind() != Kind::PropertySignature {
+            return Err("record type annotations only support plain scalar properties".to_owned());
+        }
+        let property = member.as_property_signature_declaration();
+        if property.postfix_token().is_some() {
+            return Err("optional record properties are not supported".to_owned());
+        }
+        if property.modifiers().is_some() || property.initializer().is_some() {
+            return Err("record type annotations only support plain scalar properties".to_owned());
+        }
+        let name_node = property.name();
+        if name_node.kind() != Kind::Identifier {
+            return Err("record property names must be identifiers".to_owned());
+        }
+        let name = name_node.as_identifier().text().to_owned();
+        if shape.contains_key(&name) {
+            return Err(format!("duplicate record property {name}"));
+        }
+        let Some(type_node) = property.type_() else {
+            return Err(format!("record property {name} needs a type annotation"));
+        };
+        let ty = lower_type(type_node)?;
+        if !matches!(ty, Type::Number | Type::Boolean | Type::String) {
+            return Err("record properties must be number, boolean or string".to_owned());
+        }
+        shape.insert(name, ty);
+    }
+    if shape.is_empty() {
+        return Err("empty record types are not supported".to_owned());
+    }
+    Ok(shape)
+}
+
+fn lower_object_literal_fields(
+    node: P<Node>,
+    types: &Types<'_>,
+) -> Result<(Vec<(String, Expr)>, BTreeMap<String, Type>), String> {
+    let node = skip_type_parentheses(node);
+    if node.kind() != Kind::ObjectLiteralExpression {
+        return Err("record initializer must be an object literal".to_owned());
+    }
+    let mut fields = Vec::new();
+    let mut shape = BTreeMap::new();
+    for property in node.as_object_literal_expression().properties().nodes() {
+        let (name, name_value) = match property.kind() {
+            Kind::PropertyAssignment => {
+                let assignment = property.as_property_assignment();
+                if assignment.modifiers().is_some() || assignment.postfix_token().is_some() {
+                    return Err("object literal methods are not supported".to_owned());
+                }
+                let name_node = assignment.name();
+                if name_node.kind() != Kind::Identifier {
+                    return Err("record property names must be identifiers".to_owned());
+                }
+                (name_node.as_identifier().text().to_owned(), assignment.initializer())
+            }
+            Kind::ShorthandPropertyAssignment => {
+                let shorthand = property.as_shorthand_property_assignment();
+                if shorthand.modifiers().is_some()
+                    || shorthand.postfix_token().is_some()
+                    || shorthand.equals_token().is_some()
+                {
+                    return Err("shorthand record properties must be plain identifiers".to_owned());
+                }
+                let name_node = shorthand.name();
+                if name_node.kind() != Kind::Identifier {
+                    return Err("record property names must be identifiers".to_owned());
+                }
+                (name_node.as_identifier().text().to_owned(), name_node)
+            }
+            _ => return Err("object literal methods and spreads are not supported".to_owned()),
+        };
+        if shape.contains_key(&name) {
+            return Err(format!("duplicate record property {name}"));
+        }
+        let value = lower_expr(name_value, types)?;
+        let value_type = expr_type(&value, types)
+            .ok_or_else(|| format!("record property {name} must have a known scalar type"))?;
+        if !matches!(value_type, Type::Number | Type::Boolean | Type::String) {
+            return Err("record properties must be number, boolean or string".to_owned());
+        }
+        shape.insert(name.clone(), value_type);
+        fields.push((name, value));
+    }
+    if fields.is_empty() {
+        return Err("empty record literals are not supported".to_owned());
+    }
+    Ok((fields, shape))
+}
+
+fn array_spread_copy(
+    node: P<Node>,
+    types: &Types<'_>,
+) -> Result<Option<(StaticOperand<String>, Type)>, String> {
+    let node = skip_type_parentheses(node);
+    if node.kind() != Kind::ArrayLiteralExpression {
+        return Ok(None);
+    }
+    let elements = node.as_array_literal_expression().elements().nodes();
+    if elements.len() != 1 || elements[0].kind() != Kind::SpreadElement {
+        return Ok(None);
+    }
+    let expression = elements[0].as_spread_element().expression();
+    let Some(source) = local_operand(expression) else {
+        return Err("array spread copy requires a local array variable".to_owned());
+    };
+    if source.awaits > 0 {
+        return Err("awaited array spread copies are not supported".to_owned());
+    }
+    types.ensure_initialized(&source.value)?;
+    let Some(ty) = types.lookup(&source.value) else {
+        return Err("array spread copy requires a local array variable".to_owned());
+    };
+    if !matches!(ty, Type::NumberArray | Type::StringArray | Type::BooleanArray) {
+        return Err("array spread copy requires a local array variable".to_owned());
+    }
+    Ok(Some((source, ty)))
+}
+
+enum CollectionInit {
+    Map(BTreeMap<String, (String, Type)>),
+    Set(BTreeSet<String>),
+}
+
+fn collection_type_name(node: P<Node>) -> Option<String> {
+    let node = skip_type_parentheses(node);
+    if node.kind() != Kind::TypeReference {
+        return None;
+    }
+    let name = node.as_type_reference_node().type_name();
+    if name.kind() != Kind::Identifier {
+        return None;
+    }
+    let name = name.as_identifier().text();
+    matches!(name, "Map" | "Set").then(|| name.to_owned())
+}
+
+fn tuple_type_elements(node: P<Node>, types: &Types<'_>) -> Result<Option<Vec<Type>>, String> {
+    let node = skip_type_parentheses(node);
+    if node.kind() != Kind::TupleType {
+        return Ok(None);
+    }
+    let elements = node.as_tuple_type_node().elements().nodes();
+    if elements.is_empty() {
+        return Err("empty tuple types are not supported".to_owned());
+    }
+    let mut result = Vec::new();
+    for element in elements {
+        let element = skip_type_parentheses(*element);
+        if matches!(element.kind(), Kind::NamedTupleMember | Kind::RestType | Kind::OptionalType) {
+            return Err(
+                "tuple element names, rest elements and optional elements are not supported"
+                    .to_owned(),
+            );
+        }
+        let ty = lower_type(element)?;
+        if !matches!(ty, Type::Number | Type::Boolean | Type::String) {
+            return Err("tuple elements must be number, boolean or string".to_owned());
+        }
+        result.push(ty);
+    }
+    let _ = types;
+    Ok(Some(result))
+}
+
+fn tuple_element_type(name: &str, argument: P<Node>, types: &Types<'_>) -> Option<Type> {
+    let index = array_index(argument).ok()?;
+    if index.awaits > 0 {
+        return None;
+    }
+    types.tuple_bindings(name)?.get(index.value).map(|(_, ty)| *ty)
+}
+
+fn scalar_literal_key(node: P<Node>, _types: &Types<'_>) -> Result<Option<String>, String> {
+    let (node, awaits) = skip_awaits(node);
+    if awaits > 0 {
+        return Ok(None);
+    }
+    match node.kind() {
+        Kind::StringLiteral => {
+            let value =
+                string_literal_value(node).ok_or_else(|| "invalid string literal".to_owned())?;
+            Ok(Some(format!("s:{value}")))
+        }
+        Kind::NumericLiteral => {
+            let text = node.as_numeric_literal().text();
+            let value = text
+                .parse::<i128>()
+                .map_err(|_| "collection keys must be integer literals".to_owned())?;
+            Ok(Some(format!("n:{value}")))
+        }
+        Kind::PrefixUnaryExpression
+            if node.as_prefix_unary_expression().operator() == Kind::MinusToken =>
+        {
+            let operand = skip_awaits(node.as_prefix_unary_expression().operand()).0;
+            if operand.kind() != Kind::NumericLiteral {
+                return Ok(None);
+            }
+            let value = operand
+                .as_numeric_literal()
+                .text()
+                .parse::<i128>()
+                .map_err(|_| "collection keys must be integer literals".to_owned())?;
+            Ok(Some(format!("n:{}", -value)))
+        }
+        Kind::TrueKeyword => Ok(Some("b:true".to_owned())),
+        Kind::FalseKeyword => Ok(Some("b:false".to_owned())),
+        _ => Ok(None),
+    }
+}
+
+fn collection_constructor(
+    node: P<Node>,
+    types: &Types<'_>,
+) -> Result<Option<(Vec<Stmt>, CollectionInit)>, String> {
+    let (inner, awaits) = skip_awaits(node);
+    if awaits > 0 || inner.kind() != Kind::NewExpression {
+        return Ok(None);
+    }
+    let new_expression = inner.as_new_expression();
+    let callee = new_expression.expression();
+    if callee.kind() != Kind::Identifier {
+        return Ok(None);
+    }
+    let name = callee.as_identifier().text();
+    if !matches!(name, "Map" | "Set") || types.is_bound(name) {
+        return Ok(None);
+    }
+    let args = new_expression.arguments().map_or(&[][..], |arguments| arguments.nodes());
+    if args.len() > 1 {
+        return Err(format!("{name} constructor takes at most one array literal argument"));
+    }
+    let elements = if args.is_empty() {
+        &[][..]
+    } else {
+        let argument = skip_awaits(args[0]).0;
+        if argument.kind() != Kind::ArrayLiteralExpression {
+            return Err(format!("{name} constructor requires an array literal argument"));
+        }
+        argument.as_array_literal_expression().elements().nodes()
+    };
+    match name {
+        "Map" => {
+            let mut statements = Vec::new();
+            let mut entries = BTreeMap::new();
+            for pair in elements {
+                let pair = skip_awaits(*pair).0;
+                if pair.kind() != Kind::ArrayLiteralExpression {
+                    return Err("Map constructor entries must be [key, value] arrays".to_owned());
+                }
+                let parts = pair.as_array_literal_expression().elements().nodes();
+                if parts.len() != 2 {
+                    return Err(
+                        "Map constructor entries must contain exactly two elements".to_owned()
+                    );
+                }
+                let Some(key) = scalar_literal_key(parts[0], types)? else {
+                    return Err("Map constructor keys must be scalar literals".to_owned());
+                };
+                let value = lower_expr(parts[1], types)?;
+                let ty = expr_type(&value, types)
+                    .ok_or_else(|| "Map values must have a known scalar type".to_owned())?;
+                if !matches!(ty, Type::Number | Type::Boolean | Type::String) {
+                    return Err("Map values must be number, boolean or string".to_owned());
+                }
+                let temp = types.fresh("__tsrs_map_value");
+                statements.push(Stmt::Let { name: temp.clone(), ty: Some(ty), value });
+                types.declare(&temp, ty);
+                entries.insert(key, (temp, ty));
+            }
+            Ok(Some((statements, CollectionInit::Map(entries))))
+        }
+        "Set" => {
+            let mut keys = BTreeSet::new();
+            for element in elements {
+                let Some(key) = scalar_literal_key(*element, types)? else {
+                    return Err("Set constructor elements must be scalar literals".to_owned());
+                };
+                keys.insert(key);
+            }
+            Ok(Some((Vec::new(), CollectionInit::Set(keys))))
+        }
+        _ => Ok(None),
+    }
+}
+
+enum ArrayMutation {
+    Push { source: StaticOperand<String>, value: P<Node> },
+    Pop { source: StaticOperand<String>, ty: Type },
+}
+
+fn array_mutation_call(node: P<Node>, types: &Types<'_>) -> Result<Option<ArrayMutation>, String> {
+    let (mut inner, awaits) = skip_awaits(node);
+    loop {
+        inner = match inner.kind() {
+            Kind::ParenthesizedExpression => inner.as_parenthesized_expression().expression(),
+            Kind::NonNullExpression => inner.as_non_null_expression().expression(),
+            Kind::AsExpression => inner.as_as_expression().expression(),
+            Kind::SatisfiesExpression => inner.as_satisfies_expression().expression(),
+            Kind::TypeAssertionExpression => inner.as_type_assertion().expression(),
+            _ => break,
+        };
+    }
+    if inner.kind() != Kind::CallExpression {
+        return Ok(None);
+    }
+    let call = inner.as_call_expression();
+    let callee = call.expression();
+    if callee.kind() != Kind::PropertyAccessExpression {
+        return Ok(None);
+    }
+    let access = callee.as_property_access_expression();
+    if access.question_dot_token().is_some() {
+        return Err("optional chaining is not supported".to_owned());
+    }
+    let object = access.expression();
+    let property = access.name();
+    if object.kind() != Kind::Identifier || property.kind() != Kind::Identifier {
+        return Ok(None);
+    }
+    let Some(source) = local_operand(object) else {
+        return Ok(None);
+    };
+    let Some(ty) = types.lookup(&source.value) else {
+        return Ok(None);
+    };
+    if !matches!(ty, Type::NumberArray | Type::StringArray | Type::BooleanArray) {
+        return Ok(None);
+    }
+    let method = property.as_identifier().text();
+    if !matches!(method, "push" | "pop") {
+        return Ok(None);
+    }
+    if awaits > 0 || source.awaits > 0 {
+        return Err("awaited array mutations are not supported".to_owned());
+    }
+    types.ensure_initialized(&source.value)?;
+    let args = call.arguments().nodes();
+    match method {
+        "push" => {
+            if args.len() != 1 {
+                return Err("array push expects exactly 1 argument".to_owned());
+            }
+            if args[0].kind() == Kind::SpreadElement {
+                return Err("array push does not support spread arguments".to_owned());
+            }
+            Ok(Some(ArrayMutation::Push { source, value: args[0] }))
+        }
+        "pop" => {
+            if !args.is_empty() {
+                return Err("array pop expects no arguments".to_owned());
+            }
+            Ok(Some(ArrayMutation::Pop { source, ty }))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn lower_array_mutation(
+    mutation: ArrayMutation,
+    destination: Option<String>,
+    types: &Types<'_>,
+) -> Result<Stmt, String> {
+    match mutation {
+        ArrayMutation::Push { source, value } => {
+            let value = lower_expr(value, types)?;
+            Ok(Stmt::ArrayPush { name: source, value, destination })
+        }
+        ArrayMutation::Pop { source, ty } => Ok(Stmt::ArrayPop { name: source, destination, ty }),
     }
 }
 
@@ -1615,7 +2199,11 @@ fn infer_expr_type(node: P<Node>, types: &Types<'_>) -> Option<Type> {
             if target.kind() == Kind::StringLiteral {
                 Some(Type::String)
             } else if target.kind() == Kind::Identifier {
-                match types.lookup(target.as_identifier().text()) {
+                let tuple_name = target.as_identifier().text();
+                if types.is_tuple(tuple_name) {
+                    return tuple_element_type(tuple_name, access.argument_expression(), types);
+                }
+                match types.lookup(tuple_name) {
                     Some(Type::StringArray | Type::String) => Some(Type::String),
                     Some(Type::BooleanArray) => Some(Type::Boolean),
                     _ => Some(Type::Number),
@@ -1718,6 +2306,9 @@ fn infer_expr_type(node: P<Node>, types: &Types<'_>) -> Option<Type> {
             {
                 let object = access.expression().as_identifier().text();
                 let property = access.name().as_identifier().text();
+                if let Some(field_type) = types.record_field(object, property) {
+                    return Some(field_type);
+                }
                 if property == "length"
                     || (object == "Math"
                         && matches!(
@@ -1751,6 +2342,14 @@ fn lower_block(node: P<Node>, types: &Types<'_>) -> Result<Vec<Stmt>, String> {
                     let name_node = declaration.as_variable_declaration().name();
                     if name_node.kind() == Kind::Identifier {
                         types.predeclare(name_node.as_identifier().text())?;
+                    } else if name_node.kind() == Kind::ArrayBindingPattern {
+                        for name in array_binding_names(name_node)? {
+                            types.predeclare(&name)?;
+                        }
+                    } else if name_node.kind() == Kind::ObjectBindingPattern {
+                        for (name, _) in object_binding_entries(name_node)? {
+                            types.predeclare(&name)?;
+                        }
                     }
                 }
             }
@@ -1910,9 +2509,7 @@ fn lower_stmt(node: P<Node>, types: &Types<'_>) -> Result<Vec<Stmt>, String> {
         | Kind::ExportDeclaration
         | Kind::ExportAssignment
         | Kind::NamespaceExportDeclaration => Vec::new(),
-        Kind::ForInStatement => {
-            return Err("for-in loops are not supported; use for or while".to_owned());
-        }
+        Kind::ForInStatement => lower_for_in_statement(node, &anns, types)?,
         Kind::ForOfStatement => lower_for_of_statement(node, &anns, types)?,
         Kind::BreakStatement => vec![Stmt::Break],
         Kind::ContinueStatement => vec![Stmt::Continue],
@@ -1936,12 +2533,388 @@ fn lower_variable_statement(node: P<Node>, types: &Types<'_>) -> Result<Vec<Stmt
     lower_variable_declaration_list(statement.declaration_list(), types)
 }
 
+fn array_binding_names(name_node: P<Node>) -> Result<Vec<String>, String> {
+    if name_node.kind() != Kind::ArrayBindingPattern {
+        return Err("expected an array binding pattern".to_owned());
+    }
+    let pattern = name_node.as_binding_pattern();
+    let mut names = Vec::new();
+    for element in pattern.elements().nodes() {
+        if element.kind() != Kind::BindingElement {
+            return Err("array destructuring elements must be identifiers".to_owned());
+        }
+        let binding = element.as_binding_element();
+        if binding.dot_dot_dot_token().is_some() {
+            return Err("rest elements in array destructuring are not supported".to_owned());
+        }
+        if binding.initializer().is_some() {
+            return Err("defaults in array destructuring are not supported".to_owned());
+        }
+        if binding.property_name().is_some() {
+            return Err("nested array destructuring is not supported".to_owned());
+        }
+        let Some(name_node) = binding.name() else {
+            return Err("array destructuring holes are not supported".to_owned());
+        };
+        if name_node.kind() != Kind::Identifier {
+            return Err("nested array destructuring is not supported".to_owned());
+        }
+        let name = name_node.as_identifier().text().to_owned();
+        validate_user_identifier(&name)?;
+        names.push(name);
+    }
+    if names.is_empty() {
+        return Err("empty array destructuring patterns are not supported".to_owned());
+    }
+    Ok(names)
+}
+
+fn object_binding_entries(name_node: P<Node>) -> Result<Vec<(String, String)>, String> {
+    if name_node.kind() != Kind::ObjectBindingPattern {
+        return Err("expected an object binding pattern".to_owned());
+    }
+    let pattern = name_node.as_binding_pattern();
+    let mut entries = Vec::new();
+    for element in pattern.elements().nodes() {
+        if element.kind() != Kind::BindingElement {
+            return Err("object destructuring elements must be identifiers".to_owned());
+        }
+        let binding = element.as_binding_element();
+        if binding.dot_dot_dot_token().is_some() {
+            return Err("rest elements in object destructuring are not supported".to_owned());
+        }
+        if binding.initializer().is_some() {
+            return Err("defaults in object destructuring are not supported".to_owned());
+        }
+        let Some(name_node) = binding.name() else {
+            return Err("object destructuring holes are not supported".to_owned());
+        };
+        if name_node.kind() != Kind::Identifier {
+            return Err("nested object destructuring is not supported".to_owned());
+        }
+        let target = name_node.as_identifier().text().to_owned();
+        validate_user_identifier(&target)?;
+        let key = match binding.property_name() {
+            Some(property) if property.kind() == Kind::Identifier => {
+                property.as_identifier().text().to_owned()
+            }
+            Some(_) => return Err("object destructuring keys must be identifiers".to_owned()),
+            None => target.clone(),
+        };
+        entries.push((target, key));
+    }
+    if entries.is_empty() {
+        return Err("empty object destructuring patterns are not supported".to_owned());
+    }
+    Ok(entries)
+}
+
+fn scalar_field_value(temp_name: &str, ty: Type) -> Result<Expr, String> {
+    match ty {
+        Type::Number => Ok(Expr::Num(NumExpr::Var(temp_name.to_owned()))),
+        Type::Boolean => Ok(Expr::Bool(BoolExpr::Var(temp_name.to_owned()))),
+        Type::String => Ok(Expr::Var(temp_name.to_owned())),
+        other => Err(format!("record field has unsupported type {other:?}")),
+    }
+}
+
+fn lower_object_destructuring(
+    declaration: &tsrs_ast::VariableDeclaration,
+    name_node: P<Node>,
+    types: &Types<'_>,
+) -> Result<Vec<Stmt>, String> {
+    let entries = object_binding_entries(name_node)?;
+    let Some(initializer) = declaration.initializer() else {
+        return Err("object destructuring declaration needs an initializer".to_owned());
+    };
+    let (inner, awaits) = skip_awaits(initializer);
+    if awaits > 0 {
+        return Err("awaited object destructuring initializers are not supported".to_owned());
+    }
+    if inner.kind() == Kind::ConditionalExpression {
+        return Err("conditional object destructuring initializers are not supported".to_owned());
+    }
+    let annotation = match declaration.type_() {
+        Some(type_node) if skip_type_parentheses(type_node).kind() == Kind::TypeLiteral => {
+            Some(record_type_shape(type_node)?)
+        }
+        Some(_) => {
+            return Err(
+                "object destructuring type annotations must be object type literals".to_owned()
+            );
+        }
+        None => None,
+    };
+    let mut statements = Vec::new();
+    let (shape, field_bindings) = if inner.kind() == Kind::ObjectLiteralExpression {
+        let (fields, shape) = lower_object_literal_fields(inner, types)?;
+        let mut bindings = BTreeMap::new();
+        for (field, value) in fields {
+            let ty = *shape
+                .get(&field)
+                .ok_or_else(|| format!("record property {field} has no known type"))?;
+            let temp = types.fresh(&format!("__tsrs_object_destructure_{field}"));
+            statements.push(Stmt::Let { name: temp.clone(), ty: Some(ty), value });
+            types.declare(&temp, ty);
+            bindings.insert(field, (temp, ty));
+        }
+        (shape, bindings)
+    } else if inner.kind() == Kind::Identifier {
+        let record_name = inner.as_identifier().text().to_owned();
+        types.ensure_initialized(&record_name)?;
+        if types.lookup(&record_name) != Some(Type::Record) {
+            return Err(
+                "object destructuring initializer must be an object literal or local record variable"
+                    .to_owned(),
+            );
+        }
+        let shape = types
+            .record_shape(&record_name)
+            .ok_or_else(|| format!("record {record_name} has no field layout"))?;
+        let mut bindings = BTreeMap::new();
+        for field in shape.keys() {
+            let (temp, ty) = types
+                .record_field_binding(&record_name, field)
+                .ok_or_else(|| format!("record {record_name} has no bound field {field}"))?;
+            bindings.insert(field.clone(), (temp, ty));
+        }
+        (shape, bindings)
+    } else {
+        return Err(
+            "object destructuring initializer must be an object literal or local record variable"
+                .to_owned(),
+        );
+    };
+    if let Some(annotation) = &annotation {
+        for (field, ty) in annotation {
+            match shape.get(field) {
+                Some(actual) if actual == ty => {}
+                _ => {
+                    return Err(format!(
+                        "object destructuring annotation for {field} does not match the initializer"
+                    ));
+                }
+            }
+        }
+    }
+    for (target, key) in entries {
+        let Some((temp, ty)) = field_bindings.get(&key) else {
+            return Err(format!("object destructuring has no property {key}"));
+        };
+        if let Some(annotation) = &annotation
+            && let Some(annotated) = annotation.get(&key)
+            && annotated != ty
+        {
+            return Err(format!(
+                "object destructuring annotation for {key} does not match the initializer"
+            ));
+        }
+        let value = scalar_field_value(temp, *ty)?;
+        statements.push(Stmt::Let { name: target.clone(), ty: Some(*ty), value });
+        types.declare(&target, *ty);
+    }
+    Ok(statements)
+}
+
+fn lower_array_destructuring(
+    declaration: &tsrs_ast::VariableDeclaration,
+    name_node: P<Node>,
+    types: &Types<'_>,
+) -> Result<Vec<Stmt>, String> {
+    let names = array_binding_names(name_node)?;
+    let Some(initializer) = declaration.initializer() else {
+        return Err("array destructuring declaration needs an initializer".to_owned());
+    };
+    let (inner, awaits) = skip_awaits(initializer);
+    if awaits > 0 {
+        return Err("awaited array destructuring initializers are not supported".to_owned());
+    }
+    if inner.kind() == Kind::ConditionalExpression {
+        return Err("conditional array destructuring initializers are not supported".to_owned());
+    }
+    let mut tuple_annotation = None;
+    let mut array_annotation = None;
+    if let Some(type_node) = declaration.type_() {
+        if let Some(elements) = tuple_type_elements(type_node, types)? {
+            if elements.len() != names.len() {
+                return Err(
+                    "tuple destructuring annotation length must match the pattern".to_owned()
+                );
+            }
+            tuple_annotation = Some(elements);
+        } else {
+            array_annotation = Some(lower_type(type_node)?);
+        }
+    }
+    if inner.kind() == Kind::Identifier {
+        let tuple_name = inner.as_identifier().text();
+        types.ensure_initialized(tuple_name)?;
+        if let Some(bindings) = types.tuple_bindings(tuple_name) {
+            if array_annotation.is_some() {
+                return Err("tuple destructuring cannot use an array type annotation".to_owned());
+            }
+            if names.len() > bindings.len() {
+                return Err("destructuring pattern has more elements than the tuple".to_owned());
+            }
+            let mut statements = Vec::new();
+            for (index, name) in names.iter().enumerate() {
+                let (temp, ty) = bindings[index].clone();
+                if let Some(annotation) = &tuple_annotation
+                    && annotation[index] != ty
+                {
+                    return Err(format!(
+                        "tuple destructuring annotation for element {index} does not match"
+                    ));
+                }
+                let value = scalar_field_value(&temp, ty)?;
+                statements.push(Stmt::Let { name: name.clone(), ty: Some(ty), value });
+                types.declare(name, ty);
+            }
+            return Ok(statements);
+        }
+    }
+    if inner.kind() == Kind::ArrayLiteralExpression {
+        let elements = inner.as_array_literal_expression().elements().nodes();
+        if names.len() > elements.len() {
+            return Err("destructuring pattern has more elements than the array literal".to_owned());
+        }
+        let mut statements = Vec::new();
+        let mut temps = Vec::new();
+        for element in elements {
+            let value = lower_expr(*element, types)?;
+            let ty = expr_type(&value, types).ok_or_else(|| {
+                "destructured array elements must have a known scalar type".to_owned()
+            })?;
+            if !matches!(ty, Type::Number | Type::Boolean | Type::String) {
+                return Err(
+                    "destructured array elements must be number, boolean or string".to_owned()
+                );
+            }
+            let temp = types.fresh("__tsrs_destructure_element");
+            statements.push(Stmt::Let { name: temp.clone(), ty: Some(ty), value });
+            types.declare(&temp, ty);
+            temps.push((temp, ty));
+        }
+        if let Some(annotation) = &array_annotation {
+            let expected = match annotation {
+                Type::NumberArray => Type::Number,
+                Type::StringArray => Type::String,
+                Type::BooleanArray => Type::Boolean,
+                other => {
+                    return Err(format!(
+                        "destructuring type annotation of type {other:?} is not supported"
+                    ));
+                }
+            };
+            if temps.iter().any(|(_, ty)| *ty != expected) {
+                return Err(
+                    "destructuring type annotation does not match the array literal".to_owned()
+                );
+            }
+        }
+        for (index, name) in names.iter().enumerate() {
+            let (temp, ty) = temps[index].clone();
+            if let Some(annotation) = &tuple_annotation
+                && annotation[index] != ty
+            {
+                return Err(format!(
+                    "tuple destructuring annotation for element {index} does not match"
+                ));
+            }
+            let value = scalar_field_value(&temp, ty)?;
+            statements.push(Stmt::Let { name: name.clone(), ty: Some(ty), value });
+            types.declare(name, ty);
+        }
+        return Ok(statements);
+    }
+    if tuple_annotation.is_some() {
+        return Err("tuple destructuring requires a tuple or array literal".to_owned());
+    }
+    let value = lower_expr(initializer, types)?;
+    let mut statements = Vec::new();
+    let temp_ty = match &value {
+        Expr::Var(name)
+            if matches!(
+                types.lookup(name),
+                Some(Type::NumberArray | Type::StringArray | Type::BooleanArray)
+            ) =>
+        {
+            None
+        }
+        Expr::Array(elements) if names.len() <= elements.len() => Some(Type::NumberArray),
+        Expr::StringArray(elements) if names.len() <= elements.len() => Some(Type::StringArray),
+        Expr::BoolArray(elements) if names.len() <= elements.len() => Some(Type::BooleanArray),
+        Expr::StringArray(_) | Expr::Array(_) | Expr::BoolArray(_) => {
+            return Err("destructuring pattern has more elements than the array literal".to_owned());
+        }
+        Expr::StringSplit { .. } => Some(Type::StringArray),
+        _ => {
+            return Err(
+                "array destructuring initializer must be an array literal or local array variable"
+                    .to_owned(),
+            );
+        }
+    };
+    let (source, source_type) = if let Some(array_type) = temp_ty {
+        let source = types.fresh("__tsrs_destructure");
+        statements.push(Stmt::Let { name: source.clone(), ty: Some(array_type), value });
+        types.declare(&source, array_type);
+        (source, array_type)
+    } else {
+        let Expr::Var(name) = &value else {
+            unreachable!("checked array variable above");
+        };
+        let source_type = types.lookup(name).expect("array variable has a known type");
+        (name.clone(), source_type)
+    };
+    if let Some(annotation) = array_annotation
+        && annotation != source_type
+    {
+        return Err(format!(
+            "destructuring type annotation does not match initializer type {source_type:?}"
+        ));
+    }
+    let element_type = match source_type {
+        Type::NumberArray => Type::Number,
+        Type::StringArray => Type::String,
+        Type::BooleanArray => Type::Boolean,
+        other => {
+            return Err(format!("cannot destructure array of type {other:?}"));
+        }
+    };
+    for (index, name) in names.into_iter().enumerate() {
+        let name_operand = StaticOperand { value: source.clone(), awaits: 0 };
+        let index_operand = StaticOperand { value: index, awaits: 0 };
+        let value = match source_type {
+            Type::NumberArray => {
+                Expr::Num(NumExpr::Index { name: name_operand, index: index_operand })
+            }
+            Type::StringArray => Expr::Index { name: name_operand, index: index_operand },
+            Type::BooleanArray => {
+                Expr::Bool(BoolExpr::ArrayIndex { name: name_operand, index: index_operand })
+            }
+            _ => unreachable!("element type checked above"),
+        };
+        statements.push(Stmt::Let { name: name.clone(), ty: Some(element_type), value });
+        types.declare(&name, element_type);
+    }
+    Ok(statements)
+}
+
 fn lower_variable_declaration_list(node: P<Node>, types: &Types<'_>) -> Result<Vec<Stmt>, String> {
     let list = node.as_variable_declaration_list();
     let mut statements = Vec::new();
     for declaration in list.declarations().nodes() {
         let declaration = declaration.as_variable_declaration();
         let name_node = declaration.name();
+        if name_node.kind() == Kind::ArrayBindingPattern {
+            statements.extend(lower_array_destructuring(declaration, name_node, types)?);
+            continue;
+        }
+        if name_node.kind() == Kind::ObjectBindingPattern {
+            statements.extend(lower_object_destructuring(declaration, name_node, types)?);
+            continue;
+        }
         if name_node.kind() != Kind::Identifier {
             return Err("destructuring declarations are not supported".to_owned());
         }
@@ -1950,11 +2923,146 @@ fn lower_variable_declaration_list(node: P<Node>, types: &Types<'_>) -> Result<V
         let Some(initializer) = declaration.initializer() else {
             return Err(format!("variable {name} needs an initializer"));
         };
+        let mut record_annotation = None;
+        let mut collection_annotation: Option<String> = None;
+        let tuple_annotation = match declaration.type_() {
+            Some(type_node) => tuple_type_elements(type_node, types)?,
+            None => None,
+        };
         let ty = match declaration.type_() {
+            Some(_) if tuple_annotation.is_some() => Some(Type::Record),
+            Some(type_node) if skip_type_parentheses(type_node).kind() == Kind::TypeLiteral => {
+                record_annotation = Some(record_type_shape(type_node)?);
+                Some(Type::Record)
+            }
+            Some(type_node) if collection_type_name(type_node).is_some() => {
+                collection_annotation = collection_type_name(type_node);
+                Some(Type::Record)
+            }
             Some(type_node) => Some(lower_type(type_node)?),
             None => None,
         };
         let initializer_kind = skip_awaits(initializer).0.kind();
+        if let Some(element_types) = tuple_annotation {
+            let (literal, awaits) = skip_awaits(initializer);
+            if awaits > 0 || literal.kind() != Kind::ArrayLiteralExpression {
+                return Err("tuple initializer must be an array literal".to_owned());
+            }
+            let elements = literal.as_array_literal_expression().elements().nodes();
+            if elements.len() != element_types.len() {
+                return Err(format!(
+                    "tuple initializer for {name} must have exactly {} elements",
+                    element_types.len()
+                ));
+            }
+            let mut tuple_fields = Vec::with_capacity(element_types.len());
+            for (index, (element, expected)) in
+                elements.iter().zip(element_types.iter()).enumerate()
+            {
+                if element.kind() == Kind::SpreadElement {
+                    return Err("tuple elements cannot use spread".to_owned());
+                }
+                let value = lower_expr(*element, types)?;
+                let actual = expr_type(&value, types).ok_or_else(|| {
+                    format!("tuple element {index} must have a known scalar type")
+                })?;
+                if actual != *expected {
+                    return Err(format!(
+                        "tuple element {index} for {name} does not match its type annotation"
+                    ));
+                }
+                let temp = types.fresh(&format!("__tsrs_tuple_{name}_{index}"));
+                statements.push(Stmt::Let { name: temp.clone(), ty: Some(*expected), value });
+                types.declare(&temp, *expected);
+                tuple_fields.push((temp, *expected));
+            }
+            types.declare_tuple(&name, tuple_fields);
+            continue;
+        }
+        if let Some(mutation) = array_mutation_call(initializer, types)? {
+            let result_ty = match &mutation {
+                ArrayMutation::Push { .. } => Type::Number,
+                ArrayMutation::Pop { ty, .. } => *ty,
+            };
+            let result_ty = match result_ty {
+                Type::NumberArray => Type::Number,
+                Type::StringArray => Type::String,
+                Type::BooleanArray => Type::Boolean,
+                other => other,
+            };
+            if let Some(annotation) = ty
+                && annotation != result_ty
+            {
+                return Err(format!(
+                    "array mutation result for {name} does not match its type annotation"
+                ));
+            }
+            types.declare(&name, result_ty);
+            statements.push(lower_array_mutation(mutation, Some(name), types)?);
+            continue;
+        }
+        if let Some((source, source_ty)) = array_spread_copy(initializer, types)? {
+            if let Some(annotation) = ty
+                && annotation != source_ty
+            {
+                return Err(format!("array copy for {name} does not match its type annotation"));
+            }
+            types.declare(&name, source_ty);
+            statements.push(Stmt::ArrayCopy { source, destination: name, ty: source_ty });
+            continue;
+        }
+        if let Some((mut init_statements, collection)) = collection_constructor(initializer, types)?
+        {
+            if record_annotation.is_some() {
+                return Err("collection initializers cannot use record type annotations".to_owned());
+            }
+            let expected = match &collection {
+                CollectionInit::Map(_) => "Map",
+                CollectionInit::Set(_) => "Set",
+            };
+            if let Some(annotation) = &collection_annotation
+                && annotation != expected
+            {
+                return Err(format!(
+                    "collection initializer for {name} does not match its {annotation} annotation"
+                ));
+            }
+            if let Some(annotation) = ty
+                && annotation != Type::Record
+            {
+                return Err(format!(
+                    "collection initializer for {name} does not match its type annotation"
+                ));
+            }
+            match collection {
+                CollectionInit::Map(entries) => types.declare_map(&name, entries),
+                CollectionInit::Set(keys) => types.declare_set(&name, keys),
+            }
+            statements.append(&mut init_statements);
+            continue;
+        }
+        if initializer_kind == Kind::ObjectLiteralExpression || ty == Some(Type::Record) {
+            let (fields, shape) = lower_object_literal_fields(initializer, types)?;
+            if let Some(annotation) = record_annotation
+                && annotation != shape
+            {
+                return Err(format!("record initializer for {name} does not match its annotation"));
+            }
+            let mut record_fields = BTreeMap::new();
+            let mut record_order = Vec::new();
+            for (field, value) in fields {
+                record_order.push(field.clone());
+                let field_type = *shape
+                    .get(&field)
+                    .ok_or_else(|| format!("record property {field} has no known type"))?;
+                let temp = types.fresh(&format!("__tsrs_record_{name}_{field}"));
+                statements.push(Stmt::Let { name: temp.clone(), ty: Some(field_type), value });
+                types.declare(&temp, field_type);
+                record_fields.insert(field, (temp, field_type));
+            }
+            types.declare_record(&name, shape, record_fields, record_order);
+            continue;
+        }
         if initializer_kind == Kind::ConditionalExpression {
             let ty = match ty {
                 Some(ty) => ty,
@@ -1968,7 +3076,7 @@ fn lower_variable_declaration_list(node: P<Node>, types: &Types<'_>) -> Result<V
                 Type::Number => Expr::Num(NumExpr::Const(0)),
                 Type::Boolean => Expr::Bool(BoolExpr::False),
                 Type::String => Expr::String(String::new()),
-                Type::NumberArray | Type::StringArray | Type::BooleanArray => {
+                Type::NumberArray | Type::StringArray | Type::BooleanArray | Type::Record => {
                     return Err(format!(
                         "conditional initializer for {name} cannot have array type"
                     ));
@@ -2044,6 +3152,9 @@ fn lower_expression_node(expression: P<Node>, types: &Types<'_>) -> Result<Vec<S
     } else {
         expression
     };
+    if let Some(mutation) = array_mutation_call(expression, types)? {
+        return Ok(vec![lower_array_mutation(mutation, None, types)?]);
+    }
     if expression.kind() == Kind::BinaryExpression {
         let binary = expression.as_binary_expression();
         let operator = binary.operator_token().kind();
@@ -2052,6 +3163,46 @@ fn lower_expression_node(expression: P<Node>, types: &Types<'_>) -> Result<Vec<S
             if left.kind() == Kind::Identifier {
                 let name = left.as_identifier().text().to_owned();
                 types.ensure_initialized(&name)?;
+                if types.lookup(&name) == Some(Type::Record) {
+                    let shape = types
+                        .record_shape(&name)
+                        .ok_or_else(|| format!("record {name} has no field layout"))?;
+                    let (fields, rhs_shape) = lower_object_literal_fields(binary.right(), types)?;
+                    if rhs_shape != shape {
+                        return Err(format!(
+                            "record assignment to {name} must provide the same fields and types"
+                        ));
+                    }
+                    let mut statements = Vec::new();
+                    let mut updates = Vec::new();
+                    for (field, value) in fields {
+                        let ty = *shape
+                            .get(&field)
+                            .ok_or_else(|| format!("record property {field} has no known type"))?;
+                        let temp = types.fresh(&format!("__tsrs_record_assign_{name}_{field}"));
+                        statements.push(Stmt::Let { name: temp.clone(), ty: Some(ty), value });
+                        types.declare(&temp, ty);
+                        let Some((old, old_ty)) = types.record_field_binding(&name, &field) else {
+                            return Err(format!("record {name} has no bound field {field}"));
+                        };
+                        if old_ty != ty {
+                            return Err(format!("record field {name}.{field} changed its type"));
+                        }
+                        let value = match ty {
+                            Type::Number => Expr::Num(NumExpr::Var(temp)),
+                            Type::Boolean => Expr::Bool(BoolExpr::Var(temp)),
+                            Type::String => Expr::Var(temp),
+                            other => {
+                                return Err(format!(
+                                    "record field {name}.{field} has unsupported type {other:?}"
+                                ));
+                            }
+                        };
+                        updates.push(Stmt::Assign { name: old, value });
+                    }
+                    statements.extend(updates);
+                    return Ok(statements);
+                }
                 return Ok(vec![lower_value_statement(binary.right(), types, |value| {
                     Stmt::Assign { name: name.clone(), value }
                 })?]);
@@ -2062,7 +3213,40 @@ fn lower_expression_node(expression: P<Node>, types: &Types<'_>) -> Result<Vec<S
                     return Err("array assignment target must be an identifier".to_owned());
                 };
                 types.ensure_initialized(&name.value)?;
-                let index = array_index(access.argument_expression())?;
+                if types.is_tuple(&name.value) {
+                    return Err("tuple elements cannot be assigned".to_owned());
+                }
+                let argument = access.argument_expression();
+                let array_type = types.lookup(&name.value);
+                if matches!(array_type, Some(Type::NumberArray | Type::BooleanArray)) {
+                    if let Some(index) = try_array_index_literal(argument)? {
+                        return Ok(vec![lower_value_statement(binary.right(), types, |value| {
+                            Stmt::AssignIndex { name: name.clone(), index, value }
+                        })?]);
+                    }
+                    if name.awaits > 0 || skip_awaits(argument).1 > 0 {
+                        return Err("awaited dynamic array indices are not supported".to_owned());
+                    }
+                    let index_expr = lower_num_expr(argument, types)?;
+                    let temp = types.fresh("__tsrs_index");
+                    let mut statements = vec![Stmt::Let {
+                        name: temp.clone(),
+                        ty: Some(Type::Number),
+                        value: Expr::Num(index_expr),
+                    }];
+                    types.declare(&temp, Type::Number);
+                    let span = types.span(expression);
+                    statements.push(lower_value_statement(binary.right(), types, |value| {
+                        Stmt::AssignDynamicIndex {
+                            name: name.clone(),
+                            index: Box::new(NumExpr::Var(temp.clone())),
+                            value,
+                            span,
+                        }
+                    })?);
+                    return Ok(statements);
+                }
+                let index = array_index(argument)?;
                 return Ok(vec![lower_value_statement(binary.right(), types, |value| {
                     Stmt::AssignIndex { name: name.clone(), index, value }
                 })?]);
@@ -2364,9 +3548,95 @@ fn lower_for_of_statement(
     Ok(statements)
 }
 
+fn lower_for_in_statement(
+    node: P<Node>,
+    anns: &[Annotation],
+    types: &Types<'_>,
+) -> Result<Vec<Stmt>, String> {
+    let statement = node.as_for_in_or_of_statement();
+    if anns.iter().any(|annotation| {
+        matches!(annotation.kind, AnnotationKind::Invariant | AnnotationKind::Decreases)
+    }) {
+        return Err("loop annotations on for-in are not supported".to_owned());
+    }
+    let initializer = statement.initializer();
+    if initializer.kind() != Kind::VariableDeclarationList {
+        return Err("for-in initializer must be a variable declaration".to_owned());
+    }
+    let list = initializer.as_variable_declaration_list();
+    let declarations = list.declarations().nodes();
+    if declarations.len() != 1 {
+        return Err("for-in must declare exactly one variable".to_owned());
+    }
+    let declaration = declarations[0].as_variable_declaration();
+    if declaration.initializer().is_some() {
+        return Err("for-in loop variable must not have an initializer".to_owned());
+    }
+    if declaration.type_().is_some() {
+        return Err("for-in loop variable must not have a type annotation".to_owned());
+    }
+    let name_node = declaration.name();
+    if name_node.kind() != Kind::Identifier {
+        return Err("for-in loop variable must be an identifier".to_owned());
+    }
+    let name = name_node.as_identifier().text().to_owned();
+    validate_user_identifier(&name)?;
+    let (iterable, awaits) = skip_awaits(statement.expression());
+    if awaits > 0 {
+        return Err("awaited for-in iterables are not supported".to_owned());
+    }
+    if iterable.kind() != Kind::Identifier {
+        return Err("for-in iterable must be a local record variable".to_owned());
+    }
+    let record_name = iterable.as_identifier().text().to_owned();
+    types.ensure_initialized(&record_name)?;
+    let Some(keys) = types.record_keys(&record_name) else {
+        return Err("for-in iterable must be a local record variable".to_owned());
+    };
+    let offset = types.first_code_offset(node);
+    let keys_name = types.fresh(&format!("__tsrs_forin_keys_{offset}"));
+    let mut statements = vec![Stmt::Let {
+        name: keys_name.clone(),
+        ty: Some(Type::StringArray),
+        value: Expr::StringArray(keys.into_iter().map(StringExpr::Const).collect()),
+    }];
+    types.declare(&keys_name, Type::StringArray);
+    types.push_scope();
+    types.declare(&name, Type::String);
+    let user_body = lower_branch(statement.statement(), types);
+    types.pop_scope();
+    let user_body = user_body?;
+    validate_restricted_calls(&user_body, types.functions, false)?;
+    let done_name = types.fresh(&format!("__tsrs_forin_done_{offset}"));
+    let skip_name = types.fresh(&format!("__tsrs_forin_skip_{offset}"));
+    statements.push(Stmt::Let {
+        name: done_name.clone(),
+        ty: None,
+        value: Expr::Bool(BoolExpr::False),
+    });
+    statements.push(Stmt::Let {
+        name: skip_name.clone(),
+        ty: None,
+        value: Expr::Bool(BoolExpr::False),
+    });
+    let body = rewrite_for_of_control(&user_body, &done_name, &skip_name, 0);
+    statements.push(Stmt::ForOfVar {
+        is_await: false,
+        name,
+        iterable: StaticOperand { value: keys_name, awaits: 0 },
+        done: done_name,
+        skip: skip_name,
+        body,
+    });
+    Ok(statements)
+}
+
 fn contains_assign_index(stmts: &[Stmt], name: &str) -> bool {
     stmts.iter().any(|stmt| match stmt {
-        Stmt::AssignIndex { name: target, .. } => target.value == name,
+        Stmt::AssignIndex { name: target, .. }
+        | Stmt::AssignDynamicIndex { name: target, .. }
+        | Stmt::ArrayPush { name: target, .. }
+        | Stmt::ArrayPop { name: target, .. } => target.value == name,
         Stmt::If { then_branch, else_branch, .. } => {
             contains_assign_index(then_branch, name) || contains_assign_index(else_branch, name)
         }
@@ -2474,9 +3744,13 @@ fn contains_for_of_control(stmt: &Stmt, loop_depth: usize) -> bool {
         // Transfer through `try`/`finally` is modeled with native `break` and
         // `continue`; only direct loop transfers use the generated flags.
         Stmt::Try { .. }
+        | Stmt::ArrayCopy { .. }
+        | Stmt::ArrayPush { .. }
+        | Stmt::ArrayPop { .. }
         | Stmt::Let { .. }
         | Stmt::Assign { .. }
         | Stmt::AssignIndex { .. }
+        | Stmt::AssignDynamicIndex { .. }
         | Stmt::Return(..)
         | Stmt::Throw(_)
         | Stmt::Assert(..)
@@ -2852,6 +4126,7 @@ fn is_user_call(name: &str, signatures: &BTreeMap<String, Signature>) -> bool {
 fn user_call_in_bool(expression: &BoolExpr, signatures: &BTreeMap<String, Signature>) -> bool {
     match expression {
         BoolExpr::Await(value) | BoolExpr::Not(value) => user_call_in_bool(value, signatures),
+        BoolExpr::DynamicIndex { index, .. } => user_call_in_num(index, signatures),
         BoolExpr::True | BoolExpr::False | BoolExpr::Var(_) | BoolExpr::ArrayIndex { .. } => false,
         BoolExpr::And(left, right)
         | BoolExpr::Or(left, right)
@@ -2885,6 +4160,7 @@ fn user_call_in_bool(expression: &BoolExpr, signatures: &BTreeMap<String, Signat
 fn user_call_in_num(expression: &NumExpr, signatures: &BTreeMap<String, Signature>) -> bool {
     match expression {
         NumExpr::Await(value) | NumExpr::Neg(value) => user_call_in_num(value, signatures),
+        NumExpr::DynamicIndex { index, .. } => user_call_in_num(index, signatures),
         NumExpr::Const(_) | NumExpr::Var(_) | NumExpr::Index { .. } | NumExpr::Length { .. } => {
             false
         }
@@ -2931,7 +4207,11 @@ fn user_call_in_string(expression: &StringExpr, signatures: &BTreeMap<String, Si
 fn user_call_in_expr(expression: &Expr, signatures: &BTreeMap<String, Signature>) -> bool {
     match expression {
         Expr::Await(value) => user_call_in_expr(value, signatures),
-        Expr::Var(_) | Expr::String(_) | Expr::Index { .. } | Expr::Error(_) => false,
+        Expr::Var(_)
+        | Expr::String(_)
+        | Expr::Index { .. }
+        | Expr::Error(_)
+        | Expr::Field { .. } => false,
         Expr::Num(value) => user_call_in_num(value, signatures),
         Expr::Bool(value) => user_call_in_bool(value, signatures),
         Expr::Call { name, args, .. } => {
@@ -2943,6 +4223,9 @@ fn user_call_in_expr(expression: &Expr, signatures: &BTreeMap<String, Signature>
         }
         Expr::BoolArray(elements) => {
             elements.iter().any(|element| user_call_in_expr(element, signatures))
+        }
+        Expr::Record(fields) => {
+            fields.iter().any(|(_, value)| user_call_in_expr(value, signatures))
         }
         Expr::StringArray(elements) => {
             elements.iter().any(|element| user_call_in_string(element, signatures))
@@ -2969,7 +4252,11 @@ fn validate_restricted_call_expr(
 ) -> Result<(), String> {
     match expression {
         Expr::Await(value) => validate_restricted_call_expr(value, signatures, in_try),
-        Expr::Var(_) | Expr::String(_) | Expr::Index { .. } | Expr::Error(_) => Ok(()),
+        Expr::Var(_)
+        | Expr::String(_)
+        | Expr::Index { .. }
+        | Expr::Error(_)
+        | Expr::Field { .. } => Ok(()),
         Expr::Num(value) => validate_restricted_call_num(value, signatures, in_try),
         Expr::Bool(value) => validate_restricted_call_bool(value, signatures, in_try),
         Expr::Call { name, args, .. } => {
@@ -2986,6 +4273,12 @@ fn validate_restricted_call_expr(
         Expr::Array(elements) | Expr::BoolArray(elements) => {
             for element in elements {
                 validate_restricted_call_expr(element, signatures, in_try)?;
+            }
+            Ok(())
+        }
+        Expr::Record(fields) => {
+            for (_, value) in fields {
+                validate_restricted_call_expr(value, signatures, in_try)?;
             }
             Ok(())
         }
@@ -3024,6 +4317,9 @@ fn validate_restricted_call_num(
     match expression {
         NumExpr::Await(value) | NumExpr::Neg(value) => {
             validate_restricted_call_num(value, signatures, in_try)
+        }
+        NumExpr::DynamicIndex { index, .. } => {
+            validate_restricted_call_num(index, signatures, in_try)
         }
         NumExpr::Const(_) | NumExpr::Var(_) | NumExpr::Index { .. } | NumExpr::Length { .. } => {
             Ok(())
@@ -3070,6 +4366,9 @@ fn validate_restricted_call_bool(
     match expression {
         BoolExpr::Await(value) | BoolExpr::Not(value) => {
             validate_restricted_call_bool(value, signatures, in_try)
+        }
+        BoolExpr::DynamicIndex { index, .. } => {
+            validate_restricted_call_num(index, signatures, in_try)
         }
         BoolExpr::True | BoolExpr::False | BoolExpr::Var(_) | BoolExpr::ArrayIndex { .. } => Ok(()),
         BoolExpr::And(left, right)
@@ -3147,6 +4446,11 @@ fn validate_restricted_calls_stmt(
         Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::AssignIndex { value, .. } => {
             validate_restricted_call_expr(value, signatures, in_try)
         }
+        Stmt::AssignDynamicIndex { index, value, .. } => {
+            validate_restricted_call_num(index, signatures, in_try)?;
+            validate_restricted_call_expr(value, signatures, in_try)
+        }
+        Stmt::ArrayPush { value, .. } => validate_restricted_call_expr(value, signatures, in_try),
         Stmt::If { cond, then_branch, else_branch } => {
             validate_restricted_call_bool(cond, signatures, in_try)?;
             validate_restricted_calls(then_branch, signatures, in_try)?;
@@ -3177,7 +4481,11 @@ fn validate_restricted_calls_stmt(
         Stmt::Assert(formula, _) | Stmt::Assume(formula, _) => {
             validate_restricted_call_bool(formula, signatures, in_try)
         }
-        Stmt::Return(None, _) | Stmt::Break | Stmt::Continue => Ok(()),
+        Stmt::ArrayCopy { .. }
+        | Stmt::ArrayPop { .. }
+        | Stmt::Return(None, _)
+        | Stmt::Break
+        | Stmt::Continue => Ok(()),
     }
 }
 
@@ -3293,8 +4601,18 @@ fn collect_stmt_targets(stmts: &[Stmt], targets: &mut BTreeSet<String>) {
             Stmt::Assign { name, .. } => {
                 targets.insert(name.clone());
             }
-            Stmt::AssignIndex { name, .. } => {
+            Stmt::AssignIndex { name, .. } | Stmt::AssignDynamicIndex { name, .. } => {
                 targets.insert(name.value.clone());
+            }
+            Stmt::ArrayCopy { destination, .. } => {
+                targets.insert(destination.clone());
+            }
+            Stmt::ArrayPush { name, destination, .. }
+            | Stmt::ArrayPop { name, destination, .. } => {
+                targets.insert(name.value.clone());
+                if let Some(destination) = destination {
+                    targets.insert(destination.clone());
+                }
             }
             Stmt::While { body, .. } | Stmt::ForOfVar { body, .. } => {
                 collect_stmt_targets(body, targets);
@@ -3404,6 +4722,16 @@ fn lower_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
         Kind::Identifier => {
             let name = node.as_identifier().text();
             types.ensure_initialized(name)?;
+            if types.lookup(name) == Some(Type::Record) {
+                if types.is_tuple(name) {
+                    return Err(format!(
+                        "tuple variable {name} cannot be used as a value; access its elements"
+                    ));
+                }
+                return Err(format!(
+                    "record variable {name} cannot be used as a value; access its fields"
+                ));
+            }
             Ok(Expr::Var(name.to_owned()))
         }
         Kind::TrueKeyword => Ok(Expr::Bool(BoolExpr::True)),
@@ -3432,6 +4760,64 @@ fn lower_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
         Kind::CallExpression => {
             let call = node.as_call_expression();
             let callee = call.expression();
+            if callee.kind() == Kind::PropertyAccessExpression {
+                let access = callee.as_property_access_expression();
+                if access.question_dot_token().is_some() {
+                    return Err("optional chaining is not supported".to_owned());
+                }
+                let object = access.expression();
+                let property = access.name();
+                if object.kind() == Kind::Identifier && property.kind() == Kind::Identifier {
+                    let object_name = object.as_identifier().text();
+                    let method = property.as_identifier().text();
+                    let args = call.arguments().nodes();
+                    if types.is_map(object_name) && matches!(method, "get" | "has") {
+                        if args.len() != 1 {
+                            return Err(format!(
+                                "Map method {method} expects exactly one argument"
+                            ));
+                        }
+                        let Some(key) = scalar_literal_key(args[0], types)? else {
+                            return Err("Map lookups require a scalar literal key".to_owned());
+                        };
+                        types.ensure_initialized(object_name)?;
+                        if method == "has" {
+                            let present = types.map_has_key(object_name, &key).unwrap_or(false);
+                            return Ok(Expr::Bool(if present {
+                                BoolExpr::True
+                            } else {
+                                BoolExpr::False
+                            }));
+                        }
+                        let Some((temp, ty)) = types.map_entry(object_name, &key) else {
+                            return Err(format!("Map key {key} is not known for {object_name}"));
+                        };
+                        return match ty {
+                            Type::Number => Ok(Expr::Num(NumExpr::Var(temp))),
+                            Type::Boolean => Ok(Expr::Bool(BoolExpr::Var(temp))),
+                            Type::String => Ok(Expr::Var(temp)),
+                            other => Err(format!("Map values of type {other:?} are unsupported")),
+                        };
+                    }
+                    if types.is_set(object_name) && method == "has" {
+                        if args.len() != 1 {
+                            return Err("Set has expects exactly one argument".to_owned());
+                        }
+                        let Some(key) = scalar_literal_key(args[0], types)? else {
+                            return Err(
+                                "Set membership tests require a scalar literal element".to_owned()
+                            );
+                        };
+                        types.ensure_initialized(object_name)?;
+                        let present = types.set_has_key(object_name, &key).unwrap_or(false);
+                        return Ok(Expr::Bool(if present {
+                            BoolExpr::True
+                        } else {
+                            BoolExpr::False
+                        }));
+                    }
+                }
+            }
             if callee.kind() == Kind::PropertyAccessExpression {
                 let access = callee.as_property_access_expression();
                 if access.question_dot_token().is_some() {
@@ -3545,8 +4931,29 @@ fn lower_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
         Kind::ElementAccessExpression => {
             let access = node.as_element_access_expression();
             let array = access.expression();
-            let index = array_index(access.argument_expression())?;
+            let argument = access.argument_expression();
+            if let Some(name) = local_operand(array)
+                && types.is_tuple(&name.value)
+            {
+                if name.awaits > 0 || skip_awaits(argument).1 > 0 {
+                    return Err("awaited tuple indexing is not supported".to_owned());
+                }
+                let index = array_index(argument)?;
+                let bindings = types
+                    .tuple_bindings(&name.value)
+                    .ok_or_else(|| format!("tuple {} has no element layout", name.value))?;
+                let Some((temp, ty)) = bindings.get(index.value) else {
+                    return Err(format!(
+                        "tuple index {} out of bounds for {} (length {})",
+                        index.value,
+                        name.value,
+                        bindings.len()
+                    ));
+                };
+                return scalar_field_value(temp, *ty);
+            }
             if array.kind() == Kind::StringLiteral {
+                let index = array_index(argument)?;
                 if index.awaits > 0 {
                     return Err("awaited string literal indexing is not supported".to_owned());
                 }
@@ -3562,11 +4969,39 @@ fn lower_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
                 return Ok(Expr::String(indexed));
             }
             if let Some(name) = local_operand(array) {
-                if types.lookup(&name.value) == Some(Type::BooleanArray) {
-                    return Ok(Expr::Bool(BoolExpr::ArrayIndex { name, index }));
+                let array_type = types.lookup(&name.value);
+                if matches!(array_type, Some(Type::NumberArray | Type::BooleanArray)) {
+                    let Some(index) = try_array_index_literal(argument)? else {
+                        if name.awaits > 0 || skip_awaits(argument).1 > 0 {
+                            return Err(
+                                "awaited dynamic array indices are not supported".to_owned()
+                            );
+                        }
+                        let index = lower_num_expr(argument, types)?;
+                        let span = types.span(node);
+                        return match array_type {
+                            Some(Type::NumberArray) => Ok(Expr::Num(NumExpr::DynamicIndex {
+                                name,
+                                index: Box::new(index),
+                                span,
+                            })),
+                            Some(Type::BooleanArray) => Ok(Expr::Bool(BoolExpr::DynamicIndex {
+                                name,
+                                index: Box::new(index),
+                                span,
+                            })),
+                            _ => unreachable!("array type checked above"),
+                        };
+                    };
+                    if array_type == Some(Type::BooleanArray) {
+                        return Ok(Expr::Bool(BoolExpr::ArrayIndex { name, index }));
+                    }
+                    return Ok(Expr::Index { name, index });
                 }
+                let index = array_index(argument)?;
                 return Ok(Expr::Index { name, index });
             }
+            let index = array_index(argument)?;
             let array_value = lower_expr(array, types)?;
             if expr_to_string_array_expr(&array_value).is_none() {
                 return Err("index access target must be an identifier".to_owned());
@@ -3577,6 +5012,41 @@ fn lower_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
             let access = node.as_property_access_expression();
             let object = access.expression();
             let property = access.name();
+            if object.kind() == Kind::Identifier && property.kind() == Kind::Identifier {
+                let object_name = object.as_identifier().text();
+                let property_name = property.as_identifier().text();
+                if let Some((temp, field_type)) =
+                    types.record_field_binding(object_name, property_name)
+                {
+                    types.ensure_initialized(object_name)?;
+                    return Ok(match field_type {
+                        Type::Number => Expr::Num(NumExpr::Var(temp)),
+                        Type::Boolean => Expr::Bool(BoolExpr::Var(temp)),
+                        Type::String => Expr::Var(temp),
+                        other => {
+                            return Err(format!(
+                                "record field {object_name}.{property_name} has unsupported type {other:?}"
+                            ));
+                        }
+                    });
+                }
+                if property_name == "size" {
+                    if let Some(size) = types.map_size(object_name) {
+                        types.ensure_initialized(object_name)?;
+                        return Ok(Expr::Num(NumExpr::Const(size as i128)));
+                    }
+                    if let Some(size) = types.set_size(object_name) {
+                        types.ensure_initialized(object_name)?;
+                        return Ok(Expr::Num(NumExpr::Const(size as i128)));
+                    }
+                }
+                if let Some(bindings) = types.tuple_bindings(object_name)
+                    && property_name == "length"
+                {
+                    types.ensure_initialized(object_name)?;
+                    return Ok(Expr::Num(NumExpr::Const(bindings.len() as i128)));
+                }
+            }
             if object.kind() == Kind::Identifier && property.kind() == Kind::Identifier {
                 let object_name = object.as_identifier().text();
                 let property_name = property.as_identifier().text();
@@ -3627,6 +5097,28 @@ fn array_index(node: P<Node>) -> Result<StaticOperand<usize>, String> {
     Ok(StaticOperand { value, awaits })
 }
 
+fn try_array_index_literal(node: P<Node>) -> Result<Option<StaticOperand<usize>>, String> {
+    let (node, awaits) = skip_awaits(node);
+    match node.kind() {
+        Kind::NumericLiteral => {
+            let text = node.as_numeric_literal().text();
+            let value = text
+                .parse::<usize>()
+                .map_err(|_| "array index must be a non-negative integer".to_owned())?;
+            Ok(Some(StaticOperand { value, awaits }))
+        }
+        Kind::PrefixUnaryExpression
+            if matches!(
+                node.as_prefix_unary_expression().operator(),
+                Kind::MinusToken | Kind::PlusToken
+            ) =>
+        {
+            Err("array index must be a non-negative integer".to_owned())
+        }
+        _ => Ok(None),
+    }
+}
+
 fn lower_call_name(callee: P<Node>, types: &Types<'_>) -> Result<String, String> {
     if callee.kind() == Kind::Identifier {
         return Ok(types.resolve_call_name(callee.as_identifier().text()));
@@ -3646,7 +5138,9 @@ fn lower_call_name(callee: P<Node>, types: &Types<'_>) -> Result<String, String>
         }
         let object_name = object.as_identifier().text();
         let method = property.as_identifier().text();
-        if let Some(exports) = types.namespaces.get(object_name) {
+        if !types.is_bound(object_name)
+            && let Some(exports) = types.namespaces.get(object_name)
+        {
             return exports.get(method).cloned().ok_or_else(|| {
                 format!("namespace {object_name} has no exported function {method}")
             });
@@ -3955,6 +5449,21 @@ fn lower_string_expr(node: P<Node>, types: &Types<'_>) -> Option<StringExpr> {
             let right = lower_string_expr(binary.right(), types)?;
             Some(StringExpr::Concat(Box::new(left), Box::new(right)))
         }
+        Kind::PropertyAccessExpression => {
+            let access = node.as_property_access_expression();
+            let object = access.expression();
+            let property = access.name();
+            if object.kind() == Kind::Identifier && property.kind() == Kind::Identifier {
+                let (temp, field_type) = types.record_field_binding(
+                    object.as_identifier().text(),
+                    property.as_identifier().text(),
+                )?;
+                if field_type == Type::String {
+                    return Some(StringExpr::Var(temp));
+                }
+            }
+            None
+        }
         Kind::ElementAccessExpression => {
             let access = node.as_element_access_expression();
             let target = access.expression();
@@ -3968,6 +5477,18 @@ fn lower_string_expr(node: P<Node>, types: &Types<'_>) -> Option<StringExpr> {
                     .map(StringExpr::Const);
             }
             if let Some(name) = local_operand(target) {
+                if types.is_tuple(&name.value) {
+                    let index = array_index(access.argument_expression()).ok()?;
+                    if name.awaits > 0 || index.awaits > 0 {
+                        return None;
+                    }
+                    let bindings = types.tuple_bindings(&name.value)?;
+                    let (temp, ty) = bindings.get(index.value)?;
+                    if *ty == Type::String {
+                        return Some(StringExpr::Var(temp.clone()));
+                    }
+                    return None;
+                }
                 return Some(StringExpr::Index { name, index });
             }
             let array_expr = lower_string_array_expr(target, types)?;
@@ -4064,7 +5585,10 @@ fn lower_bool_expr(node: P<Node>, types: &Types<'_>) -> Result<BoolExpr, String>
                 other => Err(format!("unsupported boolean binary operator {other:?}")),
             }
         }
-        Kind::CallExpression | Kind::ElementAccessExpression | Kind::ConditionalExpression => {
+        Kind::CallExpression
+        | Kind::ElementAccessExpression
+        | Kind::PropertyAccessExpression
+        | Kind::ConditionalExpression => {
             let expression = lower_expr(node, types)?;
             expr_to_bool(expression)
         }
@@ -4181,6 +5705,9 @@ fn expr_to_bool(expression: Expr) -> Result<BoolExpr, String> {
         Expr::Array(_) | Expr::BoolArray(_) => {
             Err("an array is not a boolean expression".to_owned())
         }
+        Expr::Record(_) | Expr::Field { .. } => {
+            Err("an object is not a boolean expression".to_owned())
+        }
         Expr::StringArray(_) | Expr::StringSplit { .. } => {
             Err("a string array is not a boolean expression".to_owned())
         }
@@ -4212,6 +5739,9 @@ fn expr_to_num(expression: Expr) -> Result<NumExpr, String> {
         Expr::Bool(_) => Err("expected a numeric expression".to_owned()),
         Expr::Array(_) | Expr::BoolArray(_) => {
             Err("an array is not a numeric expression".to_owned())
+        }
+        Expr::Record(_) | Expr::Field { .. } => {
+            Err("an object is not a numeric expression".to_owned())
         }
         Expr::StringArray(_) | Expr::StringSplit { .. } => {
             Err("a string array is not a numeric expression".to_owned())
@@ -4258,6 +5788,8 @@ fn expr_to_string_expr(expression: &Expr) -> Option<StringExpr> {
         | Expr::Bool(_)
         | Expr::Array(_)
         | Expr::BoolArray(_)
+        | Expr::Record(_)
+        | Expr::Field { .. }
         | Expr::StringArray(_)
         | Expr::StringSplit { .. }
         | Expr::DynamicError(_)
@@ -4313,6 +5845,8 @@ fn is_definitely_string_expr(expression: &Expr) -> bool {
         | Expr::Bool(_)
         | Expr::Array(_)
         | Expr::BoolArray(_)
+        | Expr::Record(_)
+        | Expr::Field { .. }
         | Expr::StringArray(_)
         | Expr::StringSplit { .. }
         | Expr::Index { .. }
@@ -4333,6 +5867,8 @@ fn expr_type(expression: &Expr, types: &Types<'_>) -> Option<Type> {
         Expr::Array(_) => Some(Type::NumberArray),
         Expr::BoolArray(_) => Some(Type::BooleanArray),
         Expr::StringArray(_) | Expr::StringSplit { .. } => Some(Type::StringArray),
+        Expr::Record(_) => Some(Type::Record),
+        Expr::Field { name, field } => types.record_field(name, field),
         Expr::Index { name, .. } => match types.lookup(&name.value) {
             Some(Type::String | Type::StringArray) => Some(Type::String),
             Some(Type::NumberArray) => Some(Type::Number),
@@ -4454,7 +5990,11 @@ fn node_type(node: P<Node>, types: &Types<'_>) -> Option<Type> {
             let access = node.as_element_access_expression();
             let target = skip_awaits(access.expression()).0;
             if target.kind() == Kind::Identifier {
-                match types.lookup(target.as_identifier().text()) {
+                let tuple_name = target.as_identifier().text();
+                if types.is_tuple(tuple_name) {
+                    return tuple_element_type(tuple_name, access.argument_expression(), types);
+                }
+                match types.lookup(tuple_name) {
                     Some(Type::String | Type::StringArray) => Some(Type::String),
                     Some(Type::NumberArray) => Some(Type::Number),
                     Some(Type::BooleanArray) => Some(Type::Boolean),
@@ -4472,6 +6012,12 @@ fn node_type(node: P<Node>, types: &Types<'_>) -> Option<Type> {
             let property = access.name();
             if property.kind() == Kind::Identifier {
                 let property_name = property.as_identifier().text();
+                if object.kind() == Kind::Identifier
+                    && let Some(field_type) =
+                        types.record_field(object.as_identifier().text(), property_name)
+                {
+                    return Some(field_type);
+                }
                 if property_name == "length" {
                     return Some(Type::Number);
                 }

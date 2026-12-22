@@ -80,6 +80,25 @@ fn collect_stmt_bindings(statements: &[Stmt], bindings: &mut BTreeSet<String>) {
                 bindings.insert(name.value.clone());
                 collect_expr_bindings(value, bindings);
             }
+            Stmt::AssignDynamicIndex { name, index, value, .. } => {
+                bindings.insert(name.value.clone());
+                collect_num_bindings(index, bindings);
+                collect_expr_bindings(value, bindings);
+            }
+            Stmt::ArrayCopy { destination, .. } => {
+                bindings.insert(destination.clone());
+            }
+            Stmt::ArrayPush { value, destination, .. } => {
+                if let Some(destination) = destination {
+                    bindings.insert(destination.clone());
+                }
+                collect_expr_bindings(value, bindings);
+            }
+            Stmt::ArrayPop { destination, .. } => {
+                if let Some(destination) = destination {
+                    bindings.insert(destination.clone());
+                }
+            }
             Stmt::If { then_branch, else_branch, .. } => {
                 collect_stmt_bindings(then_branch, bindings);
                 collect_stmt_bindings(else_branch, bindings);
@@ -155,7 +174,16 @@ fn collect_expr_bindings(expression: &Expr, bindings: &mut BTreeSet<String>) {
         Expr::StringValue(value) | Expr::DynamicError(value) => {
             collect_string_bindings(value, bindings);
         }
-        Expr::Var(_) | Expr::Error(_) | Expr::String(_) | Expr::Index { .. } => {}
+        Expr::Record(fields) => {
+            for (_, value) in fields {
+                collect_expr_bindings(value, bindings);
+            }
+        }
+        Expr::Field { .. }
+        | Expr::Var(_)
+        | Expr::Error(_)
+        | Expr::String(_)
+        | Expr::Index { .. } => {}
     }
 }
 
@@ -180,6 +208,7 @@ fn collect_num_bindings(expression: &NumExpr, bindings: &mut BTreeSet<String>) {
             collect_num_bindings(then_value, bindings);
             collect_num_bindings(else_value, bindings);
         }
+        NumExpr::DynamicIndex { index, .. } => collect_num_bindings(index, bindings),
         NumExpr::Const(_) | NumExpr::Var(_) | NumExpr::Index { .. } | NumExpr::Length { .. } => {}
     }
 }
@@ -218,6 +247,7 @@ fn collect_bool_bindings(expression: &BoolExpr, bindings: &mut BTreeSet<String>)
             collect_bool_bindings(then_value, bindings);
             collect_bool_bindings(else_value, bindings);
         }
+        BoolExpr::DynamicIndex { index, .. } => collect_num_bindings(index, bindings),
         BoolExpr::ArrayIndex { .. } | BoolExpr::True | BoolExpr::False | BoolExpr::Var(_) => {}
     }
 }
@@ -271,6 +301,7 @@ fn ts_type(factory: &NodeFactory, ty: Type) -> P<Node> {
         Type::BooleanArray => {
             factory.new_array_type_node(factory.new_keyword_type_node(Kind::BooleanKeyword))
         }
+        Type::Record => factory.new_keyword_type_node(Kind::ObjectKeyword),
     }
 }
 
@@ -512,6 +543,11 @@ impl AstEmitter {
                 let index = self.static_node(index);
                 Ok(self.element(object, index))
             }
+            NumExpr::DynamicIndex { name, index, .. } => {
+                let object = self.static_node(name);
+                let index = self.num_expr(index, names)?;
+                Ok(self.element(object, index))
+            }
             NumExpr::Length { name } => Ok(self.property(self.static_node(name), "length")),
             NumExpr::StringLength(value) => {
                 Ok(self.property(self.string_expr(value, names)?, "length"))
@@ -607,6 +643,11 @@ impl AstEmitter {
                 let index = self.static_node(index);
                 Ok(self.element(object, index))
             }
+            BoolExpr::DynamicIndex { name, index, .. } => {
+                let object = self.static_node(name);
+                let index = self.num_expr(index, names)?;
+                Ok(self.element(object, index))
+            }
         }
     }
 
@@ -686,6 +727,25 @@ impl AstEmitter {
                 None,
                 Some(self.list(vec![self.string(message)])),
             )),
+            Expr::Record(fields) => {
+                let properties = fields
+                    .iter()
+                    .map(|(name, value)| {
+                        Ok(self.factory.new_property_assignment(
+                            None,
+                            self.id(name),
+                            None,
+                            None,
+                            self.expr(value, names)?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Ok(self.factory.new_object_literal_expression(self.list(properties), true))
+            }
+            Expr::Field { name, field } => {
+                let object = self.id(name);
+                Ok(self.property(object, field))
+            }
         }
     }
 
@@ -707,6 +767,37 @@ impl AstEmitter {
             Stmt::AssignIndex { name, index, value } => {
                 let target = self.element(self.static_node(name), self.static_node(index));
                 Ok(self.assign_statement(target, self.expr(value, code_names)?))
+            }
+            Stmt::AssignDynamicIndex { name, index, value, .. } => {
+                let target =
+                    self.element(self.static_node(name), self.num_expr(index, code_names)?);
+                Ok(self.assign_statement(target, self.expr(value, code_names)?))
+            }
+            Stmt::ArrayCopy { source, destination, ty } => {
+                let spread = self.factory.new_spread_element(self.static_node(source));
+                let array =
+                    self.factory.new_array_literal_expression(self.list(vec![spread]), false);
+                Ok(self.let_statement(false, destination, Some(*ty), array))
+            }
+            Stmt::ArrayPush { name, value, destination } => {
+                let call = self.call(
+                    self.property(self.static_node(name), "push"),
+                    vec![self.expr(value, code_names)?],
+                );
+                if let Some(destination) = destination {
+                    Ok(self.let_statement(false, destination, None, call))
+                } else {
+                    Ok(self.expr_statement(call))
+                }
+            }
+            Stmt::ArrayPop { name, destination, .. } => {
+                let call = self.call(self.property(self.static_node(name), "pop"), Vec::new());
+                let call = self.non_null(call);
+                if let Some(destination) = destination {
+                    Ok(self.let_statement(false, destination, None, call))
+                } else {
+                    Ok(self.expr_statement(call))
+                }
             }
             Stmt::If { cond, then_branch, else_branch } => {
                 let then_statement =

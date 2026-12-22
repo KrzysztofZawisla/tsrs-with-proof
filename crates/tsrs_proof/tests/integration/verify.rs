@@ -347,8 +347,8 @@ fn for_await_rejects_loop_annotations_and_iterable_element_assignment() {
 #[test]
 fn await_does_not_make_an_index_dynamic() {
     let source = "async function f(i: number): Promise<number> { let a = [1]; return a[await i]; }";
-    let error = lower_source("async.ts", source).expect_err("index must stay literal");
-    assert!(error.contains("array index must be a numeric literal"), "{error}");
+    let error = lower_source("async.ts", source).expect_err("awaited dynamic index is rejected");
+    assert!(error.contains("awaited dynamic array indices are not supported"), "{error}");
 }
 
 #[test]
@@ -715,11 +715,11 @@ fn array_out_of_bounds_is_reported() {
 }
 
 #[test]
-fn array_non_constant_index_is_rejected() {
-    let source = "// @verified\nfunction f(): number { let a: number[] = [1, 2]; let i = 0; return a[i]; }\n";
-    let error = verify_source("array.ts", source, Mode::Gradual)
-        .expect_err("non-constant array index should be rejected");
-    assert!(error.contains("array index must be a numeric literal"), "{error}");
+fn array_non_constant_index_verifies() {
+    let source = "// @verified\n// @ensures result == 1\nfunction f(): number { let a: number[] = [1, 2]; let i = 0; return a[i]; }\n";
+    let report = verify_source("array.ts", source, Mode::Gradual)
+        .expect("non-constant array index should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
 }
 
 #[test]
@@ -7910,4 +7910,467 @@ fn literal_default_parameters_expand_calls_and_emit_defaults() {
     )
     .expect_err("call default should be rejected");
     assert!(non_literal.contains("numeric default parameter"), "{non_literal}");
+}
+
+#[test]
+fn local_array_destructuring_binds_scalars_and_checks_bounds() {
+    let numeric = "// @verified\n// @ensures result == 3\nfunction f(): number { const [a, b] = [1, 2]; return a + b; }\n// @verified\n// @ensures result == 3\nfunction g(): number { let arr = [1, 2, 3]; const [a, b] = arr; return a + b; }\n// @verified\n// @ensures result == 1\nfunction snapshot(): number { let arr = [1, 2]; const [a, b] = arr; arr[0] = 9; return a; }\n";
+    let report = verify_source("destructure-number.ts", numeric, Mode::Gradual)
+        .expect("numeric array destructuring should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let strings = "// @verified\nfunction f(): number { let s = \"abc\"; const [a, b] = [s.toUpperCase(), \"x\"]; return a.length + b.length; }\n";
+    let report = verify_source("destructure-string.ts", strings, Mode::Gradual)
+        .expect("string array destructuring should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let booleans = "// @verified\n// @ensures result == 1\nfunction f(): number { let flags: boolean[] = [true, false]; const [a, b] = flags; return a ? 1 : 0; }\n";
+    let report = verify_source("destructure-boolean.ts", booleans, Mode::Gradual)
+        .expect("boolean array destructuring should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let out_of_bounds =
+        "// @verified\nfunction f(): number { let arr = [1]; const [a, b] = arr; return b; }\n";
+    let report = verify_source("destructure-bounds.ts", out_of_bounds, Mode::Gradual)
+        .expect("out-of-bounds destructuring should lower");
+    assert!(report.has_failures(), "{:?}", report.functions);
+
+    let too_long = "// @verified\nfunction f(): number { const [a, b] = [1]; return b; }\n";
+    let error = verify_source("destructure-long.ts", too_long, Mode::Gradual)
+        .expect_err("literal pattern longer than initializer should be rejected");
+    assert!(error.contains("more elements than the array literal"), "{error}");
+
+    let defaults = "// @verified\nfunction f(): number { const [a = 1] = [2]; return a; }\n";
+    let error = verify_source("destructure-default.ts", defaults, Mode::Gradual)
+        .expect_err("destructuring defaults should be rejected");
+    assert!(error.contains("defaults in array destructuring"), "{error}");
+
+    let rest = "// @verified\nfunction f(): number { const [a, ...rest] = [1, 2]; return a; }\n";
+    let error = verify_source("destructure-rest.ts", rest, Mode::Gradual)
+        .expect_err("destructuring rest should be rejected");
+    assert!(error.contains("rest elements in array destructuring"), "{error}");
+}
+
+#[test]
+fn local_immutable_records_verify_fields_and_reject_mutation_and_aliases() {
+    let inferred = "// @verified\n// @requires x == 1\n// @ensures result == 3\nfunction f(x: number): number { const p = { a: x, b: 2 }; return p.a + p.b; }\n";
+    let report =
+        verify_source("records.ts", inferred, Mode::Gradual).expect("record literal should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let annotated = "// @verified\n// @requires x == 5\n// @ensures result == 5\nfunction f(x: number): number { const p: { a: number; b: boolean } = { a: x, b: x > 0 }; return p.b ? p.a : 0; }\n";
+    let report = verify_source("records-typed.ts", annotated, Mode::Gradual)
+        .expect("typed record literal should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let scalars = "// @verified\n// @ensures result == 3\nfunction f(): number { const p = { ok: true, label: \"abc\" }; return p.ok ? p.label.length : 0; }\n";
+    let report = verify_source("records-scalars.ts", scalars, Mode::Gradual)
+        .expect("record scalar fields should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let reassigned = "// @verified\n// @ensures result == 2\nfunction f(): number { let p = { a: 1 }; p = { a: 2 }; return p.a; }\n";
+    let report = verify_source("records-reassign.ts", reassigned, Mode::Gradual)
+        .expect("fresh record reassignment should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let mutation =
+        "// @verified\nfunction f(): number { let p = { a: 1 }; p.a = 2; return p.a; }\n";
+    let error = verify_source("records-mutate.ts", mutation, Mode::Gradual)
+        .expect_err("record field assignment should be rejected");
+    assert!(error.contains("assignment target"), "{error}");
+
+    let alias =
+        "// @verified\nfunction f(): number { const p = { a: 1 }; const q = p; return q.a; }\n";
+    let error = verify_source("records-alias.ts", alias, Mode::Gradual)
+        .expect_err("record alias should be rejected");
+    assert!(error.contains("record variable p cannot be used as a value"), "{error}");
+
+    let param = "// @verified\nfunction f(p: { a: number }): number { return p.a; }\n";
+    let error = verify_source("records-param.ts", param, Mode::Gradual)
+        .expect_err("record parameter should be rejected");
+    assert!(error.contains("record types are only supported for local variables"), "{error}");
+
+    let method = "// @verified\nfunction f(): number { const p = { a: 1, m() { return 2; } }; return p.a; }\n";
+    let error = verify_source("records-method.ts", method, Mode::Gradual)
+        .expect_err("object method should be rejected");
+    assert!(error.contains("object literal"), "{error}");
+}
+
+#[test]
+fn local_object_destructuring_reads_record_fields() {
+    let literal = "// @verified\n// @ensures result == 3\nfunction f(): number { const { a, b } = { a: 1, b: 2 }; return a + b; }\n";
+    let report = verify_source("object-destructure.ts", literal, Mode::Gradual)
+        .expect("object literal destructuring should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let variable = "// @verified\n// @requires x == 4\n// @ensures result == 5\nfunction f(x: number): number { const p = { a: x, b: true }; const { a: z, b: ok } = p; return ok ? z + 1 : 0; }\n";
+    let report = verify_source("object-destructure-var.ts", variable, Mode::Gradual)
+        .expect("record variable destructuring should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let missing =
+        "// @verified\nfunction f(): number { const p = { a: 1 }; const { b } = p; return b; }\n";
+    let error = verify_source("object-destructure-missing.ts", missing, Mode::Gradual)
+        .expect_err("missing property should be rejected");
+    assert!(error.contains("no property b"), "{error}");
+
+    let rest =
+        "// @verified\nfunction f(): number { const { a, ...rest } = { a: 1, b: 2 }; return a; }\n";
+    let error = verify_source("object-destructure-rest.ts", rest, Mode::Gradual)
+        .expect_err("object rest should be rejected");
+    assert!(error.contains("rest elements in object destructuring"), "{error}");
+}
+
+#[test]
+fn stage0_scope_shadowing_and_record_snapshot_regressions() {
+    let stale_bool_array = "// @verified\n// @ensures result == 1\nfunction f(s: string): number { { let a = [true]; } { let a = s; return a.length; } }\n";
+    let report = verify_source("scope-bool.ts", stale_bool_array, Mode::Gradual)
+        .expect("source should lower");
+    assert!(report.has_failures(), "expired bool array must not satisfy string length");
+
+    let shadowed_record = "// @verified\n// @ensures result == 2\nfunction f(): number { const p = { a: 1 }; { let p: string = \"xy\"; return p.length; } }\n";
+    let report = verify_source("record-shadow.ts", shadowed_record, Mode::Gradual)
+        .expect("shadowed record source should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let bool_reassign = "// @verified\n// @ensures result == 0\nfunction f(): number { let flags: boolean[] = [true]; flags = [false]; return flags[0] ? 1 : 0; }\n";
+    let report = verify_source("bool-reassign.ts", bool_reassign, Mode::Gradual)
+        .expect("boolean array reassignment should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let unused_initializer = "// @trusted\n// @requires x > 0\n// @ensures result == x\nfunction g(x: number): number { return x; }\n// @verified\nfunction f(): number { const p = { a: 1, b: g(0) }; return p.a; }\n";
+    let report = verify_source("record-unused.ts", unused_initializer, Mode::Gradual)
+        .expect("record unused initializer should lower");
+    assert!(report.has_failures(), "unused record initializer precondition must be checked");
+
+    let snapshot = "// @verified\n// @requires x == 1\n// @ensures result == old(x)\nfunction f(x: number): number { const p = { a: x }; x = 0; return p.a; }\n";
+    let report = verify_source("record-snapshot.ts", snapshot, Mode::Gradual)
+        .expect("record snapshot should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let false_snapshot = "// @verified\n// @requires x == 1\n// @ensures result == 0\nfunction f(x: number): number { const p = { a: x }; x = 0; return p.a; }\n";
+    let report = verify_source("record-snapshot-false.ts", false_snapshot, Mode::Gradual)
+        .expect("record snapshot false claim should lower");
+    assert!(report.has_failures(), "record field must keep the old parameter value");
+
+    let missing = "// @verified\nfunction f(): number { const p: { a: number; b: number } = { a: 1 }; return p.a; }\n";
+    let error = verify_source("record-missing.ts", missing, Mode::Gradual)
+        .expect_err("missing record field should be rejected");
+    assert!(error.contains("does not match its annotation"), "{error}");
+}
+
+#[test]
+fn dynamic_array_indices_use_exact_membership_obligations() {
+    let numeric = "// @verified\n// @requires i == 0 || i == 1\n// @ensures result >= 10\nfunction f(i: number): number { const a = [10, 20]; return a[i]; }\n";
+    let report = verify_source("dynamic-index.ts", numeric, Mode::Gradual)
+        .expect("dynamic index should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let boolean = "// @verified\n// @requires i == 1\n// @ensures result == 0\nfunction f(i: number): number { const flags = [true, false]; return flags[i] ? 1 : 0; }\n";
+    let report = verify_source("dynamic-bool-index.ts", boolean, Mode::Gradual)
+        .expect("dynamic boolean index should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let unbounded =
+        "// @verified\nfunction f(i: number): number { const a = [10, 20]; return a[i]; }\n";
+    let report = verify_source("dynamic-unbounded.ts", unbounded, Mode::Gradual)
+        .expect("unbounded dynamic index should lower");
+    assert!(report.has_failures(), "{:?}", report.functions);
+    assert!(
+        report.functions[0]
+            .obligations
+            .iter()
+            .any(|obligation| obligation.name == "array-index-bounds" && !obligation.proved),
+        "{:?}",
+        report.functions[0].obligations
+    );
+
+    let interval_only = "// @verified\n// @requires 0 <= i && i < 2\nfunction f(i: number): number { const a = [10, 20]; return a[i]; }\n";
+    let report = verify_source("dynamic-interval.ts", interval_only, Mode::Gradual)
+        .expect("interval bounds should lower");
+    assert!(report.has_failures(), "rational 0.5 must not pass integer membership");
+
+    let constant_oob =
+        "// @verified\nfunction f(): number { const a = [10, 20]; return a[0 + 2]; }\n";
+    let report = verify_source("dynamic-const-oob.ts", constant_oob, Mode::Gradual)
+        .expect("constant folded index should lower");
+    assert!(report.has_failures(), "{:?}", report.functions);
+
+    let awaited = "// @verified\nasync function f(i: number): Promise<number> { const a = [10, 20]; return a[await i]; }\n";
+    let error = verify_source("dynamic-await.ts", awaited, Mode::Gradual)
+        .expect_err("awaited dynamic index should be rejected");
+    assert!(error.contains("awaited dynamic array indices"), "{error}");
+}
+
+#[test]
+fn dynamic_array_writes_update_slots_functionally() {
+    let numeric = "// @verified\n// @requires i == 0\n// @ensures result == 5\nfunction f(i: number): number { let a = [10, 20]; a[i] = 5; return a[0]; }\n// @verified\n// @requires i == 1\n// @ensures result == 10\nfunction g(i: number): number { let a = [10, 20]; a[i] = 5; return a[0]; }\n";
+    let report = verify_source("dynamic-write.ts", numeric, Mode::Gradual)
+        .expect("dynamic writes should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let boolean = "// @verified\n// @requires i == 1\n// @ensures result == true\nfunction f(i: number): boolean { let flags = [false, false]; flags[i] = true; return flags[1]; }\n";
+    let report = verify_source("dynamic-bool-write.ts", boolean, Mode::Gradual)
+        .expect("boolean dynamic writes should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let uncovered = "// @verified\n// @requires i == 1\n// @ensures result == 5\nfunction f(i: number): number { let a = [10, 20]; a[i] = 5; return a[0]; }\n";
+    let report = verify_source("dynamic-write-uncovered.ts", uncovered, Mode::Gradual)
+        .expect("uncovered write should lower");
+    assert!(report.has_failures(), "writing slot 1 must not change slot 0");
+
+    let unbounded = "// @verified\nfunction f(i: number): number { let a = [10, 20]; a[i] = 5; return a[0]; }\n";
+    let report = verify_source("dynamic-write-bounds.ts", unbounded, Mode::Gradual)
+        .expect("unbounded write should lower");
+    assert!(
+        report.functions[0]
+            .obligations
+            .iter()
+            .any(|obligation| obligation.name == "array-index-bounds" && !obligation.proved),
+        "{:?}",
+        report.functions[0].obligations
+    );
+
+    let conditional_rhs = "// @verified\n// @requires flag\n// @ensures result == 3\nfunction f(flag: boolean): number { let a = [1, 2]; a[0] = flag ? 3 : 4; return a[0]; }\n";
+    let report = verify_source("dynamic-write-conditional.ts", conditional_rhs, Mode::Gradual)
+        .expect("conditional dynamic write should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+}
+
+#[test]
+fn array_spread_copies_have_independent_slots() {
+    let numbers = "// @verified\n// @ensures result == 1\nfunction f(): number { let a = [1, 2]; const copy = [...a]; a[0] = 9; return copy[0]; }\n";
+    let report =
+        verify_source("copy-number.ts", numbers, Mode::Gradual).expect("numeric copy should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let reverse = "// @verified\n// @ensures result == 1\nfunction f(): number { let a = [1, 2]; const copy = [...a]; copy[0] = 9; return a[0]; }\n";
+    let report = verify_source("copy-number-rev.ts", reverse, Mode::Gradual)
+        .expect("numeric copy mutation should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let booleans = "// @verified\n// @ensures result == true\nfunction f(): boolean { let a = [true, false]; const copy = [...a]; a[0] = false; return copy[0]; }\n";
+    let report = verify_source("copy-boolean.ts", booleans, Mode::Gradual)
+        .expect("boolean copy should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let strings = "// @verified\n// @ensures result == 1\nfunction f(): number { let parts = \"a,b\".split(\",\"); const copy = [...parts]; parts[0] = \"x\"; return copy[0] == \"a\" ? 1 : 0; }\n";
+    let report =
+        verify_source("copy-string.ts", strings, Mode::Gradual).expect("string copy should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let awaited = "async function f(): Promise<number> { let a = [1, 2]; const copy = [...(await a)]; return copy[0]; }\n";
+    let error =
+        lower_source("copy-await.ts", awaited).expect_err("awaited copy should be rejected");
+    assert!(error.contains("awaited array spread copies"), "{error}");
+}
+
+#[test]
+fn local_array_push_and_pop_update_lengths_and_values() {
+    let push = "// @verified\n// @ensures result == 6\nfunction f(): number { let a = [1, 2]; let n = a.push(3); return a.length + n; }\n";
+    let report = verify_source("push.ts", push, Mode::Gradual).expect("push should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let pop_number = "// @verified\n// @ensures result == 12\nfunction f(): number { let a = [1, 2]; let last = a.pop(); return a.length * 10 + last; }\n";
+    let report = verify_source("pop-number.ts", pop_number, Mode::Gradual)
+        .expect("numeric pop should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let pop_boolean = "// @verified\n// @ensures result == 0\nfunction f(): number { let a = [true, false]; let last = a.pop(); return last ? 1 : 0; }\n";
+    let report = verify_source("pop-boolean.ts", pop_boolean, Mode::Gradual)
+        .expect("boolean pop should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let pop_string = "// @verified\n// @ensures result == 1\nfunction f(): number { let a = [\"x\", \"y\"]; let last = a.pop(); return a.length; }\n";
+    let report =
+        verify_source("pop-string.ts", pop_string, Mode::Gradual).expect("string pop should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let empty_pop = "// @verified\nfunction f(): number { let a: number[] = []; let last = a.pop(); return 0; }\n";
+    let report =
+        verify_source("pop-empty.ts", empty_pop, Mode::Gradual).expect("empty pop should lower");
+    assert!(report.has_failures(), "popping an empty array must be rejected");
+
+    let iterated_push = "// @verified\nfunction f(): number { let a = [1, 2]; for (const x of a) { a.push(x); } return 0; }\n";
+    let error = verify_source("push-iterated.ts", iterated_push, Mode::Gradual)
+        .expect_err("mutating an iterated array should be rejected");
+    assert!(error.contains("assignment to an element of a"), "{error}");
+}
+
+#[test]
+fn local_map_and_set_literals_verify_static_queries() {
+    let map_number = "// @verified\n// @requires x == 5\n// @ensures result == 6\nfunction f(x: number): number { const m = new Map<string, number>([[\"a\", 1], [\"b\", x]]); return m.get(\"a\") + m.get(\"b\"); }\n";
+    let report = verify_source("map-number.ts", map_number, Mode::Gradual)
+        .expect("map literal should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let map_size = "// @verified\n// @ensures result == 2\nfunction f(): number { const m = new Map<string, boolean>([[\"a\", true], [\"b\", false]]); return m.size + (m.has(\"a\") ? 1 : 0) - 1; }\n";
+    let report =
+        verify_source("map-size.ts", map_size, Mode::Gradual).expect("map query should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let set_number = "// @verified\n// @ensures result == 3\nfunction f(): number { const s: Set<number> = new Set([1, 2, 2, 3]); return s.size + (s.has(2) ? 0 : 10) + (s.has(4) ? 10 : 0); }\n";
+    let report = verify_source("set-number.ts", set_number, Mode::Gradual)
+        .expect("set literal should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let set_string = "// @verified\n// @ensures result == true\nfunction f(): boolean { const s = new Set<string>([\"x\", \"y\"]); return s.has(\"x\") && !s.has(\"z\"); }\n";
+    let report = verify_source("set-string.ts", set_string, Mode::Gradual)
+        .expect("set membership should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let missing = "// @verified\nfunction f(): number { const m = new Map<string, number>([[\"a\", 1]]); return m.get(\"c\"); }\n";
+    let error = verify_source("map-missing.ts", missing, Mode::Gradual)
+        .expect_err("missing map key should be rejected");
+    assert!(error.contains("Map key s:c is not known"), "{error}");
+
+    let dynamic_key = "// @verified\nfunction f(k: string): number { const m = new Map<string, number>([[\"a\", 1]]); return m.get(k); }\n";
+    let error = verify_source("map-dynamic-key.ts", dynamic_key, Mode::Gradual)
+        .expect_err("dynamic map key should be rejected");
+    assert!(error.contains("Map lookups require a scalar literal key"), "{error}");
+
+    let mutation = "// @verified\nfunction f(): number { const m = new Map<string, number>([[\"a\", 1]]); m.set(\"b\", 2); return m.size; }\n";
+    let error = verify_source("map-mutation.ts", mutation, Mode::Gradual)
+        .expect_err("map mutation should be rejected");
+    assert_ne!(error, "");
+
+    let unused_duplicate = "// @trusted\n// @requires x > 0\n// @ensures result == x\nfunction g(x: number): number { return x; }\n// @verified\nfunction f(): number { const m = new Map<string, number>([[\"a\", g(0)], [\"a\", 1]]); return m.get(\"a\"); }\n";
+    let report = verify_source("map-duplicate.ts", unused_duplicate, Mode::Gradual)
+        .expect("duplicate map keys should lower");
+    assert!(report.has_failures(), "overwritten map value initializer must still be checked");
+}
+
+#[test]
+fn tuple_types_and_mixed_destructuring_verify_and_reject_unsupported_forms() {
+    let tuple = "// @verified\n// @requires x == 2\n// @ensures result == 3\nfunction f(x: number): number { const t: [number, boolean] = [x, x > 0]; return t[1] ? t[0] + 1 : 0; }\n// @verified\n// @ensures result == 2\nfunction g(): number { const t: [number, boolean] = [1, true]; return t.length; }\n";
+    let report = verify_source("tuple.ts", tuple, Mode::Gradual).expect("tuple should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let mixed_pattern = "// @verified\n// @ensures result == 1\nfunction f(): number { const [a, b] = [1, true]; return b ? a : 0; }\n";
+    let report = verify_source("tuple-destructure.ts", mixed_pattern, Mode::Gradual)
+        .expect("mixed array literal destructuring should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let tuple_pattern = "// @verified\n// @requires x == 4\n// @ensures result == 4\nfunction f(x: number): number { const t: [number, boolean] = [x, true]; const [a, ok]: [number, boolean] = t; return ok ? a : 0; }\n";
+    let report = verify_source("tuple-pattern.ts", tuple_pattern, Mode::Gradual)
+        .expect("tuple destructuring should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let tuple_string = "// @verified\n// @ensures result == 3\nfunction f(): number { const t: [string, number] = [\"abc\", 1]; return t[0].length; }\n";
+    let report = verify_source("tuple-string.ts", tuple_string, Mode::Gradual)
+        .expect("tuple string element should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let extra_eval = "// @trusted\n// @requires x > 0\n// @ensures result == x\nfunction g(x: number): number { return x; }\n// @verified\nfunction f(): number { const [a] = [1, g(0)]; return a; }\n";
+    let report = verify_source("tuple-extra.ts", extra_eval, Mode::Gradual)
+        .expect("extra destructured elements should lower");
+    assert!(report.has_failures(), "all literal elements must still be evaluated");
+
+    let too_long =
+        "// @verified\nfunction f(): number { const [a, b, c] = [1, true]; return a; }\n";
+    let error = verify_source("tuple-too-long.ts", too_long, Mode::Gradual)
+        .expect_err("too-long pattern should be rejected");
+    assert!(error.contains("more elements than the array literal"), "{error}");
+
+    let mismatch = "// @verified\nfunction f(): number { const t: [number, boolean] = [1, 2]; return t[0]; }\n";
+    let error = verify_source("tuple-mismatch.ts", mismatch, Mode::Gradual)
+        .expect_err("tuple element mismatch should be rejected");
+    assert!(error.contains("tuple element 1"), "{error}");
+
+    let alias = "// @verified\nfunction f(): number { const t: [number, boolean] = [1, true]; const q = t; return q[0]; }\n";
+    let error = verify_source("tuple-alias.ts", alias, Mode::Gradual)
+        .expect_err("tuple alias should be rejected");
+    assert!(error.contains("tuple variable t cannot be used as a value"), "{error}");
+
+    let bounds = "// @verified\nfunction f(): number { const t: [number, boolean] = [1, true]; return t[2]; }\n";
+    let error = verify_source("tuple-bounds.ts", bounds, Mode::Gradual)
+        .expect_err("out-of-bounds tuple index should be rejected");
+    assert!(error.contains("tuple index 2 out of bounds"), "{error}");
+
+    let assign = "// @verified\nfunction f(): number { const t: [number, boolean] = [1, true]; t[0] = 2; return t[0]; }\n";
+    let error = verify_source("tuple-assign.ts", assign, Mode::Gradual)
+        .expect_err("tuple element assignment should be rejected");
+    assert!(error.contains("tuple elements cannot be assigned"), "{error}");
+}
+
+#[test]
+fn restricted_for_in_enumerates_closed_record_keys_in_creation_order() {
+    let order = "// @verified\n// @ensures result == 12\nfunction f(): number { const p = { b: 1, a: 2 }; let out = 0; for (const k in p) { out = out * 10 + (k == \"b\" ? 1 : 2); } return out; }\n";
+    let report = verify_source("for-in-order.ts", order, Mode::Gradual)
+        .expect("for-in over record should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let control = "// @verified\n// @ensures result == 1\nfunction f(): number { const p = { a: 1, b: 2 }; let count = 0; for (const k in p) { if (k == \"a\") continue; count = count + 1; } return count; }\n// @verified\n// @ensures result == 1\nfunction g(): number { const p = { a: 1, b: 2 }; let count = 0; for (const k in p) { if (k == \"b\") break; count = count + 1; } return count; }\n";
+    let report = verify_source("for-in-control.ts", control, Mode::Gradual)
+        .expect("for-in control flow should lower");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let array = "// @verified\nfunction f(): number { let a = [1, 2]; let count = 0; for (const k in a) { count = count + 1; } return count; }\n";
+    let error = verify_source("for-in-array.ts", array, Mode::Gradual)
+        .expect_err("for-in over array should be rejected");
+    assert!(error.contains("for-in iterable must be a local record variable"), "{error}");
+
+    let literal = "// @verified\nfunction f(): number { let count = 0; for (const k in { a: 1 }) { count = count + 1; } return count; }\n";
+    let error = verify_source("for-in-literal.ts", literal, Mode::Gradual)
+        .expect_err("for-in over object literal should be rejected");
+    assert!(error.contains("for-in iterable must be a local record variable"), "{error}");
+
+    let typed = "// @verified\nfunction f(): number { const p = { a: 1 }; let count = 0; for (const k: string in p) { count = count + 1; } return count; }\n";
+    let error = verify_source("for-in-typed.ts", typed, Mode::Gradual)
+        .expect_err("typed for-in binding should be rejected");
+    assert!(error.contains("for-in loop variable must not have a type annotation"), "{error}");
+
+    let annotated = "// @verified\nfunction f(): number { const p = { a: 1 }; let count = 0;\n// @invariant true\nfor (const k in p) { count = count + 1; } return count; }\n";
+    let error = verify_source("for-in-annotated.ts", annotated, Mode::Gradual)
+        .expect_err("annotated for-in should be rejected");
+    assert!(error.contains("loop annotations on for-in"), "{error}");
+}
+
+#[test]
+fn no_throw_contract_checks_escaping_throws_and_calls() {
+    let safe = "// @verified\n// @no_throw\n// @requires x == 1\n// @ensures result == 1\nfunction f(x: number): number { return x; }\n";
+    let report = verify_source("no-throw-safe.ts", safe, Mode::Gradual)
+        .expect("no_throw safe function should verify");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let caught = "// @verified\n// @no_throw\n// @ensures result == 1\nfunction f(): number { try { throw 1; } catch { } return 1; }\n";
+    let report = verify_source("no-throw-caught.ts", caught, Mode::Gradual)
+        .expect("caught throw should verify no_throw");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let unreachable = "// @verified\n// @no_throw\n// @requires x <= 0\nfunction f(x: number): number { if (x > 0) { throw 1; } return 0; }\n";
+    let report = verify_source("no-throw-unreachable.ts", unreachable, Mode::Gradual)
+        .expect("unreachable throw should verify no_throw");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+
+    let escaping = "// @verified\n// @no_throw\n// @ensures result == 0\nfunction f(flag: boolean): number { if (flag) throw 1; return 0; }\n";
+    let report = verify_source("no-throw-main.ts", escaping, Mode::Gradual)
+        .expect("escaping throw should lower");
+    assert!(report.has_failures(), "escaping throw must fail @no_throw");
+    assert!(
+        report.functions[0]
+            .obligations
+            .iter()
+            .any(|obligation| obligation.name == "no-throw" && !obligation.proved),
+        "{:?}",
+        report.functions[0].obligations
+    );
+
+    let call_refused = "// @verified\n// @ensures result == 0\nfunction mayThrow(flag: boolean): number { if (flag) throw 1; return 0; }\n// @verified\n// @no_throw\n// @ensures result == 0\nfunction caller(flag: boolean): number { return mayThrow(flag); }\n";
+    let report = verify_source("no-throw-call.ts", call_refused, Mode::Gradual)
+        .expect("no_throw caller report should be produced");
+    assert!(report.has_failures(), "no_throw caller of throwing function must fail");
+    assert!(
+        report
+            .functions
+            .iter()
+            .any(|function| function.errors.iter().any(|error| error.contains("that may throw"))),
+        "{:?}",
+        report.functions
+    );
+
+    let call_safe = "// @verified\n// @no_throw\n// @ensures result == x\nfunction safeCallee(x: number): number { return x; }\n// @verified\n// @no_throw\n// @requires x == 2\n// @ensures result == 2\nfunction caller(x: number): number { return safeCallee(x); }\n";
+    let report = verify_source("no-throw-call-safe.ts", call_safe, Mode::Gradual)
+        .expect("no_throw call to no_throw callee should verify");
+    assert!(!report.has_failures(), "{:?}", report.functions);
 }

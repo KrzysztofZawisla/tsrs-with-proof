@@ -981,6 +981,9 @@ pub fn from_function(function: &Function) -> Result<CoreProgram, CoreError> {
                 "boolean arrays are not in the core subset".to_owned(),
             ));
         }
+        Type::Record => {
+            return Err(CoreError::Unsupported("records are not in the core subset".to_owned()));
+        }
         Type::String => {
             return Err(CoreError::Unsupported("strings are not in the core subset".to_owned()));
         }
@@ -1012,6 +1015,11 @@ pub fn from_function(function: &Function) -> Result<CoreProgram, CoreError> {
             Type::BooleanArray => {
                 return Err(CoreError::Unsupported(
                     "boolean arrays are not in the core subset".to_owned(),
+                ));
+            }
+            Type::Record => {
+                return Err(CoreError::Unsupported(
+                    "records are not in the core subset".to_owned(),
                 ));
             }
             Type::String => {
@@ -1081,6 +1089,10 @@ fn lower_stmts_to_core(
         }
         Stmt::Assign { .. }
         | Stmt::AssignIndex { .. }
+        | Stmt::AssignDynamicIndex { .. }
+        | Stmt::ArrayCopy { .. }
+        | Stmt::ArrayPush { .. }
+        | Stmt::ArrayPop { .. }
         | Stmt::While { .. }
         | Stmt::ForOfVar { .. }
         | Stmt::Throw(_)
@@ -1106,6 +1118,9 @@ fn lower_expr_to_core(expression: &Expr) -> Result<CoreExpr, CoreError> {
         }
         Expr::Array(_) | Expr::BoolArray(_) => {
             Err(CoreError::Unsupported("arrays are not in the core subset".to_owned()))
+        }
+        Expr::Record(_) | Expr::Field { .. } => {
+            Err(CoreError::Unsupported("records are not in the core subset".to_owned()))
         }
         Expr::StringArray(_) | Expr::StringSplit { .. } => {
             Err(CoreError::Unsupported("string arrays are not in the core subset".to_owned()))
@@ -1167,7 +1182,7 @@ fn lower_num_to_core(expression: &NumExpr) -> Result<CoreExpr, CoreError> {
         NumExpr::Call { .. } => {
             Err(CoreError::Unsupported("calls are not in the core subset".to_owned()))
         }
-        NumExpr::Index { .. } | NumExpr::Length { .. } => {
+        NumExpr::Index { .. } | NumExpr::DynamicIndex { .. } | NumExpr::Length { .. } => {
             Err(CoreError::Unsupported("arrays are not in the core subset".to_owned()))
         }
         NumExpr::StringLength(_) | NumExpr::StringMethod { .. } => {
@@ -1230,7 +1245,7 @@ fn lower_bool_to_core(expression: &BoolExpr) -> Result<CoreExpr, CoreError> {
         BoolExpr::StringEq { .. } | BoolExpr::StringMethod { .. } => {
             Err(CoreError::Unsupported("strings are not in the core subset".to_owned()))
         }
-        BoolExpr::ArrayIndex { .. } => {
+        BoolExpr::ArrayIndex { .. } | BoolExpr::DynamicIndex { .. } => {
             Err(CoreError::Unsupported("arrays are not in the core subset".to_owned()))
         }
         BoolExpr::Ite { .. } => {

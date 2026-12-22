@@ -282,13 +282,16 @@ fn certificate_cache_hits_misses_and_recovers_from_corruption() {
     .expect("changed source verification");
     assert_eq!(report.failed_count(), 0);
 
-    let entry = std::fs::read_dir(&root)
+    let entries = std::fs::read_dir(&root)
         .expect("cache directory")
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .find(|path| path.extension().is_some_and(|extension| extension == "json"))
-        .expect("cache entry");
-    std::fs::write(&entry, "{\"broken\":").expect("corrupt cache entry");
+        .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+        .collect::<Vec<_>>();
+    assert!(!entries.is_empty(), "cache entries");
+    for entry in entries {
+        std::fs::write(&entry, "{\"broken\":").expect("corrupt cache entry");
+    }
     let (_, report) = verify_source_with_program_with_options_cached(
         "main.ts",
         &changed,
