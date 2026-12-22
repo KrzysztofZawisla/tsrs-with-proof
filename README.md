@@ -237,6 +237,24 @@ and [settlement proofs](docs/PROOF.md#proving-promise-settlement) for the exact 
 3. **Review what changed.** Save `--proof-json` reports and [compare the trusted assumptions](docs/PROOF.md#checking-semantics-and-changes-in-trust).
    A newly trusted function is worth reviewing even when the build stays green.
 
+### How much of the proof survives without trust?
+
+An explicit contract can pass because a helper assumes the answer. Follow that dependency through
+imports and see which guarantees survive a second check with local assumptions removed.
+
+```sh
+./target/debug/tsrs --proof --proof-quality --proof-strict-coverage increment.ts
+./target/debug/tsrs --proof --proof-project-root src --proof-discover src/index.ts --proof-api-save target/api.json
+./target/debug/tsrs --proof --proof-project-root src --proof-discover src/index.ts --proof-api-check target/api.json
+```
+
+The last two commands assume a library rooted at `src/index.ts`. Save once, then compare after editing.
+An added assumption in a private helper can fail the API check even when every public signature stays the same.
+
+[Explore Proof Quality, Contract Strength and inference](docs/proof/quality.md) or
+[compare two implementations](docs/proof/quality.md#equivalence-checking). The scalar comparison
+can show why adding zero changes a JavaScript result for `-0`. It requires [Z3](docs/PROOF.md#optional-z3-arithmetic).
+
 For eligible single-file proofs you can save a certificate and check it again without repeating
 proof search. Try it with the original `increment.ts`.
 

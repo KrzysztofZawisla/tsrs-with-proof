@@ -464,3 +464,95 @@ fn proof_cli_rejects_empty_coverage_and_invalid_budgets() {
     }
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn proof_quality_controls_and_inference() {
+    let dir = std::env::temp_dir().join(format!("tsrs-axioms-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_tsrs"))
+            .current_dir(&dir)
+            .arg("--proof")
+            .args(args)
+            .arg("a.ts")
+            .output()
+            .unwrap()
+    };
+    let save = |s: &str| std::fs::write(dir.join("a.ts"), s).unwrap();
+    let src = "// @ensures result == x + 7\nexport function f(x:number):number{\nreturn x+7;}";
+    save(src);
+    let base = invoke(&["--proof-api-save", "v1.json"]);
+    assert!(base.status.success(), "{base:?}");
+    save(&src.replace("return", "// @assume x >= 0\nreturn"));
+    let out = invoke(&["--proof-api-check", "v1.json"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("new axiom"), "{out:?}");
+    assert!(!invoke(&["--proof-no-assumptions"]).status.success());
+    assert!(invoke(&["--proof-strict-coverage", "--proof-min-coverage", "100"]).status.success());
+    save("// @ensures result >= 0\nfunction f(x:number):number{\n// @assume x >= 0\nreturn x;}");
+    assert!(!invoke(&["--proof-strict-coverage", "--proof-min-coverage", "1"]).status.success());
+    save("// @ensures result >= 0\nfunction f(x:number):number{\n// @assume false\nreturn x;}");
+    assert!(!invoke(&["--proof-reject-vacuous"]).status.success());
+    save("// @trusted\n// @ensures result == x\nfunction f(x:number):number{return x;}");
+    assert!(!invoke(&["--proof-no-trusted"]).status.success());
+    let trusted = "// @trusted\n// @ensures result > x\nfunction helper(x:number):number{return x+1;}\n// @ensures result > x\nexport function api(x:number):number{return helper(x);}";
+    save(trusted);
+    let initial = invoke(&["--proof-api-save", "trusted.json"]);
+    assert!(initial.status.success(), "{initial:?}");
+    save(&trusted.replacen("result > x", "result > x + 1", 1));
+    let changed = invoke(&["--proof-api-check", "trusted.json"]);
+    assert!(!changed.status.success());
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("new axiom @trusted"), "{changed:?}");
+    save("function f(x:number):number{return x+7;}");
+    let out = invoke(&["--proof-json", "--proof-quality", "--proof-infer"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("old(x) + 7"), "{text}");
+    save(
+        "// @requires x >= 0\nfunction down(x:number):number{let i=x;while(i>0){i=i-1;}return i;}",
+    );
+    let out = invoke(&["--proof-infer"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("@invariant i <= x") && text.contains("@decreases i - 0 + 1"), "{text}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn proof_equivalence_and_contract_strength() {
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("tsrs-same-value-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_tsrs"))
+            .current_dir(&dir)
+            .arg("--proof")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let compare = |body: &str| {
+        std::fs::write(dir.join("b.ts"), format!("function f(x:number):number{{{body}}}")).unwrap();
+        invoke(&["--proof-equivalent", "a.ts", "b.ts", "--proof-json"])
+    };
+    std::fs::write(dir.join("a.ts"), "function f(x:number):number{return x;}").unwrap();
+    let same = compare("if(x>0){return x;}return x;");
+    assert!(same.status.success(), "{same:?}");
+    let diff = compare("return x+0;");
+    assert!(!diff.status.success());
+    assert!(String::from_utf8_lossy(&diff.stdout).contains("counterexample"), "{diff:?}");
+    let unsupported = compare("while(x>0){x=x-1;}return x;");
+    assert!(!unsupported.status.success());
+    assert!(String::from_utf8_lossy(&unsupported.stdout).contains("null"));
+    std::fs::write(
+        dir.join("a.ts"),
+        "// @ensures result >= 0\nfunction f(x:number):number{return 0;}",
+    )
+    .unwrap();
+    let out = invoke(&["--proof-strength", "a.ts"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("return 1 => survived"), "{out:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}

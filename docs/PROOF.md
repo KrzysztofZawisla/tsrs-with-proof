@@ -12,6 +12,15 @@ the TypeScript compiler, the emitted JavaScript, or a JavaScript engine.
 It is not part of TypeScript conformance and is not a production verification
 tool.
 
+## Find the right check
+
+- [Proof Quality and CI](proof/quality.md) explains conditional coverage, axiom drift, Contract Strength,
+  inference, equivalence and automation. See the [report reference](proof/quality.md#report-reference).
+- [Project verification](#project-verification-and-proof-coverage) covers linking, incremental checks and budgets.
+- [Executable counterexamples](#executable-counterexamples) and [independent checks](#independent-checks-and-mutation-campaigns)
+  cover reproduction, certificates and differential testing.
+- Run `tsrs --proof --proof-help` to see the flags supported by your build.
+
 ## Extended subset
 
 [The executable examples](../crates/tsrs_proof/tests/fixtures/extensions.ts) exercise the following
@@ -951,7 +960,9 @@ undergoes type checking and lowering on every invocation.
   Trusted declarations, unknown entry feasibility and contradictory premises fail this
   gate. Without a project root, use one file with direct function exports.
 * `--proof-api-save` and `--proof-api-check` include the public gate. Added exports are
-  allowed. The old preconditions must imply the new ones and the new postconditions
+  allowed. A new transitive `@assume` or `@trusted` axiom on an existing export fails
+  comparison, including discharged assumptions. See [baseline version 2](proof/quality.md#api-review).
+  The old preconditions must imply the new ones and the new postconditions
   must imply the old ones. For kernel formulas the checker attempts a checked implication
   proof. Other modes require retained clauses. Changed exception or collection contracts,
   incompatible lowered signatures and removed termination or safety guarantees require
@@ -1307,10 +1318,14 @@ tsrs --proof [--proof-mode gradual|strict|off] [--proof-emit-js out.js]
              [--proof-replay-certificates certs.json]
              [--proof-cache-dir dir] [--proof-clean-cache]
              [--proof-discover] [--proof-public] [--proof-coverage] [--proof-min-coverage percent]
+             [--proof-quality] [--proof-strength] [--proof-infer]
+             [--proof-no-assumptions] [--proof-no-trusted] [--proof-reject-vacuous]
+             [--proof-strict-coverage]
              [--proof-api-save file] [--proof-api-check file]
              [--proof-jobs count] [--proof-timeout-ms ms] [--proof-memory-mb mb]
              [--proof-json] [--proof-list-obligations]
              [--proof-filter text] [--proof-trusted-base] file.ts...
+tsrs --proof --proof-equivalent before.ts after.ts [--proof-json]
 ```
 
 `--proof-mode`:

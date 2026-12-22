@@ -9,7 +9,9 @@ groups pass and the other 408 are upstream's own skips; see [known gaps](#known-
 
 `tsrs --lsp -stdio` speaks the same protocol as `tsgo --lsp -stdio` (Go's flag parsing: `-stdio` and `--stdio` both
 work; only stdio is supported, like Go). Use the [local build](../README.md#build-and-run). Files with proof annotations also receive
-[verification diagnostics](PROOF.md) from the current editor snapshot.
+[verification diagnostics](PROOF.md) from the current editor snapshot. The server checks a single buffer as `input.ts` in gradual mode.
+Use the [project CLI](proof/quality.md#project-gates) for linked imports, strict coverage, API baselines,
+mutation analysis and equivalence. A clean editor buffer is insufficient to pass those checks.
 
 **VS Code** — the TypeScript 7 extension (`TypeScriptTeam.native-preview`, source in
 `ts-ref/packages/vscode-typescript`) starts `<tsdk>/tsgo --lsp --stdio` (`tsgo.exe` on Windows) when

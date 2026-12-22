@@ -83,12 +83,15 @@ fn collection(f: &Function) -> Vec<String> {
         })
         .collect()
 }
-fn feasible(entry: &crate::vc::FunctionReport) -> bool {
+pub(super) fn feasible(entry: &crate::vc::FunctionReport) -> bool {
     !entry.warnings.iter().any(|w| {
-        w.contains("inconsistent entry") || w.contains("could not establish entry feasibility")
+        w.contains("inconclusive dependency")
+            || w.contains("inconsistent @assume")
+            || w.contains("inconsistent entry")
+            || w.contains("could not establish entry feasibility")
     })
 }
-fn meaningful(f: &Function) -> bool {
+pub(super) fn meaningful(f: &Function) -> bool {
     let useful = |e: &BoolExpr| {
         if matches!(e, BoolExpr::True) {
             return false;
@@ -172,6 +175,8 @@ impl Coverage {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Contract {
+    #[serde(default)]
+    axioms: Vec<String>,
     signature: String,
     arithmetic: Arithmetic,
     requires: Vec<BoolExpr>,
@@ -185,6 +190,7 @@ struct Contract {
 impl Contract {
     fn new(f: &Function) -> Self {
         Self {
+            axioms: Vec::new(),
             arithmetic: f.arithmetic,
             signature: format!(
                 "{:?} {:?} {:?} async={} heap={} finite={}",
@@ -223,6 +229,14 @@ struct Baseline {
 #[derive(Default)]
 pub(crate) struct Options {
     pub limits: Limits,
+    pub quality: bool,
+    pub strength: bool,
+    pub infer: bool,
+    pub equivalent: bool,
+    pub no_assumptions: bool,
+    pub no_trusted: bool,
+    pub reject_vacuous: bool,
+    pub strict_coverage: bool,
     pub public: bool,
     pub coverage: bool,
     pub minimum: Option<usize>,
@@ -230,6 +244,22 @@ pub(crate) struct Options {
     pub check: Option<String>,
 }
 impl Options {
+    pub fn evidence(&self, p: &Program, r: &ProgramReport, json: bool) -> crate::analysis::Quality {
+        if json || self.analysis() || self.api() {
+            crate::analysis::Quality::build(p, r, self)
+        } else {
+            crate::analysis::Quality::default()
+        }
+    }
+    pub fn analysis(&self) -> bool {
+        self.quality
+            || self.strength
+            || self.infer
+            || self.no_assumptions
+            || self.no_trusted
+            || self.reject_vacuous
+            || self.strict_coverage
+    }
     pub fn api(&self) -> bool {
         self.public || self.save.is_some() || self.check.is_some()
     }
@@ -239,9 +269,26 @@ impl Options {
         r: &ProgramReport,
         exports: Option<&BTreeMap<String, String>>,
         json: bool,
+        q: &crate::analysis::Quality,
     ) -> Result<(), String> {
-        if self.coverage || self.minimum.is_some() {
-            let c = Coverage::measure(p, r);
+        if !json {
+            q.print(self);
+        }
+        if self.reject_vacuous && q.inconclusive > 0 {
+            return Err("vacuous or inconclusive entry or assumption".into());
+        }
+        if self.no_assumptions && q.assumptions > 0 {
+            return Err("forbidden @assume".into());
+        }
+        if self.no_trusted && q.trusted > 0 {
+            return Err("forbidden @trusted".into());
+        }
+        if self.coverage || self.minimum.is_some() || self.strict_coverage {
+            let mut c = Coverage::measure(p, r);
+            if self.strict_coverage {
+                c.contracted_verified = q.independent_contracted;
+                c.coverage_percent = (100 * c.contracted_verified).checked_div(c.functions);
+            }
             if !json {
                 println!(
                     "Proof coverage: {}% ({}/{} verified with explicit contracts), {} verified, {} trusted, {} unverified, {} failed, {} unsupported, {} total, {}/{} obligations proved",
@@ -287,7 +334,7 @@ impl Options {
         if bindings.is_empty() {
             return Err("no public function exports found".into());
         }
-        let mut current = Baseline { version: 1, exports: BTreeMap::new() };
+        let mut current = Baseline { version: 2, exports: BTreeMap::new() };
         for (name, target) in bindings {
             let f = p
                 .functions
@@ -301,12 +348,14 @@ impl Options {
             {
                 return Err(format!("public export {name} requires a verified explicit contract"));
             }
-            current.exports.insert(name.clone(), Contract::new(f));
+            let mut contract = Contract::new(f);
+            contract.axioms.clone_from(&q.functions[target].axioms);
+            current.exports.insert(name.clone(), contract);
         }
         if let Some(path) = &self.check {
             let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
             let old: Baseline = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            if old.version != 1 || old.exports.is_empty() {
+            if !matches!(old.version, 1 | 2) || old.exports.is_empty() {
                 return Err("invalid proof API baseline".into());
             }
             let mut changes = Vec::new();
@@ -315,6 +364,11 @@ impl Options {
                     changes.push(format!("{name}: removed export"));
                     continue;
                 };
+                for axiom in &b.axioms {
+                    if !a.axioms.contains(axiom) {
+                        changes.push(format!("{name}: new axiom {axiom}"));
+                    }
+                }
                 if a.signature != b.signature {
                     changes.push(format!("{name}: signature or arithmetic changed"));
                     continue;

@@ -13,6 +13,7 @@
 //!   translation-validation proof for that compiler.
 //! * [`verify`] ties the pieces together for gradual verification.
 
+pub mod analysis;
 mod ast_emit;
 pub mod cache;
 pub mod cli;

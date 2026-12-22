@@ -12,7 +12,7 @@ use crate::vc::{
 };
 
 const CACHE_PREFIX: &str = "tsrs-proof-cache-";
-const CACHE_SCHEMA_VERSION: &str = "v3";
+const CACHE_SCHEMA_VERSION: &str = "v4";
 
 // Only discard coordinates and file digests. Module bindings, arithmetic,
 // constants, contracts and the entire lowered body remain in the key.

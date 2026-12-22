@@ -67,3 +67,53 @@ fn solver_budget_exhaustion_cannot_pass() {
     let normal = with_limits(Limits { memory: Some(512), ..Limits::default() }, run);
     assert!(!normal.has_failures(), "{normal:?}");
 }
+
+#[test]
+fn assumptions_are_checked_on_reachable_paths_and_removed_as_a_group() {
+    use tsrs_proof::analysis::Quality;
+    use tsrs_proof::verify::verify_source_with_program;
+    let src = "// @ensures result > x\nfunction f(x:number):number{if(x>0){\n// @assume x <= 0\nreturn x;}return x+1;}\n// @ensures result > x\nfunction g(x:number):number{return f(x);}";
+    let check = |m| verify_source_with_program("a.ts", src, m).unwrap();
+    let (p, r) = check(Mode::Gradual);
+    assert!(!r.has_failures(), "{r:?}");
+    assert_eq!(Coverage::measure(&p, &r).contracted_verified, 0);
+    assert_eq!(Quality::measure(&p, &r).inconclusive, 2);
+    let (_, r) = check(Mode::Strict);
+    assert!(r.has_failures());
+    assert!(r.functions[0].errors.iter().any(|e| e.contains("inconsistent @assume")));
+    let src = "// @ensures result >= 0\nfunction f(x:number):number{\n// @assume x >= 0\nreturn x;}\n// @ensures result >= 0\nfunction g(x:number):number{return f(x);}\n// @ensures result == x\nfunction h(x:number):number{\n// @assume x >= 0\nreturn x;}";
+    let (p, r) = verify_source_with_program("a.ts", src, Mode::Strict).unwrap();
+    assert!(!r.has_failures(), "{r:?}");
+    let q = Quality::measure(&p, &r);
+    assert_eq!(
+        (q.assumptions, q.conditional, q.independent, q.strict_coverage_percent),
+        (2, 2, 1, Some(33))
+    );
+    assert_eq!(q.functions["h"].verified_without_assumptions, Some(true));
+    assert_eq!(q.functions["f"].verified_without_assumptions, Some(false));
+    assert_eq!(q.functions["g"].conditional_on, q.functions["f"].conditional_on);
+}
+
+#[test]
+fn linked_trust_flows_through_private_calls() {
+    let files=[
+        ProjectFile{path:"index.ts".into(),source:"import { step } from './lib';\n// @ensures result > x\nexport function api(x:number):number{return step(x);}".into()},
+        ProjectFile{path:"lib.ts".into(),source:"// @trusted\n// @ensures result > x\nfunction external(x:number):number{return x;}\n// @ensures result > x\nexport function step(x:number):number{return external(x);}".into()}
+    ];
+    let out = tsrs_proof::verify::verify_project_outcome(
+        &files,
+        "index.ts",
+        Mode::Strict,
+        &ProofCompilerOptions::default(),
+    )
+    .unwrap();
+    assert!(!out.report.has_failures(), "{:?}", out.report);
+    let q = tsrs_proof::analysis::Quality::measure(&out.program, &out.report);
+    assert_eq!((q.trusted, q.conditional, q.independent), (1, 2, 0));
+    assert!(
+        q.functions[&out.exports["api"]]
+            .conditional_on
+            .iter()
+            .any(|a| a.starts_with("@trusted lib.ts:external"))
+    );
+}

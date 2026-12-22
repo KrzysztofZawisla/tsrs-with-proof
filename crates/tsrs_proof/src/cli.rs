@@ -53,6 +53,8 @@ fn filter_report(report: &ProgramReport, filter: Option<&str>) -> ProgramReport 
 
 #[derive(Serialize)]
 struct JsonReport<'a> {
+    schema_version: u32,
+    quality: &'a crate::analysis::Quality,
     report: &'a ProgramReport,
     coverage: crate::quality::Coverage,
     failed_contracts: std::collections::BTreeMap<&'a str, serde_json::Value>,
@@ -62,6 +64,7 @@ struct JsonReport<'a> {
 }
 
 fn render_report(
+    quality: &crate::analysis::Quality,
     report: &ProgramReport,
     program: &crate::ir::Program,
     json: bool,
@@ -72,6 +75,8 @@ fn render_report(
     let filtered = filter_report(report, filter);
     if json {
         return serde_json::to_string_pretty(&JsonReport {
+            schema_version: 2,
+            quality,
             report: &filtered,
             coverage: crate::quality::Coverage::measure(program, report),
             failed_contracts: program
@@ -180,6 +185,10 @@ usage: tsrs --proof [--proof-mode gradual|strict|off] [--proof-emit-js <out.js>]
                    [--proof-project-root <dir>]
                    [--proof-discover]
                    [--proof-coverage] [--proof-min-coverage 0..100]
+                   [--proof-quality] [--proof-strength] [--proof-infer]
+                   [--proof-no-assumptions] [--proof-no-trusted]
+                   [--proof-strict-coverage] [--proof-reject-vacuous]
+                   [--proof-equivalent before.ts after.ts]
                    [--proof-public] [--proof-api-save file] [--proof-api-check file]
                    [--proof-jobs 1..64] [--proof-timeout-ms n] [--proof-memory-mb n]
                    [--proof-save-certificates <file.json>]
@@ -283,6 +292,22 @@ pub fn run(args: &[String]) -> i32 {
                 }
             }
             index += if inline.is_some() { 1 } else { 2 };
+            continue;
+        }
+        let toggle = match argument.as_str() {
+            "--proof-quality" => Some(&mut policy.quality),
+            "--proof-strength" => Some(&mut policy.strength),
+            "--proof-infer" => Some(&mut policy.infer),
+            "--proof-no-assumptions" => Some(&mut policy.no_assumptions),
+            "--proof-no-trusted" => Some(&mut policy.no_trusted),
+            "--proof-reject-vacuous" => Some(&mut policy.reject_vacuous),
+            "--proof-strict-coverage" => Some(&mut policy.strict_coverage),
+            "--proof-equivalent" => Some(&mut policy.equivalent),
+            _ => None,
+        };
+        if let Some(flag) = toggle {
+            *flag = true;
+            index += 1;
             continue;
         }
         if argument == "--proof-public" || argument == "--proof-coverage" {
@@ -535,7 +560,56 @@ pub fn run(args: &[String]) -> i32 {
         index += 1;
     }
     let _limits = crate::quality::configure(policy.limits);
-    if (policy.api() || policy.coverage || policy.minimum.is_some())
+    if policy.equivalent {
+        if files.len() != 2
+            || policy.analysis()
+            || policy.api()
+            || policy.coverage
+            || policy.minimum.is_some()
+            || project_root.is_some()
+            || mode == Mode::Off
+            || runtime_only
+            || emit_js_path.is_some()
+            || lean_path.is_some()
+            || replay_certificates_path.is_some()
+            || save_certificates_path.is_some()
+            || cache_dir.is_some()
+            || clean_cache
+            || file_path_set
+            || discover
+            || list_obligations
+            || function_filter.is_some()
+            || trusted_base_output
+        {
+            eprintln!(
+                "error: --proof-equivalent requires two standalone input files and no other analysis or emission"
+            );
+            return 1;
+        }
+        let load = |path: &str| {
+            let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+            crate::compiler::with_checked_source_options(
+                path,
+                &text,
+                &compiler_options,
+                crate::lower::lower_source_file,
+            )
+        };
+        let result = (|| crate::smt::compare_programs(&load(&files[0])?, &load(&files[1])?))();
+        if json_output {
+            println!(
+                "{}",
+                serde_json::json!({"equivalent":match &result {Ok(_)=>Some(true),Err(e) if e.contains(": Z3 found a counterexample")=>Some(false),Err(_)=>None},"functions":result.as_ref().ok(),"error":result.as_ref().err()})
+            );
+        } else {
+            match &result {
+                Ok(names) => println!("Equivalent (JS SameValue): {}", names.join(", ")),
+                Err(e) => eprintln!("equivalence not established: {e}"),
+            }
+        }
+        return i32::from(result.is_err());
+    }
+    if (policy.analysis() || policy.api() || policy.coverage || policy.minimum.is_some())
         && (runtime_only
             || replay_certificates_path.is_some()
             || mode == Mode::Off
@@ -741,9 +815,11 @@ pub fn run(args: &[String]) -> i32 {
         };
         match project_result {
             Ok(outcome) => {
+                let quality = policy.evidence(&outcome.program, &outcome.report, json_output);
                 print!(
                     "{}",
                     render_report(
+                        &quality,
                         &outcome.report,
                         &outcome.program,
                         json_output,
@@ -757,6 +833,7 @@ pub fn run(args: &[String]) -> i32 {
                     &outcome.report,
                     Some(&outcome.exports),
                     json_output,
+                    &quality,
                 ) {
                     eprintln!("error: {e}");
                     return 1;
@@ -926,6 +1003,7 @@ pub fn run(args: &[String]) -> i32 {
         };
         match source_result {
             Ok((program, report)) => {
+                let quality = policy.evidence(&program, &report, json_output);
                 if let Some(path) = lean_path {
                     match crate::lean::export(&program)
                         .and_then(|text| std::fs::write(path, text).map_err(|e| e.to_string()))
@@ -940,6 +1018,7 @@ pub fn run(args: &[String]) -> i32 {
                 print!(
                     "{}",
                     render_report(
+                        &quality,
                         &report,
                         &program,
                         json_output,
@@ -948,7 +1027,7 @@ pub fn run(args: &[String]) -> i32 {
                         trusted_base_output
                     )
                 );
-                if let Err(e) = policy.audit(&program, &report, None, json_output) {
+                if let Err(e) = policy.audit(&program, &report, None, json_output, &quality) {
                     eprintln!("error: {e}");
                     return 1;
                 }

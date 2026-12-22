@@ -1,6 +1,8 @@
 //! Optional external decision procedure for functions with inductive loop invariants.
 //! Only generated identifiers reach SMT-LIB. Rechecking always invokes Z3.
+mod analysis;
 mod relation;
+pub use analysis::{compare_programs, strength, suggest};
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -948,7 +950,7 @@ fn lookup(env: &Env, name: &str, ty: Type) -> Result<String> {
         .ok_or_else(|| format!("invalid SMT operand {name}"))
 }
 
-pub fn verify(function: &Function) -> FunctionReport {
+fn query_for(function: &Function) -> (Query<'_>, &'static str) {
     let fp = function.arithmetic == Arithmetic::Ieee754;
     let logic = if function.arithmetic == Arithmetic::Collections {
         "ALL"
@@ -959,7 +961,7 @@ pub fn verify(function: &Function) -> FunctionReport {
     } else {
         "QF_NRA"
     };
-    let mut query = Query {
+    let query = Query {
         function,
         fp,
         script: format!("(set-option :timeout 8000)\n(set-logic {logic})\n"),
@@ -972,6 +974,10 @@ pub fn verify(function: &Function) -> FunctionReport {
         assertions: BTreeMap::new(),
         returns: Vec::new(),
     };
+    (query, logic)
+}
+pub fn verify(function: &Function) -> FunctionReport {
+    let (mut query, logic) = query_for(function);
     let mut warnings = Vec::new();
     let error = if function.arithmetic == Arithmetic::Collections {
         function

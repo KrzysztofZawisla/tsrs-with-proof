@@ -585,6 +585,25 @@ fn verify_program_inner(
             break;
         }
     }
+    // A caller cannot recover feasibility from a callee whose contract was
+    // only established on contradictory paths, even in gradual mode.
+    let mut uncertain: BTreeSet<_> =
+        reports.iter().filter(|e| !crate::quality::feasible(e)).map(|e| e.name.clone()).collect();
+    loop {
+        let previous = uncertain.len();
+        for (report, deps) in reports.iter_mut().zip(&calls) {
+            if report.status == FunctionStatus::Verified
+                && !uncertain.contains(&report.name)
+                && let Some(dep) = deps.iter().find(|d| uncertain.contains(*d))
+            {
+                report.warnings.push(format!("inconclusive dependency {dep}"));
+                uncertain.insert(report.name.clone());
+            }
+        }
+        if uncertain.len() == previous {
+            break;
+        }
+    }
     ProgramReport { mode, functions: reports, core: core_reports }
 }
 
@@ -3422,11 +3441,22 @@ fn process_stmt(
             path.cond.push(formula);
             out.push(path);
         }
-        Stmt::Assume(formula, _) => {
+        Stmt::Assume(formula, span) => {
             let state = path.state.clone();
             let formula = eval_bool(formula, &state, &mut path.cond, ctx)?.to_formula()?;
             ctx.add_axiom(format!("assume: {formula}"));
             path.cond.push(formula);
+            if crate::kernel::prove_checked(&path.cond, &Formula::False).is_ok()
+                && crate::kernel::prove_checked(&path.cond[..path.cond.len() - 1], &Formula::False)
+                    .is_err()
+            {
+                let message =
+                    format!("vacuous proof: inconsistent @assume at {}:{}", span.line, span.column);
+                if ctx.mode == Mode::Strict {
+                    ctx.errors.push(message.clone());
+                }
+                ctx.add_warning(message);
+            }
             out.push(path);
         }
         Stmt::Expr(expression) => {
