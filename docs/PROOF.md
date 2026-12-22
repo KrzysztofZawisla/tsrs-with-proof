@@ -25,7 +25,7 @@ from the repository root.
 | Types | Scalar-constrained function type parameters, same-kind literal unions including named aliases, and private numeric or string enum types and member reads. | Types are erased to their scalar representation. The proof does not infer a disjunction from union types. No mixed representations or general generic instantiation. |
 | Labels | Loop and switch labels, including jumps across nested `while`, `do` and classic `for` loops. | No labeled blocks or jumps across an intervening `switch`, `for-in` or `for-of` target. |
 | Iteration and promises | Finite generators, local iterator handles, direct async steps, scalar Promise outcomes and selected combinators. See [protocol objects](#local-heap-and-protocol-objects). | Static scheduling covers local FIFO jobs. Use [runtime checks](#runtime-checks-for-native-protocols) for arbitrary native implementations. |
-| Exceptions | Numeric `@signals` clauses, exceptional call paths, scalar throws and flat object literal throws with scalar fields. A catch can read a field such as `e.code`. | No arbitrary object graph, class-based exception matching or object-valued `@signals`. |
+| Exceptions (default) | Numeric `@signals` clauses, exceptional call paths, scalar throws and flat object literal throws with scalar fields. A catch can read a field such as `e.code`. | For object identity, arbitrary thrown values and nested handlers, see [exceptional exits in `@collections`](#recursive-traps-and-exceptional-exits). |
 | Strings | Equality and inequality on variables and unescaped quoted literals, plus UTF-16 `.length` in contracts. | Unknown string equalities become propositional atoms. No general string solver or automatic inference of length from equality. |
 | Products (kernel) | Checked polynomial expansion cancels matching terms and proves nonnegativity of sums of even monomials. | Degree at most 16, at most 256 terms, and a 4096-step expansion budget. Remaining nonlinear comparisons fail verification. |
 | Floating point (kernel) | Closed numeric expressions in `Object.is`, `Number.isNaN`, `Number.isFinite`, `Number.isInteger` and selected `Number(...)` conversions. | Only safe integer conversion results other than negative zero enter the integer IR. Symbolic arithmetic still uses mathematical numbers. |
@@ -193,8 +193,8 @@ deleteProperty traps forward to ordinary records.
 
 The proof checks trap invariants, including unique string or symbol keys
 for `ownKeys`, object results for construction and truthful extensibility
-reports. Use dense argument arrays and complete configurable data
-descriptors. Accessors, mutable handlers, captured locals, actual prototype
+reports. Use dense argument arrays and complete data
+descriptors. Accessors, mutable handlers, reassigned captures, actual prototype
 changes and non-extensible targets remain outside the model.
 
 [Revocation, symbols and re-entry](../crates/tsrs_proof/tests/fixtures/reentrant.ts)
@@ -202,11 +202,8 @@ have executable examples and strict proofs.
 
 * `Proxy.revocable` supports a local handle or destructured proxy and
   revoker, including renamed bindings. Revocation is idempotent and all
-  aliases observe it. Use `isRevoked(p)` in a specification. An operation
-  on a revoked proxy must be unreachable or handled by a direct
-  `try { ... } catch { ... }`. This catch models the revocation TypeError
-  at the caller, without a catch binding, nested handlers or finally.
-  Violating other trap invariants still fails the proof.
+  aliases observe it. Use `isRevoked(p)` in a specification. Revoked dispatch
+  raises a TypeError that can be caught or covered by an exceptional contract.
 * `symbol` parameters may alias. `Symbol()` and `Symbol(description)`
   allocate distinct identities. `Symbol.for(key)` shares identity by
   string key. Well-known symbols such as `Symbol.iterator` have their own
@@ -214,13 +211,49 @@ have executable examples and strict proofs.
   and registry arguments must be strings. The model does not coerce objects.
 * An unannotated handler can re-enter once per active trap. The solver
   must prove a further entry unreachable. For data-dependent recursion,
-  annotate a method `get(target, key, receiver)` with `@decreases`,
-  `@ensures` and any required `@requires`. The induction checks the body
-  on an arbitrary heap and key, checks descent at every recursive call,
-  and uses only the postconditions for the returned state. This requires
-  a stable parameter binding and the same nonrevocable proxy as receiver.
-  Calls to separate source functions inside measured traps are unsupported.
-  As with other recursive proofs, stack exhaustion is outside the model.
+  use the induction rule below.
+
+#### Recursive traps and exceptional exits
+
+[Induction examples](../crates/tsrs_proof/tests/fixtures/proxy-induction.ts)
+cover all 13 internal methods on revocable proxies. Annotate an inline
+method with `@decreases`, `@ensures` and any required `@requires`. The
+checker verifies the body for arbitrary arguments of that internal method
+and a fresh heap in which the proxy is active. The target, proxy and
+captured references keep their identities. The measure must be a
+nonnegative integer and decrease strictly on each measured recursive
+edge, including calls between methods of the same proxy. There is no
+unrolling depth for these proofs. Native stack exhaustion is excluded.
+
+Use stable parameter bindings and the original receiver for measured
+get and set traps. An inline method can capture a local proxy, revoker
+or handle declared with `const` and other bindings that the checker can
+show are never reassigned. Updates to the contents of captured objects
+remain visible to all aliases. Measured traps can inline ordinary
+same-file `@collections` helpers. They cannot use another proxy's
+induction hypothesis or a separate recursive function summary.
+
+[Exception examples](../crates/tsrs_proof/tests/fixtures/proxy-completions.ts)
+show nested `try`, `catch (e)`, rethrow and `finally` across traps and
+calls. Every exceptional exit carries the thrown JavaScript value and
+the heap at the point of failure. A normal `finally` preserves the
+pending completion. A throw, return, break or continue inside it replaces
+the pending completion.
+
+Use `@signals` with `exception` to describe an escaping value and its
+effects. Multiple clauses must all hold. Omitting `@signals` requires
+that no exception escapes a verified function or measured trap. For an
+always-throwing body, use `@ensures false`. As with function summaries,
+state all needed heap facts separately for normal and exceptional exits,
+including `isRevoked(p)` when the caller relies on revocation.
+
+Modeled TypeErrors include revoked dispatch, duplicate own keys, invalid
+prototype or constructor results, inconsistent extensibility and invalid
+configurability claims for complete data descriptors. A handler can
+revoke its own proxy and finish normally. Subsequent dispatch observes
+the revocation. This is a synchronous model. Unsupported JavaScript
+expressions, accessors and arbitrary prototype walks remain outside the
+proof, even inside a catch block.
 
 ### Typed local data and finite specialization
 
@@ -449,7 +482,7 @@ function recover(x: number): number {
 }
 ```
 
-Each `@signals` clause must hold when a numeric exception escapes after `finally`.
+In the default mode, each `@signals` clause must hold when a numeric exception escapes after `finally`.
 The clause can refer to the numeric payload as `exception` and to numeric or boolean inputs.
 It cannot use `result`. At a call, the verifier considers a possible exceptional exit constrained
 by the callee's clauses, separately from its normal postconditions. This can include paths that
@@ -620,7 +653,7 @@ function abs(x: number): number {
 | `@total` | function | termination and no-panic obligations; a standalone `@total` function is verified, and a `@total` caller requires an explicit `@total` on its callees |
 | `@never_panics` | function | no-panic obligations (division by zero in the subset); a standalone `@never_panics` function is verified, and a `@never_panics` caller requires `@never_panics` or `@total` on its callees |
 | `@no_throw` | function | proves no modeled exception escapes, including exceptional call paths |
-| `@signals <formula>` | function | exceptional postcondition on a numeric `exception` |
+| `@signals <formula>` | function or measured trap | exceptional postcondition on `exception`, numeric by default or a symbolic JS value in `@collections` |
 
 Formulas use `true`, `false`, integer literals, variables, `result`, `old(x)`,
 `+`, `-`, `*`, `/`, comparisons, `&&`, `||`, `!`, `=>` and `<=>`.

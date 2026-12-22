@@ -1658,7 +1658,10 @@ pub(super) fn lower_header(
                     arithmetic = crate::ir::Arithmetic::Collections;
                     verified = true;
                 }
-                AnnotationKind::Requires | AnnotationKind::Ensures | AnnotationKind::Decreases => {}
+                AnnotationKind::Requires
+                | AnnotationKind::Ensures
+                | AnnotationKind::Decreases
+                | AnnotationKind::Signals => {}
                 _ => return Err("unsupported annotation with @collections".to_owned()),
             }
             continue;
@@ -2851,6 +2854,7 @@ fn proof_body(
             "Array",
             "Object",
             "Number",
+            "TypeError",
             "Symbol",
             "Proxy",
             "Reflect",

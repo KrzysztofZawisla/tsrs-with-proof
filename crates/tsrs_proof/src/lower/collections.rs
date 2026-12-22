@@ -1,5 +1,6 @@
 //! SMT model for open inputs. All references address the same heap.
 //! Generated variables are independent of source identifiers.
+mod completion;
 mod proxy;
 use super::{
     Annotation, AnnotationKind, ExternalModuleIndicatorOptions, Kind, Node, P, Path, ScriptKind,
@@ -50,6 +51,7 @@ enum Ty {
     Proxy,
     Handle,
     Revoker,
+    TypeError,
     Callable,
     Key,
     Array,
@@ -167,7 +169,9 @@ struct Builder {
     handles: BTreeMap<String, (Term, Term)>,
     revokers: BTreeMap<String, Term>,
     symbols: Vec<String>,
-    revoked_errors: Option<Vec<State>>,
+    errors: Vec<(State, Term)>,
+    returns: Vec<(State, Term)>,
+    defer: Option<usize>,
     file: P<SourceFile>,
     script: String,
     next: usize,
@@ -203,7 +207,9 @@ fn formula(text: &str) -> Result<P<Node>> {
 fn check_binding(name: &str) -> Result<()> {
     if matches!(
         name,
-        "Symbol"
+        "exception"
+            | "TypeError"
+            | "Symbol"
             | "Proxy"
             | "Reflect"
             | "undefined"
@@ -498,6 +504,12 @@ impl Builder {
         let expr = n.as_binary_expression();
         let op = expr.operator_token().kind();
         let left = self.expr(st, expr.left())?;
+        if op == Kind::InstanceOfKeyword && ident(expr.right()).as_deref() == Ok("TypeError") {
+            let x = left.js()?;
+            // A proxy can intercept the prototype walk.
+            self.check(st, &format!("(not (and ((_ is obj) {x}) (= (kind (addr {x})) 5)))"));
+            return Ok(Term(Ty::Bool, format!("(and ((_ is obj) {x}) (= (kind (addr {x})) 9))")));
+        }
         if matches!(op, And | Or) {
             let a = self.boolean(st, &left)?;
             let mut active = st.clone();
@@ -1161,6 +1173,7 @@ impl Builder {
             Ty::Callable => 6,
             Ty::Handle => 7,
             Ty::Revoker => 8,
+            Ty::TypeError => 9,
             Ty::Array => 1,
             Ty::Map => 2,
             Ty::Record => 4,
@@ -1170,7 +1183,8 @@ impl Builder {
         for x in st.env.values().chain(self.entry.env.values()) {
             if matches!(
                 x.0,
-                Ty::Handle
+                Ty::TypeError
+                    | Ty::Handle
                     | Ty::Revoker
                     | Ty::Proxy
                     | Ty::Callable
@@ -1381,17 +1395,20 @@ impl Builder {
         local.base_order = self.arbitrary("Order");
         let value = Term(Ty::Js, self.arbitrary("V"));
         local.path = self.define("Bool", &format!("(and {} (data {}))", local.path, value.1));
-        local.env.insert("result".into(), value.clone());
-        for a in anns.iter().filter(|a| a.kind == AnnotationKind::Ensures) {
-            let start = self.failures.len();
-            let post = self.cond(&local, formula(&a.text)?)?;
-            // Definedness of the postcondition is proved in the callee's
-            // separate obligation, so include it in the return relation.
-            for bad in self.failures.split_off(start) {
-                local.path = self.define("Bool", &format!("(and {} (not {bad}))", local.path));
-            }
-            local.path = self.define("Bool", &format!("(and {} {post})", local.path));
+        if anns.iter().any(|a| a.kind == AnnotationKind::Signals) {
+            // Overlapping normal and exceptional postconditions must not
+            // let a subsequent branch join discard either completion.
+            let throwing = self.arbitrary("Bool");
+            let mut err = local.clone();
+            err.path = self.define("Bool", &format!("(and {} {throwing})", local.path));
+            local.path = self.define("Bool", &format!("(and {} (not {throwing}))", local.path));
+            err.env.insert("exception".into(), value.clone());
+            self.constrain_exit(&mut err, anns, AnnotationKind::Signals)?;
+            err.env.clone_from(&caller.env);
+            self.errors.push((err, value.clone()));
         }
+        local.env.insert("result".into(), value.clone());
+        self.constrain_exit(&mut local, anns, AnnotationKind::Ensures)?;
         self.entry = outer;
         self.spec = false;
         caller.path = local.path;
@@ -1401,12 +1418,27 @@ impl Builder {
         caller.base_order = local.base_order;
         Ok(value)
     }
+    fn constrain_exit(
+        &mut self,
+        local: &mut State,
+        anns: &[Annotation],
+        kind: AnnotationKind,
+    ) -> Result<()> {
+        for a in anns.iter().filter(|a| a.kind == kind) {
+            let start = self.failures.len();
+            let post = self.cond(local, formula(&a.text)?)?;
+            // Definedness of the postcondition is proved in the callee's
+            // separate obligation, so include it in the return relation.
+            for bad in self.failures.split_off(start) {
+                local.path = self.define("Bool", &format!("(and {} (not {bad}))", local.path));
+            }
+            local.path = self.define("Bool", &format!("(and {} {post})", local.path));
+        }
+        Ok(())
+    }
     // Inline source bodies. A callee has fresh lexical bindings and its own
     // old(...) snapshot, but shares both stores with the caller.
     fn inline(&mut self, caller: &mut State, n: P<Node>) -> Result<Term> {
-        if self.trap_rank.is_some() {
-            return Err("measured trap cannot inline another function".into());
-        }
         let c = n.as_call_expression();
         let name = ident(c.expression())?;
         if caller.env.contains_key(&name) || c.question_dot_token().is_some() {
@@ -1447,6 +1479,9 @@ impl Builder {
             local.env.insert(id, self.expr(caller, arg)?);
         }
         if let Some(a) = anns.iter().find(|a| a.kind == AnnotationKind::Decreases) {
+            if self.trap_rank.is_some() {
+                return Err("measured trap cannot use a separate recursive function summary".into());
+            }
             return self.summary(caller, local, node, &anns, &a.text);
         }
         if self.calls.contains(&name) || self.calls.len() >= 8 {
@@ -1467,6 +1502,7 @@ impl Builder {
             }
         }
         self.spec = false;
+        let mark = self.errors.len();
         self.calls.push(name);
         self.exits.push(Vec::new());
         for exit in self.block(local, f.body().ok_or("callee has no body")?)? {
@@ -1474,11 +1510,16 @@ impl Builder {
         }
         let exits = self.exits.pop().ok_or("missing return frame")?;
         self.calls.pop();
+        self.unwind(mark, caller);
         self.entry = outer;
         self.post = post;
         self.join(caller, exits)
     }
     fn join(&mut self, caller: &mut State, mut exits: Vec<(State, Term)>) -> Result<Term> {
+        if exits.is_empty() {
+            caller.path = "false".into();
+            return Ok(Term(Ty::Js, "undef".into()));
+        }
         let guards = exits.iter().map(|(st, _)| st.path.as_str()).collect::<Vec<_>>().join(" ");
         caller.path = self.define("Bool", &format!("(or {guards})"));
         let (mut joined, mut value) = exits.pop().ok_or("no normal collection return")?;
@@ -1521,6 +1562,9 @@ impl Builder {
         if n.kind() == Kind::BinaryExpression {
             let b = n.as_binary_expression();
             let op = b.operator_token().kind();
+            if op == Kind::InstanceOfKeyword {
+                return self.expr(st, n);
+            }
             if !matches!(op, Kind::EqualsToken | Kind::AmpersandAmpersandToken | Kind::BarBarToken)
             {
                 let a = self.effect(st, b.left())?;
@@ -1550,6 +1594,18 @@ impl Builder {
         if n.kind() == Kind::NewExpression {
             let c = n.as_new_expression();
             let ty = match ident(c.expression())?.as_str() {
+                "TypeError" => {
+                    let args = c.arguments().map_or(&[][..], |a| a.nodes());
+                    match args {
+                        [] => {}
+                        [message] => {
+                            let v = self.expr(st, *message)?.js()?;
+                            self.check(st, &format!("((_ is txt) {v})"));
+                        }
+                        _ => return Err("expected optional TypeError message".into()),
+                    }
+                    return Ok(self.allocate(st, Ty::TypeError, "((as const Cells) hole)", "0"));
+                }
                 "Map" => Ty::Map,
                 "Set" => Ty::Set,
                 _ => return Err("expected new Map or Set".into()),
@@ -1738,7 +1794,12 @@ impl Builder {
                 return Err("nested symbolic traversal".into());
             }
             Kind::ForOfStatement => return self.search(st, n),
-            Kind::TryStatement => return self.catch_revoked(st, n),
+            Kind::ThrowStatement => {
+                let value = self.effect(&mut st, n.as_throw_statement().expression())?;
+                self.errors.push((st, value));
+                return Ok(Vec::new());
+            }
+            Kind::TryStatement => return self.try_block(st, n),
             Kind::WhileStatement => return self.induction(st, n, &inv),
             Kind::Block => return self.block(st, n),
             Kind::VariableStatement => {
@@ -1753,13 +1814,29 @@ impl Builder {
                             &mut st,
                             decl.initializer().ok_or("missing revocable initializer")?,
                         )?;
-                        self.bind_handle(&mut st, decl.name(), &value)?;
+                        self.bind_handle(
+                            &mut st,
+                            decl.name(),
+                            &value,
+                            list.flags().intersects(tsrs_ast::NodeFlags::Const)
+                                && decl
+                                    .initializer()
+                                    .is_some_and(|v| v.kind() == Kind::CallExpression),
+                        )?;
                         continue;
                     }
                     let name = ident(decl.name())?;
                     check_binding(&name)?;
                     let value =
                         self.effect(&mut st, decl.initializer().ok_or("expected initializer")?)?;
+                    if list.flags().intersects(tsrs_ast::NodeFlags::Const)
+                        && decl.initializer().is_some_and(|v| {
+                            matches!(v.kind(), Kind::NewExpression | Kind::CallExpression)
+                        })
+                        && matches!(value.0, Ty::Proxy | Ty::Handle)
+                    {
+                        self.capture(&name, &value);
+                    }
                     if st.env.insert(name, value).is_some() {
                         return Err("shadowed symbolic binding".into());
                     }
@@ -1803,6 +1880,10 @@ impl Builder {
         Ok(vec![st])
     }
     fn finish(&mut self, mut st: State, value: Term) -> Result<()> {
+        if self.defer == Some(self.exits.len()) {
+            self.returns.push((st, value));
+            return Ok(());
+        }
         if let Some(frame) = self.exits.last_mut() {
             frame.push((st.clone(), value.clone()));
         }
@@ -1939,7 +2020,9 @@ fn obligations(
         handles: BTreeMap::new(),
         revokers: BTreeMap::new(),
         symbols: Vec::new(),
-        revoked_errors: None,
+        errors: Vec::new(),
+        returns: Vec::new(),
+        defer: None,
         file,
         script: PRELUDE.into(),
         next: 0,
@@ -1991,6 +2074,7 @@ fn obligations(
     for exit in b.block(st, f.body().ok_or("expected function body")?)? {
         b.finish(exit, Term(Ty::Js, "undef".into()))?;
     }
+    b.check_signals(0, anns)?;
     let _ = writeln!(
         b.script,
         "(assert (or {}))\n(check-sat-using (then simplify solve-eqs elim-term-ite simplify smt))",

@@ -683,3 +683,86 @@ fn revoked_unsafe_cycles_and_invalid_symbol_lists() {
     let drain = src.split("// @collections").find(|s| s.contains("function drainTrap(")).unwrap();
     rejected(&format!("// @collections{}", drain.replace("t.items.pop();", "")), "counterexample");
 }
+
+#[test]
+fn induction_on_every_revocable_internal_method() {
+    let source = include_str!("../fixtures/proxy-induction.ts");
+    let js = tsrs_proof::compiler::emit_js("induction.ts", source).unwrap();
+    run_effects_js(
+        &js,
+        r"
+        for (const n of [0,1,17,93]) {
+          for (const [op,value] of [
+            [check_get,true],[check_set,true],[check_has,true],[check_deleteProperty,true],
+            [check_setPrototypeOf,true],[check_getPrototypeOf,null],[check_isExtensible,true],
+            [check_preventExtensions,false],[check_getOwnPropertyDescriptor,undefined],
+            [check_defineProperty,true],[check_ownKeys,[]]
+          ]) {
+            const box = { items: Array(n) };
+            const got = op(box);
+            if(box.items.length || (Array.isArray(value) ? !Array.isArray(got) || got.length : got!==value))
+              throw Error(op.name);
+          }
+        }
+        if(!check_apply() || typeof check_construct() !== 'object') throw Error('callable');
+    ",
+    );
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    verified(source, 13);
+    for name in ["check_set(", "check_apply(", "check_construct("] {
+        let body = source.split("// @collections").find(|s| s.contains(name)).unwrap();
+        // Keep the non-decreasing callable witness concrete. Both calls
+        // supply exactly three arguments, so no quantified model is needed.
+        let bad = body
+            .replace("t.items.pop();", "")
+            .replace("args.pop();", "")
+            .replace("forall(i, 0, args.length, i in args)", "args.length === 3")
+            .replace(", args);", ", [1, 2, 3]);");
+        rejected(&format!("// @collections{bad}"), "counterexample");
+    }
+}
+
+#[test]
+fn proxy_abrupt_completions_preserve_heap_and_identity() {
+    let src = include_str!("../fixtures/proxy-completions.ts");
+    let js = tsrs_proof::compiler::emit_js("completions.ts", src).unwrap();
+    run_effects_js(
+        &js,
+        r"
+        for (const n of [0,1,19,128]) {
+          const box = { items: Array(n), done: false, cleaned: false };
+          if(!revokeAtEnd(box) || box.items.length) throw Error('revocation');
+          if(!rethrowIdentity(box) || !box.cleaned || !box.done) throw Error('rethrow');
+        }
+        for(const x of [undefined,null,-0,NaN,{},Symbol('a'),new TypeError()]) {
+          if(!Object.is(measuredThroughHelper(x),x) || !Object.is(captured(x),x) || !Object.is(override(x),x) || !Object.is(catchCall(x),x)) throw Error('identity');
+          let caught=false;
+          try { throwValue(x); } catch (e) { caught=Object.is(e,x); }
+          if(!caught) throw Error('exception');
+        }
+        const arr=[1,2]; cleanup(arr); if(arr.length) throw Error('break');
+        if(!descriptorInvariant() || !invalidKeys()) throw Error('invalid keys');
+    ",
+    );
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    verified(src, 10);
+    for body in [
+        "try { return true; } finally { throw 7; }",
+        "try { throw {}; } catch (e) { throw e; }",
+        "try { throw 1; } finally { return false; }",
+        "const p=new Proxy({}, {has():boolean{throw 0;} }); return Reflect.has(p,'x');",
+    ] {
+        rejected(
+            &format!("// @collections\n// @ensures result\nfunction bad():boolean{{ {body} }}"),
+            "counterexample",
+        );
+    }
+    rejected(
+        "// @collections\n// @ensures false\n// @signals exception === 1\nfunction bad():never {throw 2;}",
+        "counterexample",
+    );
+}

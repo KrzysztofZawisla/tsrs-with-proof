@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 #[derive(Clone)]
 pub(super) struct Proxy {
     target: Term,
+    captures: BTreeMap<String, Term>,
     traps: BTreeMap<String, P<Node>>,
 }
 
@@ -32,7 +33,24 @@ impl Builder {
             _ => Err("unknown revocable property".into()),
         }
     }
-    pub(super) fn bind_handle(&self, st: &mut State, pattern: P<Node>, h: &Term) -> Result<()> {
+    pub(super) fn capture(&mut self, name: &str, v: &Term) {
+        let proxy = match v.0 {
+            Ty::Proxy => v,
+            Ty::Handle => &self.handles[&v.1].0,
+            Ty::Revoker => &self.revokers[&v.1],
+            _ => return,
+        };
+        if let Some(p) = self.proxies.get_mut(&proxy.1) {
+            p.captures.insert(name.into(), v.clone());
+        }
+    }
+    pub(super) fn bind_handle(
+        &mut self,
+        st: &mut State,
+        pattern: P<Node>,
+        h: &Term,
+        capture: bool,
+    ) -> Result<()> {
         if h.0 != Ty::Handle {
             return Err("expected revocable handle".into());
         }
@@ -48,6 +66,9 @@ impl Builder {
             let id = ident(name)?;
             check_binding(&id)?;
             let value = self.handle_part(h, &ident(b.property_name().unwrap_or(name))?)?;
+            if capture {
+                self.capture(&id, &value);
+            }
             if st.env.insert(id, value).is_some() {
                 return Err("shadowed proxy binding".into());
             }
@@ -64,25 +85,6 @@ impl Builder {
             "false".into()
         };
         Ok(Term(Ty::Bool, flag))
-    }
-    pub(super) fn catch_revoked(&mut self, st: State, n: P<Node>) -> Result<Vec<State>> {
-        let t = n.as_try_statement();
-        let c = t.catch_clause().ok_or("expected catch")?.as_catch_clause();
-        if t.finally_block().is_some()
-            || c.variable_declaration().is_some()
-            || self.revoked_errors.is_some()
-            || !self.exits.is_empty()
-        {
-            return Err("use a single catch without a binding or finally for revocation".into());
-        }
-        let env = st.env.clone();
-        self.revoked_errors = Some(Vec::new());
-        let mut paths = self.block(st, t.try_block())?;
-        for mut err in self.revoked_errors.take().unwrap() {
-            err.env.retain(|name, _| env.contains_key(name));
-            paths.extend(self.block(err, c.block())?);
-        }
-        Ok(paths)
     }
     fn proxy_name(&self, st: &State, n: P<Node>) -> Option<Term> {
         if n.kind() == Kind::PropertyAccessExpression {
@@ -196,7 +198,18 @@ impl Builder {
             }
         }
         let proxy = self.allocate(st, Ty::Proxy, "((as const Cells) hole)", "0");
-        self.proxies.insert(proxy.1.clone(), Proxy { target, traps });
+        // Stable bindings are captured by identity. Mutable contents stay
+        // in the shared heap. Never snapshot a reassigned lexical variable.
+        let captures = st
+            .env
+            .iter()
+            .filter(|(name, v)| {
+                !matches!(v.0, Ty::Integer | Ty::Bound)
+                    && !self.file.statements.nodes().iter().any(|&stmt| assigned(stmt, name))
+            })
+            .map(|(name, v)| (name.clone(), v.clone()))
+            .collect();
+        self.proxies.insert(proxy.1.clone(), Proxy { target, captures, traps });
         Ok(proxy)
     }
     fn execute_trap(
@@ -214,7 +227,10 @@ impl Builder {
             return Ok(missing());
         }
         let mut local = st.clone();
-        local.env.clear();
+        local.env.clone_from(&self.proxies[&receiver.1].captures);
+        for p in trap.parameters() {
+            local.env.remove(&ident(p.as_parameter_declaration().name())?);
+        }
         for (i, p) in trap.parameters().iter().enumerate() {
             let param = p.as_parameter_declaration();
             let id = ident(param.name())?;
@@ -227,18 +243,20 @@ impl Builder {
             }
         }
         let body = trap.body().ok_or("missing trap body")?;
+        if self.proxies[&receiver.1].captures.keys().any(|name| assigned(body, name)) {
+            return Err("cannot assign a captured proxy binding".into());
+        }
         let anns = annotations_for_node(self.file, trap);
         if !anns.is_empty() {
             let measures =
                 anns.iter().filter(|a| a.kind == AnnotationKind::Decreases).collect::<Vec<_>>();
             let [measure] = measures.as_slice() else {
-                return Err("expected one @decreases on recursive get".into());
+                return Err("expected one @decreases on recursive trap".into());
             };
-            if trap.name().and_then(|n| ident(n).ok()).as_deref() != Some("get")
-                || args.len() != 3
-                || args[2].1 != receiver.1
-                || trap.parameters().len() != 3
-                || self.revokers.values().any(|v| v.1 == receiver.1)
+            let op = ident(trap.name().ok_or("expected an annotated method")?)?;
+            if (matches!(op.as_str(), "get" | "set")
+                && args.last().is_none_or(|a| a.1 != receiver.1))
+                || trap.parameters().len() > args.len()
                 || local.env.keys().any(|name| assigned(body, name))
                 || anns.iter().any(|a| {
                     !matches!(
@@ -246,10 +264,11 @@ impl Builder {
                         AnnotationKind::Requires
                             | AnnotationKind::Ensures
                             | AnnotationKind::Decreases
+                            | AnnotationKind::Signals
                     )
                 })
             {
-                return Err("expected get(target,key,receiver) with stable bindings and the original nonrevocable receiver".into());
+                return Err("expected stable trap bindings and original receiver".into());
             }
             let posts = anns
                 .iter()
@@ -257,7 +276,7 @@ impl Builder {
                 .map(|a| formula(&a.text))
                 .collect::<Result<Vec<_>>>()?;
             if posts.is_empty() {
-                return Err("recursive get needs @ensures".into());
+                return Err("recursive trap needs @ensures".into());
             }
             let outer = std::mem::replace(&mut self.entry, local.clone());
             self.spec = true;
@@ -274,25 +293,54 @@ impl Builder {
             let next = self.measure(&local, &measure.text)?;
             if let Some((id, previous)) = &self.trap_rank {
                 if id != &receiver.1 {
-                    return Err("recursive get changed proxy".into());
+                    return Err("recursive trap changed proxy".into());
                 }
                 self.check(&local, &format!("(< {next} {previous})"));
-            } else {
-                // Prove one arbitrary invocation, independently of the caller's
-                // heap, key and path. Recursive calls use only its contract.
+            }
+            if !self.active_traps.iter().any(|t| t.pos() == trap.pos()) {
+                // Quantify over fresh arguments of the internal method, keeping
+                // the proxy, target and immutable captures at their addresses.
                 let mut head = local.clone();
-                self.havoc(&mut head, body);
-                let key = self.arbitrary("V");
-                head.path = Self::data_key(&key);
-                let p = trap.parameters()[1].as_parameter_declaration();
-                head.env.insert(ident(p.name())?, Term(Ty::Key, key));
+                head.heap = self.arbitrary("Heap");
+                head.sizes = self.arbitrary("Sizes");
+                head.base_order = self.arbitrary("Order");
+                head.order = "unstamped".into();
+                head.path = format!("(not {})", self.revoked(&head, receiver)?.1);
+                for (i, p) in trap.parameters().iter().enumerate().skip(1) {
+                    let name = ident(p.as_parameter_declaration().name())?;
+                    let v = self.arbitrary("V");
+                    let (ty, domain) = match (op.as_str(), i) {
+                        ("get" | "construct", 2) | ("set", 3) => continue,
+                        ("apply", 2) | ("construct", 1) => {
+                            let size = format!("(select {} (addr {v}))", head.sizes);
+                            (
+                                Ty::Array,
+                                format!(
+                                    "(and ((_ is obj) {v}) (= (kind (addr {v})) 1) (<= 0 {size} 4294967295))"
+                                ),
+                            )
+                        }
+                        ("defineProperty", 2) => {
+                            (Ty::Record, format!("(and ((_ is obj) {v}) (= (kind (addr {v})) 4))"))
+                        }
+                        ("setPrototypeOf", 1) => {
+                            (Ty::Js, format!("(or (= {v} nil) ((_ is obj) {v}))"))
+                        }
+                        ("apply", 1) | ("set", 2) => (Ty::Js, format!("(data {v})")),
+                        _ => (Ty::Key, Self::data_key(&v)),
+                    };
+                    head.path = self.define("Bool", &format!("(and {} {domain})", head.path));
+                    head.env.insert(name, Term(ty, v));
+                }
                 self.entry = head.clone();
                 for &req in &pre {
                     let ok = self.cond(&head, req)?;
                     head.path = self.define("Bool", &format!("(and {} {ok})", head.path));
                 }
                 let rank = self.measure(&head, &measure.text)?;
-                self.trap_rank = Some((receiver.1.clone(), rank));
+                let previous = self.trap_rank.replace((receiver.1.clone(), rank));
+                let mark = self.errors.len();
+                self.active_traps.push(trap);
                 let old_post = std::mem::replace(&mut self.post, posts);
                 self.exits.push(Vec::new());
                 self.spec = false;
@@ -301,12 +349,15 @@ impl Builder {
                 }
                 self.exits.pop();
                 self.post = old_post;
-                self.trap_rank = None;
+                self.active_traps.pop();
+                self.trap_rank = previous;
+                self.check_signals(mark, &anns)?;
                 self.spec = true;
                 self.entry = local.clone();
             }
             return self.apply_summary(st, local, &anns, outer);
         }
+        let mark = self.errors.len();
         self.active_traps.push(trap);
         let post = std::mem::take(&mut self.post);
         self.exits.push(Vec::new());
@@ -321,6 +372,7 @@ impl Builder {
         let exits = self.exits.pop().ok_or("missing trap frame")?;
         self.post = post;
         self.active_traps.pop();
+        self.unwind(mark, st);
         self.join(st, exits)
     }
     pub(super) fn data_key(value: &str) -> String {
@@ -377,9 +429,13 @@ impl Builder {
         }
     }
     fn copied_list(&mut self, st: &mut State, v: &Term, keys: bool) -> Result<Term> {
+        let raw = v.js()?;
         if v.0 != Ty::Array {
-            return Err("expected dense array for Proxy operation".into());
+            self.type_guard(st, &format!("((_ is obj) {raw})"));
+            self.check(st, &format!("(= (kind (addr {raw})) 1)"));
         }
+        let array = Term(Ty::Array, raw);
+        let v = &array;
         let i = self.fresh();
         let size = st.size(v);
         let item = st.slot(v, &i);
@@ -392,15 +448,17 @@ impl Builder {
         } else {
             format!("(distinct {item} hole)")
         };
-        self.check(
-            st,
-            &format!("(forall (({i} Int)) (=> (and (<= 0 {i}) (< {i} {size})) {check}))"),
-        );
+        let valid = format!("(forall (({i} Int)) (=> (and (<= 0 {i}) (< {i} {size})) {check}))");
+        if keys {
+            self.type_guard(st, &valid);
+        } else {
+            self.check(st, &valid);
+        }
         let out = self.allocate(st, Ty::Array, &st.cells(v), &size);
         self.assume(&format!("(distinct {} {})", out.1, v.1));
         Ok(out)
     }
-    fn descriptor_copy(&mut self, st: &mut State, desc: &Term) -> Result<Term> {
+    fn descriptor_copy(&mut self, st: &mut State, desc: &Term, output: bool) -> Result<Term> {
         if desc.0 != Ty::Record {
             return Err("expected complete configurable data descriptor".into());
         }
@@ -414,10 +472,12 @@ impl Builder {
             let value = format!("(select {fields} {name})");
             let check = match key {
                 "value" => format!("(distinct {value} hole)"),
-                "configurable" => format!("(= {value} (bit true))"),
                 _ => format!("((_ is bit) {value})"),
             };
             self.check(st, &check);
+            if output && key == "configurable" {
+                self.type_guard(st, &format!("(= {value} (bit true))"));
+            }
             copy = format!("(store {copy} {name} {value})");
         }
         let out = self.allocate(st, Ty::Record, &copy, "0");
@@ -433,16 +493,7 @@ impl Builder {
     ) -> Result<Term> {
         let revoked = self.revoked(st, r)?.1;
         if revoked != "false" {
-            if self.exits.is_empty()
-                && let Some(errors) = self.revoked_errors.as_mut()
-            {
-                let mut err = st.clone();
-                err.path = format!("(and {} {revoked})", st.path);
-                errors.push(err);
-                st.path = self.define("Bool", &format!("(and {} (not {revoked}))", st.path));
-            } else {
-                self.check(st, &format!("(not {revoked})"));
-            }
+            self.type_guard(st, &format!("(not {revoked})"));
         }
         let proxy = self.proxies.get(&r.1).cloned().ok_or("lost symbolic proxy identity")?;
         if op == "get" && args.len() == 1 || op == "set" && args.len() == 2 {
@@ -456,11 +507,20 @@ impl Builder {
         };
         if op == "setPrototypeOf" {
             let proto = args[0].js()?;
-            self.check(st, &format!("(or (= {proto} nil) ((_ is obj) {proto}))"));
+            self.type_guard(st, &format!("(or (= {proto} nil) ((_ is obj) {proto}))"));
         }
-        if op == "defineProperty" {
-            args[1] = self.descriptor_copy(st, &args[1])?;
-        }
+        let configurable = if op == "defineProperty" {
+            args[1] = self.descriptor_copy(st, &args[1], false)?;
+            // A trap may mutate its descriptor copy. The invariant tests
+            // the original internal descriptor, captured before dispatch.
+            Some(format!(
+                "(= (select {} {}) (bit true))",
+                st.cells(&args[1]),
+                text_key("configurable")
+            ))
+        } else {
+            None
+        };
         args.insert(0, proxy.target);
         let result = self.execute_trap(st, r, trap, &args)?;
         let value = result.js()?;
@@ -472,12 +532,26 @@ impl Builder {
                 } else {
                     format!("(or (= {value} nil) ((_ is obj) {value}))")
                 };
-                self.check(st, &check);
+                self.type_guard(st, &check);
                 Ok(result)
             }
             "ownKeys" => self.copied_list(st, &result, true),
             "getOwnPropertyDescriptor" if value == "undef" => Ok(result),
-            "getOwnPropertyDescriptor" => self.descriptor_copy(st, &result),
+            "getOwnPropertyDescriptor" if result.0 == Ty::Record => {
+                self.descriptor_copy(st, &result, true)
+            }
+            "getOwnPropertyDescriptor" => {
+                self.type_guard(st, &format!("(or (= {value} undef) ((_ is obj) {value}))"));
+                let mut present = st.clone();
+                present.path =
+                    self.define("Bool", &format!("(and {} (distinct {value} undef))", st.path));
+                self.check(&present, &format!("(= (kind (addr {value})) 4)"));
+                let copy =
+                    self.descriptor_copy(&mut present, &Term(Ty::Record, value.clone()), true)?;
+                let mut absent = st.clone();
+                absent.path = self.define("Bool", &format!("(and {} (= {value} undef))", st.path));
+                self.join(st, vec![(present, copy), (absent, missing())])
+            }
             _ => {
                 // Internal methods coerce their trap result with ToBoolean.
                 // Opaque primitives can include 0n, whose truthiness is unknown.
@@ -485,11 +559,14 @@ impl Builder {
                 let yes = format!(
                     r#"(and (distinct {value} undef nil (bit false) (txt "") (num (_ NaN 11 53)) (num (_ +zero 11 53)) (num (_ -zero 11 53))))"#
                 );
+                if let Some(flag) = configurable {
+                    self.type_guard(st, &format!("(=> {yes} {flag})"));
+                }
                 if op == "isExtensible" {
-                    self.check(st, &yes);
+                    self.type_guard(st, &yes);
                 }
                 if op == "preventExtensions" {
-                    self.check(st, &format!("(not {yes})"));
+                    self.type_guard(st, &format!("(not {yes})"));
                 }
                 Ok(Term(Ty::Bool, yes))
             }
@@ -598,7 +675,7 @@ impl Builder {
                     ("deleteProperty", vec![k], Term(Ty::Bool, "true".into()))
                 };
                 let success = self.dispatch(st, &r, op, values)?;
-                self.check(st, &success.1);
+                self.type_guard(st, &success.1);
                 return Ok(Some(result));
             }
             _ => return Ok(None),
