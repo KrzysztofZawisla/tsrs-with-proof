@@ -185,7 +185,7 @@ impl Builder {
             Kind::ObjectLiteralExpression => self.record_literal(st, *source)?,
             _ => self.receiver(st, *source, "field")?,
         };
-        if !matches!(target.0, Ty::Record | Ty::Dynamic | Ty::Callable) {
+        if !matches!(target.0, Ty::Record | Ty::External | Ty::Dynamic | Ty::Callable) {
             return Err("unsupported proxy target".into());
         }
         let mut traps = BTreeMap::new();
@@ -258,6 +258,7 @@ impl Builder {
             .filter(|(id, t)| id == &receiver.1 && t.pos() == trap.pos())
             .count()
             >= 2
+            && annotations_for_node(self.file, trap).is_empty()
         {
             self.check(st, "false");
             st.path = "false".into();
@@ -340,7 +341,15 @@ impl Builder {
             if let Some(previous) = &self.trap_rank {
                 self.check(&local, &format!("(< {next} {previous})"));
             }
-            if !self.active_traps.iter().any(|(id, t)| id == &receiver.1 && t.pos() == trap.pos()) {
+            if self.trap_layouts.is_empty() {
+                self.method_bound = self.methods.len();
+            }
+            if !self.stable_layout(&local) {
+                return Err("recursive dispatch needs a finite set of stable methods".into());
+            }
+            if !self.trap_layouts.iter().any(|(id, t, layout)| {
+                id == &receiver.1 && t.pos() == trap.pos() && layout == &local.shapes
+            }) {
                 // Quantify over fresh arguments of the internal method, keeping
                 // the proxy, target and immutable captures at their addresses.
                 let mut head = local.clone();
@@ -383,6 +392,7 @@ impl Builder {
                 let rank = self.measure(&head, &measure.text)?;
                 let previous = self.trap_rank.replace(rank);
                 let mark = self.errors.len();
+                self.trap_layouts.push((receiver.1.clone(), trap, head.shapes.clone()));
                 self.active_traps.push((receiver.1.clone(), trap));
                 let old_post = std::mem::replace(&mut self.post, posts);
                 self.exits.push(Vec::new());
@@ -390,7 +400,14 @@ impl Builder {
                 for exit in self.block(head, body)? {
                     self.finish(exit, missing())?;
                 }
-                self.exits.pop();
+                let exits = self.exits.pop().unwrap();
+                self.trap_layouts.pop();
+                self.spec = true;
+                let entry = self.entry.clone();
+                self.check_methods(&entry, &exits, &anns, AnnotationKind::Ensures)?;
+                let errors = self.errors.split_off(mark);
+                self.check_methods(&entry, &errors, &anns, AnnotationKind::Signals)?;
+                self.errors.extend(errors);
                 self.post = old_post;
                 self.active_traps.pop();
                 self.trap_rank = previous;
@@ -446,6 +463,9 @@ impl Builder {
         op: &str,
         args: &[Term],
     ) -> Result<Term> {
+        if target.0 == Ty::External {
+            return self.external_op(st, target, op, args);
+        }
         if target.0 == Ty::Dynamic {
             return self.object_op(st, target, op, args);
         }
@@ -530,6 +550,78 @@ impl Builder {
         self.assume(&format!("(distinct {} {})", out.1, desc.1));
         Ok(out)
     }
+    // Only trivial, unannotated forwarding is eligible. A real handler
+    // must keep its own lexical environment and exceptional completions.
+    pub(super) fn transparent_target(
+        &mut self,
+        st: &mut State,
+        r: &Term,
+        op: &str,
+    ) -> Result<Option<(Term, bool)>> {
+        let p = self.proxies.get(&r.1).ok_or("lost exotic prototype")?;
+        let explicit = p.traps.contains_key(op);
+        if p.handler.is_some() || !matches!(op, "get" | "set" | "has") {
+            return Ok(None);
+        }
+        if let Some(&trap) = p.traps.get(op) {
+            if !annotations_for_node(self.file, trap).is_empty() {
+                return Ok(None);
+            }
+            let mut expr = trap.body().ok_or("missing handler body")?;
+            if expr.kind() == Kind::Block {
+                let [ret] = expr.as_block().statements().nodes() else {
+                    return Ok(None);
+                };
+                if ret.kind() != Kind::ReturnStatement
+                    || !annotations_for_node(self.file, *ret).is_empty()
+                {
+                    return Ok(None);
+                }
+                let Some(v) = ret.as_return_statement().expression() else {
+                    return Ok(None);
+                };
+                expr = v;
+            }
+            if expr.kind() != Kind::CallExpression {
+                return Ok(None);
+            }
+            let call = expr.as_call_expression();
+            if call.expression().kind() != Kind::PropertyAccessExpression {
+                return Ok(None);
+            }
+            let callee = call.expression().as_property_access_expression();
+            let args = call.arguments().nodes();
+            let arity = match op {
+                "get" => 3,
+                "set" => 4,
+                _ => 2,
+            };
+            if ident(callee.expression()).as_deref() != Ok("Reflect")
+                || ident(callee.name()).as_deref() != Ok(op)
+                || args.len() != arity
+                || trap.parameters().len() != arity
+            {
+                return Ok(None);
+            }
+            for (p, a) in trap.parameters().iter().zip(args) {
+                let param = p.as_parameter_declaration();
+                let name = ident(param.name())?;
+                check_binding(&name)?;
+                if param.initializer().is_some()
+                    || param.dot_dot_dot_token().is_some()
+                    || ident(*a).as_deref() != Ok(&name)
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        let target = p.target.clone();
+        let revoked = self.revoked(st, r)?.1;
+        if revoked != "false" {
+            self.type_guard(st, &format!("(not {revoked})"));
+        }
+        Ok(Some((target, explicit)))
+    }
     pub(super) fn dispatch(
         &mut self,
         st: &mut State,
@@ -577,9 +669,39 @@ impl Builder {
         } else {
             None
         };
-        args.insert(0, proxy.target);
+        args.insert(0, proxy.target.clone());
         let result = self.execute_trap(st, r, trap, &args, method)?;
         let value = result.js()?;
+        // Invariants inspect the target *after* the handler has run.
+        let fixed = Self::fixed_accessors(st, &proxy.target)?;
+        let mut locked = Vec::new();
+        if matches!(
+            op,
+            "get"
+                | "set"
+                | "has"
+                | "deleteProperty"
+                | "defineProperty"
+                | "getOwnPropertyDescriptor"
+        ) {
+            for (key, read, write) in &fixed {
+                let hit = format!("(= {} {key})", args[1].1);
+                match op {
+                    "get" if !read => self.type_guard(st, &format!("(=> {hit} (= {value} undef))")),
+                    "getOwnPropertyDescriptor" if &args[1].1 == key => {
+                        return self.validate_fixed_descriptor(
+                            st,
+                            &proxy.target,
+                            &args[1],
+                            &result,
+                        );
+                    }
+                    "getOwnPropertyDescriptor" => self.check(st, &format!("(not {hit})")),
+                    "set" if *write => {}
+                    _ => locked.push(hit),
+                }
+            }
+        }
         match op {
             "get" | "apply" => Ok(result),
             "construct" | "getPrototypeOf" => {
@@ -591,7 +713,21 @@ impl Builder {
                 self.type_guard(st, &check);
                 Ok(result)
             }
-            "ownKeys" => self.copied_list(st, &result, true),
+            "ownKeys" => {
+                let out = self.copied_list(st, &result, true)?;
+                for (key, _, _) in fixed {
+                    let i = self.fresh();
+                    self.type_guard(
+                        st,
+                        &format!(
+                            "(exists (({i} Int)) (and (<= 0 {i}) (< {i} {}) (= {} {key})))",
+                            st.size(&out),
+                            st.slot(&out, &i)
+                        ),
+                    );
+                }
+                Ok(out)
+            }
             "getOwnPropertyDescriptor" if value == "undef" => Ok(result),
             "getOwnPropertyDescriptor" if result.0 == Ty::Record => {
                 self.descriptor_copy(st, &result, true)
@@ -615,6 +751,10 @@ impl Builder {
                 let yes = format!(
                     r#"(and (distinct {value} undef nil (bit false) (txt "") (num (_ NaN 11 53)) (num (_ +zero 11 53)) (num (_ -zero 11 53))))"#
                 );
+                for hit in locked {
+                    let required = if op == "has" { yes.clone() } else { format!("(not {yes})") };
+                    self.type_guard(st, &format!("(=> {hit} {required})"));
+                }
                 if let Some(flag) = configurable {
                     self.type_guard(st, &format!("(=> {yes} {flag})"));
                 }

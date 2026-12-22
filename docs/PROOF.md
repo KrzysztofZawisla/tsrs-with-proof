@@ -86,7 +86,7 @@ independent of the stored value. Numeric arithmetic uses binary64, including
 rounding, infinities and NaN. Pure conditions must produce booleans. JS loose
 equality is limited to nullish checks and the numeric index fragment.
 The model assumes ordinary mutable builtins without proxies, overrides,
-indexed prototype properties or resource exhaustion. Input records have ordinary data fields and Object.prototype.
+indexed prototype properties or resource exhaustion. By default, input records have ordinary data fields and Object.prototype. See [external prototype graphs](#external-prototype-graphs) for open inputs.
 
 Supported operations include array index access, `in`, delete, length,
 single-item push, pop, includes, some, every and map. Expression callbacks
@@ -233,26 +233,61 @@ export function selectHandler(box: { value: unknown }, swap: boolean): boolean {
 }
 ```
 
-Use literal getters and setters, or a configurable accessor descriptor
-with `Object.defineProperty` or `Reflect.defineProperty`. Lookup follows
-the current prototype links. An inherited getter or setter runs with
-the original receiver as `this`. A missing setter makes `Reflect.set`
-return false and a strict assignment throw. `in` does not invoke a getter.
-Reads with symbolic data keys split on each possible named accessor.
+Use literal getters and setters or define named accessors with
+`Object.defineProperty` and `Reflect.defineProperty`. An inherited
+accessor runs with the original receiver as `this`. A missing setter
+makes `Reflect.set` return false and a strict assignment throw. The
+`in` operator does not invoke a getter. Reads with symbolic data keys
+split on each possible named accessor.
 
-Local chains can be built with `Object.create` or literal `__proto__`
-and rewired with `Object.setPrototypeOf` or `Reflect.setPrototypeOf`.
-A prototype can be another tracked local object, a plain input record,
-a supported proxy, `Object.prototype` or null. Ordinary cycles are rejected
-with a false Reflect result or a TypeError from Object. The checker walks
-ordinary links iteratively. Nested exotic dispatch is guarded at 48 levels.
+New accessor descriptors default to non-configurable. The checker
+tracks enumerability and getter/setter identities. A protected accessor
+cannot be deleted or replaced. Reflect reports false for an incompatible
+change. Strict delete and Object.defineProperty raise TypeError. Proxy
+traps must respect the target's protected properties after execution,
+including membership, deletion, missing getters or setters, descriptor
+compatibility and inclusion in `ownKeys`. Use literal descriptor flags
+and supported inline methods. Arbitrary computed descriptors and custom
+receiver descriptor traps on writes remain outside the model.
 
-The checker needs known identities for links and descriptor keys. It does
-not infer arbitrary external prototype graphs. The model excludes
-nonconfigurable accessors, custom receiver descriptor traps on writes and
-reassigned lexical captures. Incompatible descriptor layouts at a call
-join, unknown layouts after loop abstraction and changes to dispatch
-tables during trap induction cannot be verified.
+Build local chains with `Object.create` or literal `__proto__`. Rewire
+them with `Object.setPrototypeOf` or `Reflect.setPrototypeOf`. The checker
+walks ordinary objects, empty forwarding proxies and direct synchronous
+`Reflect.get`, `Reflect.set` and `Reflect.has` forwarders iteratively.
+There is no fixed prototype depth cutoff. An effect-free forwarding
+cycle must be unreachable. Other handlers still use the call and
+induction rules below. Symbolic execution budgets and solver limits apply.
+
+#### External prototype graphs
+
+[Prototype examples](../crates/tsrs_proof/tests/fixtures/prototype-graphs.ts)
+use a separate `@requires isPrototypeNode(x)` for each `object` or
+`unknown` input with an open prototype chain. The contract assumes
+ordinary objects with writable, configurable data properties, stable
+prototype links and no hidden Proxy or accessor code. Chains can end at
+null or Object.prototype and can share ancestors. The model imposes no
+input size or depth bound. Use `prototypeOf(x)` in contracts,
+`Object.getPrototypeOf` or `Reflect.getPrototypeOf` in code, and
+`Object.hasOwn` to distinguish a hole from an own undefined value.
+
+```ts
+// @collections
+// @requires isPrototypeNode(child)
+// @requires isPrototypeNode(parent)
+// @requires prototypeOf(child) === parent
+// @requires !Object.hasOwn(child, "value")
+// @ensures sameValue(result, parent.value)
+export function inherited(child: object, parent: object): unknown {
+  return Reflect.get(child, "value");
+}
+```
+
+The solver models a parent function on object identities. Heights
+decrease on observed links. Each lookup expands the own-property rule
+at visible nodes in the current heap. A symbolic lookup represents the
+remaining suffix. Bind intermediate nodes when a proof depends on
+their contents. The checker does not infer general reachability or
+support rewriting unknown external links.
 
 #### Recursive traps and exceptional exits
 
@@ -264,8 +299,20 @@ and a fresh heap in which the proxy is active. The target, proxy and
 captured references keep their identities. The measure must be a
 nonnegative integer and decrease strictly on each measured recursive
 edge, including mutual calls across different proxy instances. Each
-active proof is keyed by both proxy identity and trap declaration. There is no
+active proof is keyed by proxy identity, trap declaration and the current
+method table. There is no
 unrolling depth for these proofs. Native stack exhaustion is excluded.
+
+Measured methods can replace or delete traps. Declare a lasting change
+with a standalone `@ensures trapIs(this, "get", next.get)` or
+`@signals trapIs(this, "has", undefined)`. Here `next` is a stable local
+handler and undefined denotes removal of the own method. Every normal
+or exceptional exit must prove the corresponding table. Unmentioned
+entries retain their method identities. Re-entry with a different
+table creates another induction case. Recursive edges must use a finite
+set of pre-existing methods and tracked objects. Creating fresh closures
+on each cycle, changing accessor layouts during induction and merging
+incompatible layouts at a call join remain unsupported.
 
 Use stable parameter bindings and the original receiver for measured
 get and set traps. An inline method can capture a local proxy, revoker

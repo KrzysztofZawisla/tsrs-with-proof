@@ -827,3 +827,69 @@ fn dynamic_dispatch_prototypes_and_mutual_traps() {
         );
     }
 }
+
+#[test]
+fn prototype_inputs_descriptors_and_dispatch_effects() {
+    let src = include_str!("../fixtures/prototype-graphs.ts");
+    let js = tsrs_proof::compiler::emit_js("prototype-graphs.ts", src).unwrap();
+    run_effects_js(
+        &js,
+        r"
+        for(const v of [undefined,NaN,-0,{},Symbol('id')]){
+          const shared = Object.create(null);
+          shared.value=v;
+          const a=Object.create(shared), b=Object.create(shared);
+          if(!Object.is(inherit(a,shared),v)|| !sharedAncestor(a,b,shared,v) ||
+             !sharedAncestor(a,a,shared,v)|| !noCycle(a) || !noCycle(shared))throw Error('graph');
+        }
+        if(!descriptorIdentity() || !permanent() || !protectedTraps()) throw Error('descriptor');
+        for(const n of [0,1,18,150])if(!switchDuringDescent({ items: Array(n) }) || !removeOnThrow({ items: Array(n) }) || !changeAtBase({ items: Array(n) }))throw Error('dispatch');
+    ",
+    );
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    verified(src, 9);
+    let change = src
+        .split("interface Bag")
+        .nth(1)
+        .unwrap()
+        .split("// @collections\n// @ensures result\nexport function descriptorIdentity")
+        .next()
+        .unwrap();
+    for bad in [
+        change.replace("this.has = fallback.has;", ""),
+        change.replace("return before && !after;", "return before && after;"),
+    ] {
+        rejected(&format!("interface Bag{bad}"), "counterexample");
+    }
+    rejected(
+        "// @collections
+    // @ensures result
+    function wrong(): boolean {
+        const t=Object.create(null);
+        Object.defineProperty(t,'x',{get(){return 1;}});
+        return Reflect.deleteProperty(t,'x');
+    }",
+        "counterexample",
+    );
+}
+
+#[test]
+fn deeply_forwarded_prototypes_keep_receiver() {
+    use std::fmt::Write as _;
+    let mut src = String::from(
+        "// @collections\n// @ensures sameValue(result,x)\nexport function deep(x:unknown):unknown {const o0={get value():unknown{return this.data;},data:0 as unknown};",
+    );
+    for i in 1..=64 {
+        let handler = if i % 2 == 0 { "{get(t,k,r){return Reflect.get(t,k,r);}}" } else { "{}" };
+        write!(src, "const p{i}=new Proxy(o{},{handler});const o{i}=Object.create(p{i});", i - 1)
+            .unwrap();
+    }
+    src.push_str("o64.data=x; return o64.value;}");
+    let js = tsrs_proof::compiler::emit_js("deep.ts", &src).unwrap();
+    run_effects_js(&js, "const ref={}; if(deep(ref)!==ref)throw Error('receiver');");
+    if std::env::var_os("TSRS_PROOF_Z3").is_some() {
+        verified(&src, 1);
+    }
+}

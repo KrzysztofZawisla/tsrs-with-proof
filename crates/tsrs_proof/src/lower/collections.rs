@@ -1,6 +1,7 @@
 //! SMT model for open inputs. All references address the same heap.
 //! Generated variables are independent of source identifiers.
 mod completion;
+mod external;
 mod objects;
 mod proxy;
 use super::{
@@ -32,6 +33,13 @@ const PRELUDE: &str = r"
 (declare-fun kind (Int) Int)
 (declare-const objectProto Int)
 (assert (= (kind objectProto) 11))
+(declare-fun protoLink (Int) V)
+(declare-fun height (V) Int)
+(declare-fun inherited (Heap V V) V)
+(define-fun protoNode ((x V)) Bool
+  (and ((_ is obj) x) (or (= (addr x) objectProto) (= (kind (addr x)) 4) (= (kind (addr x)) 12))))
+(define-fun parentOf ((x V)) V
+  (ite (= (addr x) objectProto) nil (ite (= (kind (addr x)) 4) (obj objectProto) (protoLink (addr x)))))
 (define-fun symbolKey ((x V)) Bool (or ((_ is sym) x) ((_ is registered) x) ((_ is wellKnown) x)))
 (define-fun data ((x V)) Bool (not (or (= x hole) ((_ is idx) x))))
 (define-fun key ((x V)) V (ite (= x (num (_ -zero 11 53))) (num (_ +zero 11 53)) x))
@@ -57,6 +65,7 @@ enum Ty {
     TypeError,
     Dynamic,
     Intrinsic,
+    External,
     Callable,
     Key,
     Array,
@@ -171,9 +180,10 @@ struct Builder {
     proxies: BTreeMap<String, proxy::Proxy>,
     active_traps: Vec<(String, P<Node>)>,
     trap_rank: Option<String>,
+    method_bound: usize,
+    trap_layouts: Vec<(String, P<Node>, BTreeMap<String, objects::Shape>)>,
     methods: Vec<objects::Method>,
     scope: Vec<P<Node>>,
-    walks: usize,
     iterations: Vec<Iteration>,
     handles: BTreeMap<String, (Term, Term)>,
     revokers: BTreeMap<String, Term>,
@@ -211,7 +221,11 @@ fn formula(text: &str) -> Result<P<Node>> {
     if !file.diagnostics().is_empty() || stmt.kind() != Kind::ExpressionStatement {
         return Err(format!("invalid collection contract: {text}"));
     }
-    Ok(stmt.as_expression_statement().expression())
+    let mut expr = stmt.as_expression_statement().expression();
+    while expr.kind() == Kind::ParenthesizedExpression {
+        expr = expr.as_parenthesized_expression().expression();
+    }
+    Ok(expr)
 }
 fn check_binding(name: &str) -> Result<()> {
     if matches!(
@@ -443,6 +457,14 @@ impl Builder {
                 let x = self.receiver(st, p.expression(), op)?;
                 match (x.0, ident(p.name())?.as_str()) {
                     (Ty::Handle, key) => self.handle_part(&x, key),
+                    (Ty::External, _) => Ok(Term(
+                        Ty::Js,
+                        format!(
+                            "(readCell {})",
+                            self.external_cell(st, &x, &field(p.name())?, false)?
+                        ),
+                    )),
+                    (Ty::Dynamic, _) if self.spec => self.method_value(st, &x, &field(p.name())?),
                     (Ty::Record, _) => Ok(Term(
                         Ty::Js,
                         format!("(readCell (select {} {}))", st.cells(&x), field(p.name())?),
@@ -457,6 +479,13 @@ impl Builder {
             Kind::ElementAccessExpression => {
                 let a = n.as_element_access_expression();
                 let x = self.receiver(st, a.expression(), "index")?;
+                if x.0 == Ty::External {
+                    let k = self.property_key(st, a.argument_expression())?;
+                    return Ok(Term(
+                        Ty::Js,
+                        format!("(readCell {})", self.external_cell(st, &x, &k.1, false)?),
+                    ));
+                }
                 if x.0 == Ty::Record {
                     let k = self.property_key(st, a.argument_expression())?;
                     return Ok(Term(
@@ -568,6 +597,12 @@ impl Builder {
             let ty = if matches!(op, Add | Sub | Mul) { Ty::Integer } else { Ty::Bool };
             return Ok(Term(ty, format!("({oper} {} {})", left.1, right.1)));
         }
+        if op == Kind::InKeyword && right.0 == Ty::External {
+            let k = left.js()?;
+            self.check(st, &Self::data_key(&k));
+            let slot = self.external_cell(st, right, &k, false)?;
+            return Ok(Term(Ty::Bool, format!("(distinct {slot} hole)")));
+        }
         if op == Kind::InKeyword && right.0 == Ty::Array {
             let i = self.index(st, left)?;
             return Ok(Term(Ty::Bool, format!("(distinct {} hole)", st.slot(right, &i))));
@@ -628,6 +663,17 @@ impl Builder {
                     before.path.clone_from(&st.path);
                     return self.expr(&before, *arg);
                 }
+                ("isPrototypeNode", [arg]) => {
+                    return Ok(Term(
+                        Ty::Bool,
+                        format!("(protoNode {})", self.expr(st, *arg)?.js()?),
+                    ));
+                }
+                ("prototypeOf", [arg]) => {
+                    let r = self.expr(st, *arg)?;
+                    return self.parent_of(st, &r);
+                }
+                ("trapIs", args) => return self.trap_is(st, args),
                 ("visited", [arg]) => {
                     let key = self.expr(st, *arg)?.js()?;
                     let it = self.iterations.last().ok_or("visited outside traversal")?;
@@ -745,6 +791,26 @@ impl Builder {
         if p.expression().kind() == Kind::Identifier {
             match (ident(p.expression())?.as_str(), method.as_str(), args) {
                 ("Symbol", "for", [_]) => return self.symbol_new(st, args, true),
+                ("Reflect", "get" | "has", [a, b]) => {
+                    let r = self.expr(st, *a)?;
+                    let key = self.property_key(st, *b)?;
+                    let cell = self.external_cell(st, &r, &key.1, false)?;
+                    return Ok(if method == "get" {
+                        Term(Ty::Js, format!("(readCell {cell})"))
+                    } else {
+                        Term(Ty::Bool, format!("(distinct {cell} hole)"))
+                    });
+                }
+                ("Object", "hasOwn", [a, b]) => {
+                    let r = self.expr(st, *a)?;
+                    let k = self.property_key(st, *b)?;
+                    let slot = self.external_cell(st, &r, &k.1, true)?;
+                    return Ok(Term(Ty::Bool, format!("(distinct {slot} hole)")));
+                }
+                ("Object" | "Reflect", "getPrototypeOf", [a]) => {
+                    let r = self.expr(st, *a)?;
+                    return self.parent_of(st, &r);
+                }
                 ("Object", "is", [a, b]) => {
                     let x = self.expr(st, *a)?.js()?;
                     let y = self.expr(st, *b)?.js()?;
@@ -1205,6 +1271,7 @@ impl Builder {
             if matches!(
                 x.0,
                 Ty::Dynamic
+                    | Ty::External
                     | Ty::Intrinsic
                     | Ty::TypeError
                     | Ty::Handle
@@ -1402,6 +1469,7 @@ impl Builder {
             // Interpret the contract in exactly the formal parameter types.
             local.env.insert(id, Term(ty, value));
         }
+        external::external_inputs(&mut local, anns)?;
         let outer = std::mem::replace(&mut self.entry, local.clone());
         self.spec = true;
         for a in anns.iter().filter(|a| a.kind == AnnotationKind::Requires) {
@@ -1437,15 +1505,18 @@ impl Builder {
             err.path = self.define("Bool", &format!("(and {} {throwing})", local.path));
             local.path = self.define("Bool", &format!("(and {} (not {throwing}))", local.path));
             err.env.insert("exception".into(), value.clone());
+            self.summary_methods(&mut err, anns, AnnotationKind::Signals)?;
             self.constrain_exit(&mut err, anns, AnnotationKind::Signals)?;
             err.env.clone_from(&caller.env);
             self.errors.push((err, value.clone()));
         }
         local.env.insert("result".into(), value.clone());
+        self.summary_methods(&mut local, anns, AnnotationKind::Ensures)?;
         self.constrain_exit(&mut local, anns, AnnotationKind::Ensures)?;
         self.entry = outer;
         self.spec = false;
         caller.path = local.path;
+        caller.shapes = local.shapes;
         caller.heap = local.heap;
         caller.sizes = local.sizes;
         caller.order = local.order;
@@ -1521,6 +1592,7 @@ impl Builder {
         if self.calls.contains(&name) || self.calls.len() >= 8 {
             return Err("recursive or deep call requires @decreases".into());
         }
+        external::external_inputs(&mut local, &anns)?;
         let outer = std::mem::replace(&mut self.entry, local.clone());
         let post = std::mem::take(&mut self.post);
         self.spec = true;
@@ -1699,7 +1771,7 @@ impl Builder {
         let c = n.as_call_expression();
         let p = c.expression().as_property_access_expression();
         let method = ident(p.name())?;
-        if matches!(method.as_str(), "is" | "isNaN") {
+        if matches!(method.as_str(), "is" | "isNaN" | "hasOwn") {
             return self.expr(st, n);
         }
         let r = self.receiver(st, p.expression(), &method)?;
@@ -2077,8 +2149,9 @@ fn obligations(
         active_traps: Vec::new(),
         methods: Vec::new(),
         scope: Vec::new(),
-        walks: 0,
         trap_rank: None,
+        method_bound: 0,
+        trap_layouts: Vec::new(),
         iterations: Vec::new(),
         handles: BTreeMap::new(),
         revokers: BTreeMap::new(),
@@ -2111,6 +2184,7 @@ fn obligations(
     for &p in f.parameters().ok_or("missing parameters")?.nodes() {
         b.param(p)?;
     }
+    external::external_inputs(&mut b.entry, anns)?;
     let mut st = b.entry.clone();
     for a in anns {
         match a.kind {
