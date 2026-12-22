@@ -1253,13 +1253,29 @@ impl AstEmitter {
         let params = function
             .params
             .iter()
-            .map(|param| {
+            .enumerate()
+            .map(|(index, param)| {
+                // A runtime wrapper forwards opaque inputs without enumerating
+                // properties or triggering any traps during contract setup.
+                let ty = if param.ty == Type::Record {
+                    let query = self.factory.new_type_query_node(self.id(impl_name), None);
+                    let params = self.factory.new_type_reference_node(
+                        self.id("Parameters"),
+                        Some(self.list(vec![query])),
+                    );
+                    self.factory.new_indexed_access_type_node(
+                        params,
+                        self.factory.new_literal_type_node(self.number(&index.to_string())),
+                    )
+                } else {
+                    ts_type(&self.factory, param.ty)
+                };
                 self.factory.new_parameter_declaration(
                     None,
                     None,
                     self.id(&param.name),
                     None,
-                    Some(ts_type(&self.factory, param.ty)),
+                    Some(ty),
                     param.default.as_ref().map(|default| self.scalar_literal(default)),
                 )
             })
@@ -1701,14 +1717,9 @@ pub fn runtime_wrappers(file: P<SourceFile>) -> Result<String, String> {
                 "runtime mode accepts only function @requires, @ensures and @signals".to_owned()
             );
         }
-        let mut function = crate::lower::lower_header(node, file, &hash)?;
-        if !matches!(function.return_type, Type::Number | Type::Boolean | Type::String)
-            || function
-                .params
-                .iter()
-                .any(|p| !matches!(p.ty, Type::Number | Type::Boolean | Type::String))
-        {
-            return Err("runtime contract entry points require scalar signatures".to_owned());
+        let mut function = crate::lower::lower_header(node, file, &hash, true)?;
+        if !matches!(function.return_type, Type::Number | Type::Boolean | Type::String) {
+            return Err("runtime contract entry points require scalar results".to_owned());
         }
         crate::vc::validate_contracts(&function)?;
         let original = function.name.clone();

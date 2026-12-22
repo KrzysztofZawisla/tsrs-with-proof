@@ -71,6 +71,12 @@ impl Value {
 }
 
 enum Object {
+    Proxy {
+        captures: BTreeMap<String, usize>,
+        target: usize,
+        get: Option<P<Node>>,
+        set: Option<P<Node>>,
+    },
     Record(BTreeMap<String, Value>),
     Sequence(Vec<Value>),
     // Deletions leave empty slots so live iterators keep their position.
@@ -87,9 +93,11 @@ enum Place {
 }
 
 struct State<'a> {
-    env: BTreeMap<String, Value>,
+    env: BTreeMap<String, usize>,
+    bindings: Vec<Value>,
     heap: Vec<Object>,
     fuel: &'a mut usize,
+    depth: usize,
 }
 
 fn id(n: P<Node>) -> Result<String> {
@@ -99,8 +107,13 @@ fn id(n: P<Node>) -> Result<String> {
     Ok(n.as_identifier().text().to_owned())
 }
 
-fn key(n: P<Node>) -> Result<String> {
-    let name = id(n)?;
+fn reserved(name: &str) -> bool {
+    matches!(name, "undefined" | "Map" | "Set" | "Proxy" | "Reflect")
+}
+pub(super) fn key(n: P<Node>) -> Result<String> {
+    field_key(id(n)?)
+}
+fn field_key(name: String) -> Result<String> {
     if matches!(
         name.as_str(),
         "constructor"
@@ -128,6 +141,12 @@ impl State<'_> {
         Ok(())
     }
 
+    // Capture lexical slots, not copies of values or caller-local names.
+    fn bind(&mut self, name: String, value: Value) -> Option<usize> {
+        let index = self.bindings.len();
+        self.bindings.push(value);
+        self.env.insert(name, index)
+    }
     fn allocate(&mut self, obj: Object) -> Value {
         let index = self.heap.len();
         self.heap.push(obj);
@@ -144,7 +163,13 @@ impl State<'_> {
             Kind::ElementAccessExpression => {
                 let p = node.as_element_access_expression();
                 let addr = self.expr(p.expression())?.address()?;
-                let index = self.expr(p.argument_expression())?.number()?;
+                let value = self.expr(p.argument_expression())?;
+                if let Value::Text(ref field) = value
+                    && matches!(self.heap[addr], Object::Record(_) | Object::Proxy { .. })
+                {
+                    return Ok(Place::Field(addr, field_key(field.clone())?));
+                }
+                let index = value.number()?;
                 if index.fract() != 0.0 || !(0.0..4_294_967_295.0).contains(&index) {
                     return Err("invalid finite index".to_owned());
                 }
@@ -154,12 +179,26 @@ impl State<'_> {
         }
     }
 
-    fn read(&self, place: &Place) -> Result<Value> {
+    fn read(&mut self, place: &Place) -> Result<Value> {
         match place {
-            Place::Local(name) => {
-                self.env.get(name).cloned().ok_or_else(|| format!("unknown finite binding {name}"))
-            }
+            Place::Local(name) => self
+                .env
+                .get(name)
+                .map(|i| self.bindings[*i].clone())
+                .ok_or_else(|| format!("unknown finite binding {name}")),
             Place::Field(addr, k) => match &self.heap[*addr] {
+                Object::Proxy { target, get, .. } => {
+                    let target = *target;
+                    if let Some(trap) = *get {
+                        self.trap(
+                            *addr,
+                            trap,
+                            &[Value::Ref(target), Value::Text(k.clone()), Value::Ref(*addr)],
+                        )
+                    } else {
+                        self.read(&Place::Field(target, k.clone()))
+                    }
+                }
                 Object::Record(fields) => Ok(fields.get(k).cloned().unwrap_or(Value::Undefined)),
                 Object::Sequence(items) if k == "length" => Ok(Value::Number(items.len() as f64)),
                 Object::Map(items) if k == "size" => {
@@ -180,9 +219,26 @@ impl State<'_> {
     fn write(&mut self, place: Place, v: Value) -> Result<()> {
         match place {
             Place::Local(name) => {
-                *self.env.get_mut(&name).ok_or("assignment to non-local binding")? = v;
+                let i = *self.env.get(&name).ok_or("assignment to non-local binding")?;
+                self.bindings[i] = v;
             }
             Place::Field(addr, k) => {
+                if let Object::Proxy { target, set, .. } = self.heap[addr] {
+                    if let Some(trap) = set {
+                        if !self
+                            .trap(
+                                addr,
+                                trap,
+                                &[Value::Ref(target), Value::Text(k), v, Value::Ref(addr)],
+                            )?
+                            .boolean()?
+                        {
+                            return Err("proxy set returned false".into());
+                        }
+                        return Ok(());
+                    }
+                    return self.write(Place::Field(target, k), v);
+                }
                 let Object::Record(fields) = &mut self.heap[addr] else {
                     return Err("expected data field".to_owned());
                 };
@@ -330,9 +386,123 @@ impl State<'_> {
         }
     }
 
+    fn proxy(&mut self, args: &[P<Node>]) -> Result<Value> {
+        let [source, handler] = args else {
+            return Err("expected Proxy(target, handler)".into());
+        };
+        let target = self.expr(*source)?.address()?;
+        if !matches!(self.heap[target], Object::Record(_))
+            || handler.kind() != Kind::ObjectLiteralExpression
+        {
+            return Err("finite Proxy requires plain record and inline handler".into());
+        }
+        let mut get = None;
+        let mut set = None;
+        for &member in handler.as_object_literal_expression().properties().nodes() {
+            let trap = match member.kind() {
+                Kind::MethodDeclaration
+                    if member.as_method_declaration().asterisk_token().is_none() =>
+                {
+                    member
+                }
+                Kind::PropertyAssignment => member.as_property_assignment().initializer(),
+                _ => return Err("expected synchronous proxy method".into()),
+            };
+            if !matches!(trap.kind(), Kind::ArrowFunction | Kind::MethodDeclaration)
+                || trap.modifiers().is_some()
+            {
+                return Err("expected synchronous proxy trap".into());
+            }
+            match id(member.name().ok_or("missing trap name")?)?.as_str() {
+                "get" if get.is_none() => get = Some(trap),
+                "set" if set.is_none() => set = Some(trap),
+                _ => return Err("only unique get and set traps are supported".into()),
+            }
+        }
+        self.spend(self.env.len())?;
+        Ok(self.allocate(Object::Proxy { captures: self.env.clone(), target, get, set }))
+    }
+    fn trap(&mut self, proxy: usize, trap: P<Node>, values: &[Value]) -> Result<Value> {
+        if self.depth >= 12 {
+            return Err("proxy recursion limit".into());
+        }
+        let Object::Proxy { captures, .. } = &self.heap[proxy] else { unreachable!() };
+        let mut frame = captures.clone();
+        let mut names = std::collections::BTreeSet::new();
+        for (i, p) in trap.parameters().iter().enumerate() {
+            let p = p.as_parameter_declaration();
+            let name = id(p.name())?;
+            if p.initializer().is_some()
+                || p.dot_dot_dot_token().is_some()
+                || reserved(&name)
+                || !names.insert(name.clone())
+            {
+                return Err("invalid proxy parameter".into());
+            }
+            frame.insert(name, self.bindings.len());
+            self.bindings.push(values.get(i).cloned().unwrap_or(Value::Undefined));
+        }
+        self.spend(frame.len())?;
+        let saved = std::mem::replace(&mut self.env, frame);
+        self.depth += 1;
+        let result = self.callback_body(trap.body().ok_or("missing proxy trap body")?);
+        self.depth -= 1;
+        self.env = saved;
+        result
+    }
+    fn reflect(&mut self, method: &str, args: &[P<Node>]) -> Result<Value> {
+        let values = args.iter().map(|&a| self.expr(a)).collect::<Result<Vec<_>>>()?;
+        let [Value::Ref(target), Value::Text(field), rest @ ..] = values.as_slice() else {
+            return Err("expected record and string key".into());
+        };
+        if !matches!(self.heap[*target], Object::Record(_)) {
+            return Err("Reflect requires plain data".into());
+        }
+        let place = Place::Field(*target, field_key(field.clone())?);
+        match (method, rest) {
+            ("get", [] | [_]) => self.read(&place),
+            ("set", [v, Value::Ref(receiver)])
+                if receiver == target
+                    || matches!(self.heap[*receiver],Object::Proxy{target:t,..} if t==*target) =>
+            {
+                self.write(place, v.clone())?;
+                Ok(Value::Bool(true))
+            }
+            ("set", [v]) => {
+                self.write(place, v.clone())?;
+                Ok(Value::Bool(true))
+            }
+            _ => Err("unsupported Reflect operation".into()),
+        }
+    }
+    fn callback_body(&mut self, body: P<Node>) -> Result<Value> {
+        if body.kind() == Kind::Block {
+            Ok(self.statement(body)?.unwrap_or(Value::Undefined))
+        } else {
+            self.expr(body)
+        }
+    }
+    fn invoke(&mut self, body: P<Node>, params: &[String], args: &[Value]) -> Result<Value> {
+        let mut saved = Vec::new();
+        for (name, value) in params.iter().zip(args) {
+            saved.push((name.clone(), self.bind(name.clone(), value.clone())));
+        }
+        let result = self.callback_body(body);
+        for (name, value) in saved {
+            if let Some(value) = value {
+                self.env.insert(name, value);
+            } else {
+                self.env.remove(&name);
+            }
+        }
+        result
+    }
     fn constructor(&mut self, n: P<Node>) -> Result<Value> {
         let ctor = n.as_new_expression();
         let name = id(ctor.expression())?;
+        if name == "Proxy" {
+            return self.proxy(ctor.arguments().map_or(&[][..], |list| list.nodes()));
+        }
         let target = match name.as_str() {
             "Map" => self.allocate(Object::Map(Vec::new())),
             "Set" => self.allocate(Object::Set(Vec::new())),
@@ -376,12 +546,15 @@ impl State<'_> {
         if p.question_dot_token().is_some() {
             return Err("optional method calls are unsupported".to_owned());
         }
+        if p.expression().kind() == Kind::Identifier && id(p.expression())? == "Reflect" {
+            return self.reflect(&id(p.name())?, call.arguments().nodes());
+        }
         let addr = self.expr(p.expression())?.address()?;
         let method = id(p.name())?;
         let args = call.arguments().nodes();
         if matches!(
             method.as_str(),
-            "map" | "filter" | "some" | "every" | "find" | "findIndex" | "reduce"
+            "forEach" | "map" | "filter" | "some" | "every" | "find" | "findIndex" | "reduce"
         ) {
             return self.traverse(addr, &method, args);
         }
@@ -469,7 +642,7 @@ impl State<'_> {
             let name = id(param.name())?;
             if param.initializer().is_some()
                 || param.dot_dot_dot_token().is_some()
-                || matches!(name.as_str(), "undefined" | "Map" | "Set")
+                || reserved(&name)
                 || params.contains(&name)
             {
                 return Err("unsupported callback binding".to_owned());
@@ -480,6 +653,21 @@ impl State<'_> {
             return Err("too many callback parameters".to_owned());
         }
         let mut acc = if reduce { self.expr(args[1])? } else { Value::Undefined };
+        if method == "forEach" && matches!(self.heap[addr], Object::Map(_) | Object::Set(_)) {
+            let mut cursor = 0;
+            while let Some(item) = self.next(addr, &mut cursor)? {
+                let (k, v) = if matches!(self.heap[addr], Object::Map(_)) {
+                    let Object::Sequence(pair) = &self.heap[item.address()?] else {
+                        unreachable!()
+                    };
+                    (pair[0].clone(), pair[1].clone())
+                } else {
+                    (item.clone(), item)
+                };
+                self.invoke(body, &params, &[v, k, Value::Ref(addr)])?;
+            }
+            return Ok(Value::Undefined);
+        }
         let Object::Sequence(items) = &self.heap[addr] else {
             return Err("expected sequence".to_owned());
         };
@@ -491,22 +679,16 @@ impl State<'_> {
                 return Err("lost sequence".to_owned());
             };
             // Length is fixed at method entry, but later element reads see writes.
-            let Some(item) = items.get(i).cloned() else {
-                return Err("callback removed a pending element".to_owned());
+            let item = match items.get(i).cloned() {
+                Some(item) => item,
+                None if matches!(method, "find" | "findIndex") => Value::Undefined,
+                None if method == "map" => {
+                    return Err("sparse map output requires @collections".into());
+                }
+                None => continue,
             };
             let values = [acc.clone(), item.clone(), Value::Number(i as f64), Value::Ref(addr)];
-            let mut saved = Vec::new();
-            for (name, value) in params.iter().zip(values.iter().skip(usize::from(!reduce))) {
-                saved.push((name.clone(), self.env.insert(name.clone(), value.clone())));
-            }
-            let mapped = self.expr(body)?;
-            for (name, value) in saved {
-                if let Some(value) = value {
-                    self.env.insert(name, value);
-                } else {
-                    self.env.remove(&name);
-                }
-            }
+            let mapped = self.invoke(body, &params, &values[usize::from(!reduce)..])?;
             match method {
                 "reduce" => acc = mapped,
                 "map" => result.push(mapped),
@@ -523,10 +705,10 @@ impl State<'_> {
             }
         }
         Ok(match method {
+            "forEach" | "find" => Value::Undefined,
             "reduce" => acc,
             "some" => Value::Bool(false),
             "every" => Value::Bool(true),
-            "find" => Value::Undefined,
             "findIndex" => Value::Number(-1.0),
             _ => self.allocate(Object::Sequence(result)),
         })
@@ -553,7 +735,9 @@ impl State<'_> {
                     Some(None) => {}
                     Some(Some(value)) => return Ok(Some(value.clone())),
                 },
-                Object::Record(_) => return Err("plain records are not iterable".to_owned()),
+                Object::Proxy { .. } | Object::Record(_) => {
+                    return Err("plain records are not iterable".to_owned());
+                }
             }
         }
     }
@@ -565,6 +749,7 @@ impl State<'_> {
                 let names = self.env.keys().cloned().collect::<std::collections::BTreeSet<_>>();
                 for &stmt in n.as_block().statements().nodes() {
                     if let Some(value) = self.statement(stmt)? {
+                        self.env.retain(|name, _| names.contains(name));
                         return Ok(Some(value));
                     }
                 }
@@ -584,13 +769,11 @@ impl State<'_> {
                 for d in decl.declarations().nodes() {
                     let d = d.as_variable_declaration();
                     let name = id(d.name())?;
-                    if self.env.contains_key(&name)
-                        || matches!(name.as_str(), "Map" | "Set" | "undefined")
-                    {
+                    if self.env.contains_key(&name) || reserved(&name) {
                         return Err("shadowed finite binding".to_owned());
                     }
                     let value = self.expr(d.initializer().ok_or("expected initializer")?)?;
-                    self.env.insert(name, value);
+                    self.bind(name, value);
                 }
             }
             Kind::ExpressionStatement => {
@@ -611,15 +794,13 @@ impl State<'_> {
                     return Err("expected a single for-of binding".to_owned());
                 };
                 let name = id(decl.as_variable_declaration().name())?;
-                if self.env.contains_key(&name)
-                    || matches!(name.as_str(), "Map" | "Set" | "undefined")
-                {
+                if self.env.contains_key(&name) || reserved(&name) {
                     return Err("invalid loop binding".to_owned());
                 }
                 let addr = self.expr(stmt.expression())?.address()?;
                 let mut cursor = 0;
                 while let Some(item) = self.next(addr, &mut cursor)? {
-                    self.env.insert(name.clone(), item);
+                    self.bind(name.clone(), item);
                     if let Some(result) = self.statement(stmt.statement())? {
                         return Ok(Some(result));
                     }
@@ -672,9 +853,10 @@ impl State<'_> {
                 }
             }
             Kind::ReturnStatement => {
-                return self
-                    .expr(n.as_return_statement().expression().ok_or("missing finite result")?)
-                    .map(Some);
+                return n
+                    .as_return_statement()
+                    .expression()
+                    .map_or(Ok(Some(Value::Undefined)), |x| self.expr(x).map(Some));
             }
             _ => return Err(format!("unsupported finite statement {:?}", n.kind())),
         }
@@ -704,16 +886,18 @@ fn specialize(
             else_branch,
         }]);
     }
-    let mut state = State { env: env.clone(), heap: Vec::new(), fuel };
+    let mut state =
+        State { env: BTreeMap::new(), bindings: Vec::new(), heap: Vec::new(), depth: 0, fuel };
+    for (name, value) in env.iter() {
+        state.bind(name.clone(), value.clone());
+    }
     let result =
         state.statement(body)?.ok_or("finite path falls through")?.scalar(f.return_type)?;
     Ok(vec![Stmt::Return(Some(result), f.span)])
 }
 pub(super) fn lower(body: P<Node>, types: &Types<'_>, f: &Function) -> Result<Vec<Stmt>> {
     if f.params.len() > 8
-        || f.params.iter().any(|p| {
-            p.ty != Type::Boolean || matches!(p.name.as_str(), "undefined" | "Set" | "Map")
-        })
+        || f.params.iter().any(|p| p.ty != Type::Boolean || reserved(&p.name))
         || f.is_async
         || f.heap
         || f.trusted
@@ -726,7 +910,7 @@ pub(super) fn lower(body: P<Node>, types: &Types<'_>, f: &Function) -> Result<Ve
     if annotated(body, types) {
         return Err("finite contracts belong on the function".to_owned());
     }
-    for name in ["Map", "Set", "undefined"] {
+    for name in ["Map", "Set", "undefined", "Proxy", "Reflect"] {
         if !builtin(name, types) {
             return Err(format!("shadowed builtin {name}"));
         }

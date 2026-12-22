@@ -12,12 +12,18 @@ type Result<T> = std::result::Result<T, String>;
 
 const PRELUDE: &str = r"
 (set-option :timeout 8000)
+(set-option :produce-models false)
 (set-logic ALL)
 (define-sort F () (_ FloatingPoint 11 53))
 (declare-datatypes () ((V undef nil hole (num (fpv F)) (bit (bv Bool)) (txt (sv String)) (obj (addr Int)) (idx (iv Int)) (opaque (tag Int)))))
 (define-sort Cells () (Array V V))
 (define-sort Heap () (Array Int Cells))
 (define-sort Sizes () (Array Int Int))
+(define-sort Order () (Array Int (Array V Int)))
+; A new insertion has a positive stamp. Incoming orders can always be
+; reindexed into nonpositive integers without changing their comparisons.
+(define-fun unstamped () Order ((as const Order) ((as const (Array V Int)) 0)))
+(declare-const order0 Order)
 (declare-const h0 Heap)
 (declare-const s0 Sizes)
 (declare-fun kind (Int) Int)
@@ -40,6 +46,7 @@ const PRELUDE: &str = r"
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ty {
     Array,
+    Record,
     Map,
     Set,
     Js,
@@ -72,9 +79,19 @@ fn ident(n: P<Node>) -> Result<String> {
     }
     Ok(n.as_identifier().text().to_owned())
 }
+fn field(n: P<Node>) -> Result<String> {
+    let name = super::finite::key(n)?;
+    let mut encoded = String::new();
+    for unit in name.encode_utf16() {
+        let _ = write!(encoded, "{unit:04x}");
+    }
+    Ok(format!("(txt \"{encoded}\")"))
+}
+
 fn shape(n: P<Node>) -> Ty {
     let n = skip_type_parentheses(n);
     match n.kind() {
+        Kind::TypeLiteral => Ty::Record,
         Kind::ArrayType => Ty::Array,
         Kind::TypeOperator if n.as_type_operator_node().operator == Kind::ReadonlyKeyword => {
             shape(n.as_type_operator_node().type_)
@@ -98,9 +115,19 @@ struct State {
     env: BTreeMap<String, Term>,
     heap: String,
     sizes: String,
+    order: String,
+    base_order: String,
     path: String,
 }
 impl State {
+    fn rank(&self, r: &Term, k: &str) -> String {
+        let addr = r.address();
+        let stamp = format!("(select (select {} {addr}) (key {k}))", self.order);
+        format!(
+            "(ite (> {stamp} 0) {stamp} (- (abs (select (select {} {addr}) (key {k})))))",
+            self.base_order
+        )
+    }
     fn size(&self, receiver: &Term) -> String {
         format!("(select {} {})", self.sizes, receiver.address())
     }
@@ -125,6 +152,8 @@ struct Builder {
     failures: Vec<String>,
     entry: State,
     post: Vec<P<Node>>,
+    calls: Vec<String>,
+    exits: Vec<Vec<(State, Term)>>,
     spec: bool,
     fuel: usize,
 }
@@ -266,6 +295,7 @@ impl Builder {
             return Ok(r);
         }
         let (ty, tag) = match op {
+            "field" => (Ty::Record, "4"),
             "get" | "set" => (Ty::Map, "2"),
             "add" => (Ty::Set, "3"),
             "size" | "has" | "delete" | "clear" => (Ty::Map, "either"),
@@ -292,6 +322,9 @@ impl Builder {
             Kind::AsExpression if !self.spec => self.expr(st, n.as_as_expression().expression()),
             Kind::Identifier => {
                 let name = ident(n)?;
+                if !self.spec && st.env.get(&name).is_some_and(|v| v.0 == Ty::Integer) {
+                    return Err("invariant index is specification-only".into());
+                }
                 match name.as_str() {
                     "undefined" => Ok(Term(Ty::Js, "undef".into())),
                     "NaN" => Ok(Term(Ty::Js, "(num (_ NaN 11 53))".into())),
@@ -327,8 +360,18 @@ impl Builder {
             }
             Kind::PropertyAccessExpression => {
                 let p = n.as_property_access_expression();
-                let x = self.receiver(st, p.expression(), &ident(p.name())?)?;
+                let name = ident(p.name())?;
+                let op = if matches!(name.as_str(), "length" | "size") {
+                    name.as_str()
+                } else {
+                    "field"
+                };
+                let x = self.receiver(st, p.expression(), op)?;
                 match (x.0, ident(p.name())?.as_str()) {
+                    (Ty::Record, _) => Ok(Term(
+                        Ty::Js,
+                        format!("(readCell (select {} {}))", st.cells(&x), field(p.name())?),
+                    )),
                     (Ty::Array, "length") => Ok(Term(Ty::Count, st.size(&x))),
                     (Ty::Map | Ty::Set, "size") => {
                         Ok(Term(Ty::Js, format!("(number {})", st.size(&x))))
@@ -494,6 +537,24 @@ impl Builder {
                     before.path.clone_from(&st.path);
                     return self.expr(&before, *arg);
                 }
+                ("before", [obj, a, b]) => {
+                    let r = self.expr(st, *obj)?;
+                    if !matches!(r.0, Ty::Map | Ty::Set) {
+                        return Err("before expects a Map or Set".into());
+                    }
+                    let a = self.expr(st, *a)?.js()?;
+                    let b = self.expr(st, *b)?.js()?;
+                    return Ok(Term(
+                        Ty::Bool,
+                        format!(
+                            "(and (distinct {} hole) (distinct {} hole) (< {} {}))",
+                            st.slot(&r, &a),
+                            st.slot(&r, &b),
+                            st.rank(&r, &a),
+                            st.rank(&r, &b)
+                        ),
+                    ));
+                }
                 ("asIndex", [arg]) => {
                     let value = self.expr(st, *arg)?;
                     if value.0 == Ty::Integer {
@@ -503,11 +564,12 @@ impl Builder {
                     self.check(st, &format!("(legal {x})"));
                     return Ok(Term(Ty::Integer, format!("(index {x})")));
                 }
-                ("isArray" | "isMap" | "isSet", [arg]) => {
+                ("isArray" | "isMap" | "isSet" | "isRecord", [arg]) => {
                     let value = self.expr(st, *arg)?.js()?;
                     let k = match name.as_str() {
                         "isArray" => 1,
                         "isMap" => 2,
+                        "isRecord" => 4,
                         _ => 3,
                     };
                     return Ok(Term(
@@ -672,19 +734,13 @@ impl Builder {
         self.spec = false;
         Ok(())
     }
-    // Prove initialisation and preservation from an arbitrary loop head.
-    // Replace both stores together so potentially aliased bindings cannot
-    // retain stale cells. Only stable references keep their collection kind.
-    fn induction(&mut self, mut st: State, n: P<Node>, inv: &[P<Node>]) -> Result<Vec<State>> {
-        if inv.is_empty() {
-            return Err("symbolic while requires @invariant".into());
-        }
-        let w = n.as_while_statement();
-        self.invariants(&mut st, inv, false)?;
+    fn havoc(&mut self, st: &mut State, body: P<Node>) {
         st.heap = self.arbitrary("Heap");
         st.sizes = self.arbitrary("Sizes");
+        st.order = "unstamped".into();
+        st.base_order = self.arbitrary("Order");
         for (name, x) in &mut st.env {
-            if assigned(w.statement(), name) {
+            if assigned(body, name) {
                 *x = Term(Ty::Js, self.arbitrary("V"));
                 self.assume(&format!("(data {})", x.1));
             } else if matches!(x.0, Ty::Map | Ty::Set | Ty::Array) {
@@ -701,6 +757,102 @@ impl Builder {
                 }
             }
         }
+    }
+    // forEach snapshots length once but performs HasProperty and Get
+    // against the current array at each visited index.
+    fn for_each(&mut self, mut st: State, call: P<Node>, inv: &[P<Node>]) -> Result<Vec<State>> {
+        if !self.exits.is_empty() || inv.is_empty() {
+            return Err("symbolic forEach requires @invariant outside inlined calls".into());
+        }
+        let c = call.as_call_expression();
+        let method = c.expression().as_property_access_expression();
+        let r = self.receiver(&st, method.expression(), "index")?;
+        let [arrow] = c.arguments().nodes() else {
+            return Err("expected one forEach callback".into());
+        };
+        if r.0 != Ty::Array
+            || arrow.kind() != Kind::ArrowFunction
+            || arrow.modifiers().is_some()
+            || c.question_dot_token().is_some()
+            || method.question_dot_token().is_some()
+        {
+            return Err("expected synchronous array forEach".into());
+        }
+        let body = arrow.body().ok_or("missing callback body")?;
+        if contains_return(body) {
+            return Err("early returns in symbolic forEach are unsupported".into());
+        }
+        let length = st.size(&r);
+        if st.env.insert("cursor".into(), Term(Ty::Integer, "0".into())).is_some()
+            || st.env.insert("initialLength".into(), Term(Ty::Integer, length.clone())).is_some()
+        {
+            return Err("reserved forEach invariant names".into());
+        }
+        self.invariants(&mut st, inv, false)?;
+        self.havoc(&mut st, body);
+        let i = self.arbitrary("Int");
+        st.env.insert("cursor".into(), Term(Ty::Integer, i.clone()));
+        st.path = self.define("Bool", &format!("(and {} (<= 0 {i}) (<= {i} {length}))", st.path));
+        self.invariants(&mut st, inv, true)?;
+        let slot = st.slot(&r, &i);
+        let mut active = st.clone();
+        let mut skipped = st.clone();
+        active.path = self
+            .define("Bool", &format!("(and {} (< {i} {length}) (distinct {slot} hole))", st.path));
+        skipped.path =
+            self.define("Bool", &format!("(and {} (< {i} {length}) (= {slot} hole))", st.path));
+        let values = [Term(Ty::Js, slot), Term(Ty::Count, i.clone()), r];
+        let mut bound = Vec::new();
+        for (index, param) in arrow.parameters().iter().enumerate() {
+            let p = param.as_parameter_declaration();
+            let id = ident(p.name())?;
+            check_binding(&id)?;
+            if p.initializer().is_some()
+                || p.dot_dot_dot_token().is_some()
+                || active
+                    .env
+                    .insert(
+                        id.clone(),
+                        values.get(index).ok_or("too many callback parameters")?.clone(),
+                    )
+                    .is_some()
+            {
+                return Err("invalid or shadowed forEach parameter".into());
+            }
+            bound.push(id);
+        }
+        let mut paths = if body.kind() == Kind::Block {
+            self.block(active, body)?
+        } else {
+            self.effect(&mut active, body)?;
+            vec![active]
+        };
+        paths.push(skipped);
+        for mut tail in paths {
+            for id in &bound {
+                tail.env.remove(id);
+            }
+            tail.env.insert("cursor".into(), Term(Ty::Integer, format!("(+ {i} 1)")));
+            self.invariants(&mut tail, inv, false)?;
+        }
+        st.path = self.define("Bool", &format!("(and {} (= {i} {length}))", st.path));
+        st.env.remove("cursor");
+        st.env.remove("initialLength");
+        Ok(vec![st])
+    }
+    // Prove initialisation and preservation from an arbitrary loop head.
+    // Replace both stores together so potentially aliased bindings cannot
+    // retain stale cells. Only stable references keep their collection kind.
+    fn induction(&mut self, mut st: State, n: P<Node>, inv: &[P<Node>]) -> Result<Vec<State>> {
+        if !self.exits.is_empty() {
+            return Err("inlined loops require an effect summary".into());
+        }
+        if inv.is_empty() {
+            return Err("symbolic while requires @invariant".into());
+        }
+        let w = n.as_while_statement();
+        self.invariants(&mut st, inv, false)?;
+        self.havoc(&mut st, w.statement());
         self.invariants(&mut st, inv, true)?;
         let test = self.cond(&st, w.expression())?;
         let mut entered = st.clone();
@@ -760,6 +912,29 @@ impl Builder {
             _ => return Err("expected symbolic collection".into()),
         };
         let test = single(self.file, w.statement())?;
+        if test.kind() == Kind::ReturnStatement {
+            let _ = writeln!(self.script, "(declare-const {i} {sort})");
+            let first = if r.0 == Ty::Array {
+                format!("(= {i} 0)")
+            } else {
+                let other = self.fresh();
+                let slot = st.slot(&r, &other);
+                let rank = st.rank(&r, &i);
+                let next = st.rank(&r, &other);
+                format!(
+                    "(forall (({other} V)) (=> (and (data {other}) (distinct {slot} hole) (distinct (key {i}) (key {other}))) (< {rank} {next})))"
+                )
+            };
+            inner.path = self.define("Bool", &format!("(and {} {domain} {first})", st.path));
+            let value = self.expr(
+                &inner,
+                test.as_return_statement().expression().ok_or("missing first value")?,
+            )?;
+            inner.env = st.env.clone();
+            self.finish(inner, value)?;
+            st.path = self.define("Bool", &format!("(and {} (= {} 0))", st.path, st.size(&r)));
+            return Ok(vec![st]);
+        }
         if test.kind() != Kind::IfStatement || test.as_if_statement().else_statement().is_some() {
             return Err("for-of expects a pure if search".into());
         }
@@ -793,11 +968,12 @@ impl Builder {
         let kind = match ty {
             Ty::Array => 1,
             Ty::Map => 2,
+            Ty::Record => 4,
             _ => 3,
         };
         self.assume(&format!("(= (kind {id}) {kind})"));
         for x in st.env.values().chain(self.entry.env.values()) {
-            if matches!(x.0, Ty::Map | Ty::Set | Ty::Js | Ty::Array) {
+            if matches!(x.0, Ty::Map | Ty::Set | Ty::Js | Ty::Array | Ty::Record) {
                 let _ = writeln!(self.script, "(assert (distinct {} {}))", v.1, x.1);
             }
         }
@@ -840,7 +1016,143 @@ impl Builder {
             Ok(Term(Ty::Bool, "true".into()))
         }
     }
+    fn record_write(
+        &mut self,
+        st: &mut State,
+        target: P<Node>,
+        rhs: Option<P<Node>>,
+    ) -> Result<Term> {
+        let p = target.as_property_access_expression();
+        let receiver = self.receiver(st, p.expression(), "field")?;
+        if receiver.0 != Ty::Record {
+            return Err("expected plain record write".into());
+        }
+        let key = field(p.name())?;
+        // Resolve the location before the RHS, but store into the updated heap.
+        let (value, result) = if let Some(rhs) = rhs {
+            let v = self.effect(st, rhs)?;
+            (v.js()?, v)
+        } else {
+            ("hole".to_owned(), Term(Ty::Bool, "true".into()))
+        };
+        let cells = format!("(store {} {key} {value})", st.cells(&receiver));
+        self.update(st, &receiver, &cells, &st.size(&receiver));
+        Ok(result)
+    }
+    fn record_literal(&mut self, st: &mut State, n: P<Node>) -> Result<Term> {
+        let mut cells = "((as const Cells) hole)".to_owned();
+        for &p in n.as_object_literal_expression().properties().nodes() {
+            let (name, expr) = match p.kind() {
+                Kind::PropertyAssignment => {
+                    let prop = p.as_property_assignment();
+                    (prop.name(), prop.initializer())
+                }
+                Kind::ShorthandPropertyAssignment => {
+                    let name = p.as_shorthand_property_assignment().name();
+                    (name, name)
+                }
+                _ => return Err("only ordinary record data fields are supported".into()),
+            };
+            let key = field(name)?;
+            let value = self.expr(st, expr)?.js()?;
+            cells = self.define("Cells", &format!("(store {cells} {key} {value})"));
+        }
+        Ok(self.allocate(st, Ty::Record, &cells, "0"))
+    }
+    // Inline source bodies. A callee has fresh lexical bindings and its own
+    // old(...) snapshot, but shares both stores with the caller.
+    fn inline(&mut self, caller: &mut State, n: P<Node>) -> Result<Term> {
+        let c = n.as_call_expression();
+        let name = ident(c.expression())?;
+        if caller.env.contains_key(&name)
+            || c.question_dot_token().is_some()
+            || self.calls.len() >= 8
+            || self.calls.contains(&name)
+        {
+            return Err(format!("recursive, optional or shadowed collection call {name}"));
+        }
+        let node = *self
+            .file
+            .statements
+            .nodes()
+            .iter()
+            .find(|f| {
+                f.kind() == Kind::FunctionDeclaration
+                    && f.name().is_some_and(|id| ident(id).as_ref() == Ok(&name))
+            })
+            .ok_or("expected a same-file collection function")?;
+        let anns = annotations_for_node(self.file, node);
+        if !anns.iter().any(|a| a.kind == AnnotationKind::Collections) {
+            return Err("callee must use @collections".into());
+        }
+        let f = node.as_function_declaration();
+        let params = f.parameters().ok_or("missing parameters")?.nodes();
+        let args = c.arguments().nodes();
+        if args.len() != params.len() {
+            return Err("collection call arity mismatch".into());
+        }
+        let mut local = caller.clone();
+        local.env.clear();
+        for (param, &arg) in params.iter().zip(args) {
+            let id = ident(param.as_parameter_declaration().name())?;
+            local.env.insert(id, self.expr(caller, arg)?);
+        }
+        let outer = std::mem::replace(&mut self.entry, local.clone());
+        let post = std::mem::take(&mut self.post);
+        self.spec = true;
+        for a in anns {
+            match a.kind {
+                AnnotationKind::Requires => {
+                    let goal = self.cond(&local, formula(&a.text)?)?;
+                    self.check(&local, &goal);
+                    local.path = self.define("Bool", &format!("(and {} {goal})", local.path));
+                }
+                AnnotationKind::Ensures => self.post.push(formula(&a.text)?),
+                _ => {}
+            }
+        }
+        self.spec = false;
+        self.calls.push(name);
+        self.exits.push(Vec::new());
+        for exit in self.block(local, f.body().ok_or("callee has no body")?)? {
+            self.finish(exit, Term(Ty::Js, "undef".into()))?;
+        }
+        let mut exits = self.exits.pop().ok_or("missing return frame")?;
+        self.calls.pop();
+        self.entry = outer;
+        self.post = post;
+        let (mut joined, mut value) = exits.pop().ok_or("no normal collection return")?;
+        for (st, v) in exits {
+            let guard = st.path;
+            joined.heap =
+                self.define("Heap", &format!("(ite {guard} {} {})", st.heap, joined.heap));
+            joined.order =
+                self.define("Order", &format!("(ite {guard} {} {})", st.order, joined.order));
+            joined.sizes =
+                self.define("Sizes", &format!("(ite {guard} {} {})", st.sizes, joined.sizes));
+            let ty = if value.0 == v.0 && matches!(v.0, Ty::Map | Ty::Array | Ty::Record | Ty::Set)
+            {
+                v.0
+            } else {
+                Ty::Js
+            };
+            value =
+                Term(ty, self.define("V", &format!("(ite {guard} {} {})", v.js()?, value.js()?)));
+        }
+        caller.heap = joined.heap;
+        caller.sizes = joined.sizes;
+        caller.order = joined.order;
+        Ok(value)
+    }
     fn effect(&mut self, st: &mut State, n: P<Node>) -> Result<Term> {
+        if n.kind() == Kind::CallExpression
+            && n.as_call_expression().expression().kind() == Kind::Identifier
+        {
+            return self.inline(st, n);
+        }
+        if n.kind() == Kind::ObjectLiteralExpression {
+            return self.record_literal(st, n);
+        }
         if n.kind() == Kind::ArrayLiteralExpression {
             let items = n.as_array_literal_expression().elements().nodes();
             let mut cells = "((as const Cells) hole)".to_owned();
@@ -866,6 +1178,9 @@ impl Builder {
         }
         if n.kind() == Kind::DeleteExpression {
             let p = n.as_delete_expression().expression();
+            if p.kind() == Kind::PropertyAccessExpression {
+                return self.record_write(st, p, None);
+            }
             if p.kind() != Kind::ElementAccessExpression {
                 return Err("expected delete array[index]".into());
             }
@@ -875,11 +1190,14 @@ impl Builder {
             && n.as_binary_expression().operator_token().kind() == Kind::EqualsToken
         {
             let b = n.as_binary_expression();
+            if b.left().kind() == Kind::PropertyAccessExpression {
+                return self.record_write(st, b.left(), Some(b.right()));
+            }
             if b.left().kind() == Kind::ElementAccessExpression {
                 return self.write_index(st, b.left(), Some(b.right()));
             }
             let name = ident(b.left())?;
-            let x = self.expr(st, b.right())?;
+            let x = self.effect(st, b.right())?;
             if !st.env.contains_key(&name) {
                 return Err("unknown assignment target".into());
             }
@@ -919,6 +1237,12 @@ impl Builder {
             | (Ty::Set | Ty::Map, "delete", [_]) => {
                 let k = self.expr(st, args[0])?.js()?;
                 let present = format!("(distinct {} hole)", st.slot(&r, &k));
+                if method != "delete" {
+                    let addr = r.address();
+                    let order = &st.order;
+                    let stamp = self.next + 1;
+                    st.order=self.define("Order",&format!("(ite {present} {order} (store {order} {addr} (store (select {order} {addr}) (key {k}) {stamp})))"));
+                }
                 let (val, next, res) = if method == "delete" {
                     (
                         "hole".to_owned(),
@@ -978,9 +1302,22 @@ impl Builder {
     }
     fn statement(&mut self, mut st: State, n: P<Node>) -> Result<Vec<State>> {
         self.spend()?;
+        let for_each = if n.kind() == Kind::ExpressionStatement {
+            let call = n.as_expression_statement().expression();
+            (call.kind() == Kind::CallExpression
+                && call.as_call_expression().expression().kind() == Kind::PropertyAccessExpression
+                && ident(
+                    call.as_call_expression().expression().as_property_access_expression().name(),
+                )? == "forEach")
+                .then_some(call)
+        } else {
+            None
+        };
         let mut inv = Vec::new();
         for ann in annotations_for_node(self.file, n) {
-            if ann.kind == AnnotationKind::Invariant && n.kind() == Kind::WhileStatement {
+            if ann.kind == AnnotationKind::Invariant
+                && (n.kind() == Kind::WhileStatement || for_each.is_some())
+            {
                 inv.push(formula(&ann.text)?);
                 continue;
             }
@@ -991,6 +1328,9 @@ impl Builder {
             let goal = self.cond(&st, formula(&ann.text)?)?;
             self.check(&st, &goal);
             self.spec = false;
+        }
+        if let Some(call) = for_each {
+            return self.for_each(st, call, &inv);
         }
         match n.kind() {
             Kind::ForOfStatement => return self.search(st, n),
@@ -1043,6 +1383,9 @@ impl Builder {
         Ok(vec![st])
     }
     fn finish(&mut self, mut st: State, value: Term) -> Result<()> {
+        if let Some(frame) = self.exits.last_mut() {
+            frame.push((st.clone(), value.clone()));
+        }
         st.env.insert("result".into(), value);
         self.spec = true;
         for i in 0..self.post.len() {
@@ -1060,7 +1403,16 @@ impl Builder {
             return Err("default collection arguments are unsupported".into());
         }
         let node = skip_type_parentheses(p.type_().ok_or("missing type")?);
-        let ty = shape(node);
+        let mut ty = shape(node);
+        if ty == Ty::Js && node.kind() == Kind::TypeReference {
+            let name = ident(node.as_type_reference_node().type_name())?;
+            if self.file.statements.nodes().iter().any(|d| {
+                d.kind() == Kind::InterfaceDeclaration
+                    && d.name().is_some_and(|id| ident(id).as_ref() == Ok(&name))
+            }) {
+                ty = Ty::Record;
+            }
+        }
         let sym = self.fresh();
         let _ = writeln!(self.script, "(declare-const {sym} V)");
         self.assume(&format!("(data {sym})"));
@@ -1079,12 +1431,13 @@ impl Builder {
             let k = match ty {
                 Ty::Array => 1,
                 Ty::Map => 2,
+                Ty::Record => 4,
                 _ => 3,
             };
             self.assume(&format!("(and ((_ is obj) {sym}) (= (kind (addr {sym})) {k}) (<= 0 (select s0 (addr {sym}))))"));
             if ty == Ty::Array {
                 self.assume(&format!("(<= (select s0 (addr {sym})) 4294967295)"));
-            } else {
+            } else if ty != Ty::Record {
                 self.assume(&format!("(=> (= (select s0 (addr {sym})) 0) (= (select h0 (addr {sym})) ((as const Cells) hole)))"));
             }
         }
@@ -1108,6 +1461,9 @@ fn single(file: P<SourceFile>, n: P<Node>) -> Result<P<Node>> {
     single(file, *stmt)
 }
 
+fn contains_return(n: P<Node>) -> bool {
+    n.kind() == Kind::ReturnStatement || n.for_each_child(&mut contains_return)
+}
 fn assigned(n: P<Node>, name: &str) -> bool {
     if n.kind() == Kind::BinaryExpression
         && n.as_binary_expression().operator_token().kind() == Kind::EqualsToken
@@ -1133,9 +1489,13 @@ pub(super) fn lower(node: P<Node>, file: P<SourceFile>, anns: &[Annotation]) -> 
             env: BTreeMap::new(),
             heap: "h0".into(),
             sizes: "s0".into(),
+            order: "unstamped".into(),
+            base_order: "order0".into(),
             path: "true".into(),
         },
         post: Vec::new(),
+        calls: vec![ident(f.name().ok_or("missing function name")?)?],
+        exits: Vec::new(),
         spec: true,
         fuel: 20000,
     };

@@ -393,7 +393,7 @@ pub fn lower_source_file(file: P<SourceFile>) -> Result<Program, String> {
             continue;
         }
         if statement.kind() == Kind::FunctionDeclaration {
-            let function = lower_header(*statement, file, &file_hash)?;
+            let function = lower_header(*statement, file, &file_hash, false)?;
             let signature = Signature {
                 has_exception_contract: function.no_throw || !function.signals.is_empty(),
                 is_async: function.is_async,
@@ -789,7 +789,7 @@ pub fn lower_module_project(
             }
             match statement.kind() {
                 Kind::FunctionDeclaration => {
-                    let mut header = lower_header(*statement, *file, &file_hash)?;
+                    let mut header = lower_header(*statement, *file, &file_hash, false)?;
                     let source_name = header.name.clone();
                     if !function_sources.insert(source_name.clone()) {
                         return Err(format!("duplicate function {source_name} in {path}"));
@@ -1613,6 +1613,7 @@ pub(super) fn lower_header(
     node: P<Node>,
     file: P<SourceFile>,
     file_hash: &str,
+    runtime: bool,
 ) -> Result<Function, String> {
     let source = file.text();
     let declaration = node.as_function_declaration();
@@ -1772,8 +1773,16 @@ pub(super) fn lower_header(
         let Some(type_node) = parameter.type_() else {
             return Err(format!("parameter {parameter_name} needs a type annotation"));
         };
-        let ty =
-            if symbolic { collections::signature(type_node) } else { signature_type(type_node)? };
+        let ty = if symbolic {
+            collections::signature(type_node)
+        } else if runtime {
+            match signature_type(type_node) {
+                Ok(ty @ (Type::Number | Type::Boolean | Type::String)) => ty,
+                _ => Type::Record,
+            }
+        } else {
+            signature_type(type_node)?
+        };
         let default = if let Some(initializer) = parameter.initializer() {
             seen_default = true;
             Some(lower_scalar_literal(initializer, ty)?)

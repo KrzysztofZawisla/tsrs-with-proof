@@ -408,3 +408,119 @@ fn collection_witnesses_in_javascript() {
         Ok(out) => assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr)),
     }
 }
+
+fn run_effects_js(js: &str, cases: &str) {
+    match std::process::Command::new("node")
+        .args(["--input-type=module", "-e", &format!("{js}\n{cases}")])
+        .output()
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("{e}"),
+        Ok(out) => assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr)),
+    }
+}
+
+#[test]
+fn effects_order_and_proxy_identity() {
+    let source = include_str!("../fixtures/finite-effects.ts");
+    let (program, report) =
+        tsrs_proof::verify::verify_source_with_program("finite-effects.ts", source, Mode::Strict)
+            .unwrap();
+    assert!(!report.has_failures(), "{report:?}");
+    let cases = r"
+        if(liveCallbacks() !== 371 || mapOrder() !== 139 || setOrder() !== 132 || proxyEffects() !== 215)
+            throw Error('callback or proxy order');
+    ";
+    run_effects_js(&tsrs_proof::compiler::emit_js("finite-effects.ts", source).unwrap(), cases);
+    run_effects_js(&tsrs_proof::js::emit_js(&program).unwrap(), cases);
+    rejected(
+        r"// @finite
+    // @ensures result == 1
+    function fail():number {
+        const p = new Proxy({ x: 1 }, { set() { return false; } });
+        p.x=2;
+        return 1;
+    }",
+        "proxy set returned false",
+    );
+}
+
+#[test]
+fn effects_runtime_preserves_proxy_traces() {
+    let js = tsrs_proof::js::emit_runtime_js(
+        "proxy-runtime.ts",
+        include_str!("../fixtures/proxy-runtime.ts"),
+        &tsrs_proof::compiler::ProofCompilerOptions::default(),
+    )
+    .unwrap();
+    run_effects_js(
+        &js,
+        r"
+        const trace = [];
+        const {proxy,revoke} = Proxy.revocable({value:0},{
+            get(t,k,r){ trace.push('get'); return Reflect.get(t,k,r); },
+            set(t,k,v,r){ trace.push('set'); return Reflect.set(t,k,v,r); },
+            ownKeys(){ throw Error('unexpected enumeration'); }
+        });
+        if(checked_passThrough(proxy,7)!==7 || trace.join()!=='set,get') throw Error(trace);
+        let caught=false;
+        try { checked_passThrough(proxy,-1); } catch (e) {caught=/precondition/.test(e.message);}
+        if(!caught || trace.length!==2) throw Error('read before precondition');
+        revoke();
+        caught=false;
+        try {checked_passThrough(proxy,8);} catch(e){caught=e instanceof TypeError;}
+        if(!caught) throw Error('revoked proxy did not throw');
+    ",
+    );
+}
+
+#[test]
+fn effects_shared_graphs_and_calls() {
+    let source = include_str!("../fixtures/effects.ts");
+    let js = tsrs_proof::compiler::emit_js("effects.ts", source).unwrap();
+    run_effects_js(
+        &js,
+        r"
+        const root={value:1,next:null};
+        root.next=root;
+        if(throughCall(root,root,7)!==root || root.value!==7) throw Error('self');
+        const other=cycle(root);
+        if(other===root || other.next!==root || root.next!==other) throw Error('cycle');
+        if(throughCall(root,other,9)!==other || root.value!==7 || other.value!==9) throw Error('alias');
+        const a=[root,,root];
+        overwrite(a,other);
+        if(a[0]!==other || 1 in a || a[2]!==other) throw Error('sparse');
+        const s=new Set([root]);
+        if(!twice(s,root)) throw Error('calls');
+        moveLast(s,root,other);
+        if([...s][0]!==other || firstKey(new Map(),root,other)!==root) throw Error('order');
+    ",
+    );
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    verified(source, 8);
+    let normalized = source.replace("\r\n", "\n");
+    let prefix = normalized.split("// @collections\n// @ensures result !== root").next().unwrap();
+    rejected(
+        &prefix.replace("// @requires root.next === link", "// @requires root.next === null"),
+        "counterexample",
+    );
+    rejected(
+        r"// @collections
+    // @requires a !== b
+    // @ensures before(s, a, b)
+    function wrong(s:Set<object>,a:object,b:object):void {
+        s.clear();
+        s.add(b);
+        s.add(a);
+    }",
+        "counterexample",
+    );
+    rejected(
+        r"// @collections
+    // @ensures result == 1
+    function loop(n:number):number {return loop(n);}",
+        "recursive",
+    );
+}

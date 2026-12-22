@@ -104,15 +104,60 @@ a complete enumeration from a symbolic size or infer element types from
 generic arguments. An unproved condition can therefore reflect missing
 invariants or a spurious counterexample. References in cells can be stored,
 returned and compared. Access through a nested collection reference requires
-proof of its kind, for example `@requires isMap(rows[0])`. Arbitrary record traversal, order-dependent
-iteration, mutating callbacks, general interprocedural effects and arbitrary
-iterable implementations remain outside this mode. Unsupported expressions,
+proof of its kind, for example `@requires isMap(rows[0])`. See [shared records and effects](#shared-records-callbacks-and-calls) for supported mutations and iteration.
+Arbitrary iterable implementations remain outside this mode. Unsupported expressions,
 timeouts and unknown results fail verification. Unrestricted quantified
 formulas have no complete decision procedure.
 
 This mode trusts the translation and Z3. It does not issue kernel
 certificates, export Lean goals or synthesize runtime checks. Compile the
 original TypeScript normally to preserve native collection behavior.
+
+### Shared records, callbacks and calls
+
+[The effects examples](../crates/tsrs_proof/tests/fixtures/effects.ts) use
+`@collections` with ordinary mutable data records. Inline object types and
+same-file interface parameters are assumed to describe plain records.
+Their identity is an address in the same symbolic heap as the collections.
+Fields may refer to other records, collections, or the record itself.
+There is no input graph size or depth bound. A nested dereference must be
+justified, for example by `isRecord(root.next)` or equality to a record
+parameter. Reads of missing fields return undefined. Named data properties
+support assignment and delete. Computed keys, property descriptors, prototype
+lookup, proxies and automatic reachability reasoning are outside this model.
+
+A direct call to another `@collections` function in the same file checks its
+preconditions at the call site and evaluates its body with the caller's heap.
+The callee receives its own parameter bindings and entry snapshot for
+`old(...)`. On return, branch conditions select the updated cells, sizes,
+insertion order and return value. Use a statement, initializer, assignment
+or return for these calls. Arguments must be pure. Recursion, indirect calls,
+inlined while loops and call stacks beyond eight functions are rejected.
+
+Array `forEach` accepts a synchronous arrow with writes and an invariant.
+The invariant can use `cursor` for the mathematical index and
+`initialLength` for the length at entry. The checker considers both the
+skipped-hole path and a call with the live element, JS index and original
+array. Each step must preserve the invariant. Later reads observe mutations.
+The callback must fall through without an explicit return.
+
+```ts
+// @collections
+// @ensures a.length === old(a.length)
+// @ensures forall(j, 0, a.length, !(j in a) || sameValue(a[j], x))
+export function overwrite<T>(a: T[], x: T): void {
+  // @invariant a.length === initialLength
+  // @invariant forall(j, 0, cursor, !(j in a) || sameValue(a[j], x))
+  a.forEach((v, i, alias) => { alias[i] = x; });
+}
+```
+
+For Map and Set, `before(m, a, b)` requires both keys to be present and
+the first to precede the second in insertion order. Updating an existing
+key preserves its position. Delete followed by insertion moves it to the
+end. A for-of body that immediately returns a pure expression uses the
+first live entry. Map iteration accepts `[key, value]`. General ordered
+folds and live mutations during Map/Set iteration require the finite model.
 
 ### Typed local data and finite specialization
 
@@ -131,11 +176,24 @@ loose nullish checks and tag switches are supported. The symbolic `@heap` path
 also distinguishes null and undefined [in optional links](../crates/tsrs_proof/tests/fixtures/narrow.ts).
 
 Dense sequences support push, pop, includes, map, filter, some, every, find,
-findIndex and reduce with an initial value. Use synchronous expression arrows.
-Traversal fixes the initial length and reads later elements live. Removing a
-pending element is rejected. Local Map and Set support mutation, lookup,
-size, spread and live for-of iteration in insertion order. SameValueZero
-equates NaN keys and both zeros. Distinct objects remain distinct keys.
+findIndex, forEach and reduce with an initial value. Synchronous expression
+and block arrows may update captured bindings and shared objects. Traversal
+fixes the initial length and reads later elements live. Removed elements
+are skipped by forEach, reduce, some, every and filter. Find and findIndex
+visit missing indices as undefined. Sparse map output is rejected. Local
+Map and Set support mutation, lookup, size, spread, for-of and live forEach
+in insertion order. SameValueZero equates NaN keys and both zeros.
+Distinct objects remain distinct keys.
+
+[Finite effects](../crates/tsrs_proof/tests/fixtures/finite-effects.ts)
+include local `new Proxy(record, handler)` with a distinct identity and
+inline synchronous get/set methods or arrows. Traps capture lexical bindings,
+receive the original target, string key and receiver, and can update state.
+Omitted traps forward to the target. Reflect.get and Reflect.set support
+plain records and forwarding to the corresponding receiver. A false set
+result, unsupported traps or more than 12 nested trap calls stop verification.
+Use native runtime checks for revocation, reflective enumeration and other
+traps.
 
 The specialization step is trusted. The kernel checks the resulting tree
 under the declared parameter types. This assumes standard builtins and plain
@@ -264,7 +322,9 @@ node --input-type=module -e "import { checked_interleave } from './target/native
 ```
 
 This single-file mode exports `checked_<name>` for annotated top-level functions with
-scalar parameters and scalar or async scalar results. Call the checked export to
+scalar or opaque inputs and scalar or async scalar results. Opaque arguments are
+passed by reference and cannot be inspected by the contract. The [Proxy example](../crates/tsrs_proof/tests/fixtures/proxy-runtime.ts)
+checks the scalar result without reading or enumerating the argument in the wrapper. Call the checked export to
 enforce `@requires`, `@ensures` and numeric `@signals` at that boundary. Original exports
 and internal calls remain uninstrumented. The async wrapper awaits the original result
 and can add a continuation observable by its caller. The host runs the original bodies.
