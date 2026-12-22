@@ -3,6 +3,9 @@
 //! The lowering is a trusted front end, just like Rattle's source-to-MIR
 //! lowering: proofs are about the IR produced here.
 
+mod heap;
+mod protocol;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -37,6 +40,10 @@ struct Binding {
 }
 
 struct Types<'a> {
+    arithmetic: crate::ir::Arithmetic,
+    heap_refs: std::cell::RefCell<Vec<BTreeMap<String, String>>>,
+    handles: std::cell::RefCell<Vec<BTreeMap<String, protocol::Handle>>>,
+    heap: std::cell::RefCell<Option<heap::Heap>>,
     functions: &'a BTreeMap<String, Signature>,
     call_aliases: &'a BTreeMap<String, String>,
     namespaces: &'a BTreeMap<String, BTreeMap<String, String>>,
@@ -69,6 +76,10 @@ impl<'a> Types<'a> {
             initial.insert(param.name.clone(), Binding { ty: Some(param.ty), initialized: true });
         }
         Types {
+            arithmetic: crate::ir::Arithmetic::Kernel,
+            heap_refs: std::cell::RefCell::new(vec![BTreeMap::new()]),
+            handles: std::cell::RefCell::new(vec![BTreeMap::new()]),
+            heap: std::cell::RefCell::default(),
             functions,
             call_aliases,
             namespaces,
@@ -313,6 +324,8 @@ impl<'a> Types<'a> {
     }
 
     fn push_scope(&self) {
+        self.heap_refs.borrow_mut().push(BTreeMap::new());
+        self.handles.borrow_mut().push(BTreeMap::new());
         self.scopes.borrow_mut().push(BTreeMap::new());
         self.record_shapes.borrow_mut().push(BTreeMap::new());
         self.record_fields.borrow_mut().push(BTreeMap::new());
@@ -323,6 +336,8 @@ impl<'a> Types<'a> {
     }
 
     fn pop_scope(&self) {
+        self.heap_refs.borrow_mut().pop();
+        self.handles.borrow_mut().pop();
         self.scopes.borrow_mut().pop();
         self.record_shapes.borrow_mut().pop();
         self.record_fields.borrow_mut().pop();
@@ -421,7 +436,7 @@ pub fn lower_source_file(file: P<SourceFile>) -> Result<Program, String> {
         let Some(body) = node.as_function_declaration().body() else {
             return Err(format!("function {} has no body", function.name));
         };
-        let types = Types::new(
+        let mut types = Types::new(
             &signatures,
             &call_aliases,
             &namespaces,
@@ -429,7 +444,8 @@ pub fn lower_source_file(file: P<SourceFile>) -> Result<Program, String> {
             file,
             identifiers.clone(),
         );
-        function.body = lower_block(body, &types)?;
+        types.arithmetic = function.arithmetic;
+        function.body = heap::body(body, &types, function.heap)?;
         crate::vc::validate_contracts(&function)?;
         validate_restricted_calls(&function.body, &signatures, false)?;
         functions.push(function);
@@ -1031,7 +1047,7 @@ pub fn lower_module_project(
             let Some(body) = declaration.node.as_function_declaration().body() else {
                 return Err(format!("function {} has no body", declaration.function.name));
             };
-            let types = Types::new(
+            let mut types = Types::new(
                 &signatures,
                 aliases,
                 namespaces,
@@ -1039,7 +1055,8 @@ pub fn lower_module_project(
                 analysis.file,
                 used_identifiers.clone(),
             );
-            declaration.function.body = lower_block(body, &types)?;
+            types.arithmetic = declaration.function.arithmetic;
+            declaration.function.body = heap::body(body, &types, declaration.function.heap)?;
             crate::vc::validate_contracts(&declaration.function)?;
             validate_restricted_calls(&declaration.function.body, &signatures, false)?;
             functions.push(declaration.function);
@@ -1304,7 +1321,7 @@ fn attach_bool_span(expression: BoolExpr, spans: &mut DivisionSpans<'_>) -> Bool
 fn attach_num_span(expression: NumExpr, spans: &mut DivisionSpans<'_>) -> NumExpr {
     match expression {
         NumExpr::Await(value) => NumExpr::Await(Box::new(attach_num_span(*value, spans))),
-        NumExpr::Const(_) | NumExpr::Var(_) => expression,
+        NumExpr::Decimal(_) | NumExpr::Const(_) | NumExpr::Var(_) => expression,
         NumExpr::Add(left, right) => {
             NumExpr::add(attach_num_span(*left, spans), attach_num_span(*right, spans))
         }
@@ -1426,7 +1443,7 @@ fn ensure_num_initialized(expression: &NumExpr, types: &Types<'_>) -> Result<(),
             types.ensure_initialized(&name.value)?;
             ensure_num_initialized(index, types)
         }
-        NumExpr::Const(_) => Ok(()),
+        NumExpr::Decimal(_) | NumExpr::Const(_) => Ok(()),
         NumExpr::Var(name) => {
             if name != "result" && !name.starts_with("old(") {
                 types.ensure_initialized(name)?;
@@ -1606,6 +1623,8 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
     let mut ensures = Vec::new();
     let mut requires_spans = Vec::new();
     let mut ensures_spans = Vec::new();
+    let mut heap = false;
+    let mut arithmetic = crate::ir::Arithmetic::Kernel;
     let mut trusted = false;
     let mut verified = false;
     let mut total = false;
@@ -1631,6 +1650,21 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
                     annotation,
                 ));
                 ensures_spans.push(annotation.span);
+            }
+            AnnotationKind::Heap => {
+                heap = true;
+                verified = true;
+            }
+            AnnotationKind::Nonlinear | AnnotationKind::Ieee754 => {
+                if arithmetic != crate::ir::Arithmetic::Kernel {
+                    return Err("duplicate arithmetic mode".to_owned());
+                }
+                arithmetic = if annotation.kind == AnnotationKind::Ieee754 {
+                    crate::ir::Arithmetic::Ieee754
+                } else {
+                    crate::ir::Arithmetic::Nonlinear
+                };
+                verified = true;
             }
             AnnotationKind::Trusted => trusted = true,
             AnnotationKind::Verified => verified = true,
@@ -1767,6 +1801,8 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
         .map(|(formula, span)| (normalize_boolean_equalities(formula, &resolve), span))
         .collect();
     Ok(Function {
+        heap,
+        arithmetic,
         source_name: Some(name.clone()),
         name,
         exported,
@@ -2228,7 +2264,15 @@ fn is_literal_generator(node: P<Node>, file: P<SourceFile>) -> Result<bool, Stri
 fn generator_values(node: P<Node>, file: P<SourceFile>) -> Result<Vec<P<Node>>, String> {
     let body = node.as_function_declaration().body().ok_or("missing generator body")?;
     let mut values = Vec::new();
-    for statement in body.as_block().statements().nodes() {
+    let statements = body.as_block().statements().nodes();
+    for (index, statement) in statements.iter().enumerate() {
+        if statement.kind() == Kind::ReturnStatement
+            && index + 1 == statements.len()
+            && statement.as_return_statement().expression().is_some_and(scalar_constant)
+            && annotations_for_node(file, *statement).is_empty()
+        {
+            break;
+        }
         if statement.kind() != Kind::ExpressionStatement
             || !annotations_for_node(file, *statement).is_empty()
         {
@@ -3240,6 +3284,11 @@ fn lower_array_destructuring(
         return Err("array destructuring declaration needs an initializer".to_owned());
     };
     let (inner, awaits) = skip_awaits(initializer);
+    if awaits > 0
+        && let Some(array) = promise_argument(inner, "allSettled", types)
+    {
+        return protocol::all_settled(array, &names, types);
+    }
     let inner = if awaits > 0 {
         promise_argument(inner,"all",types).filter(|array|array.kind()==Kind::ArrayLiteralExpression)
             .ok_or("awaited array destructuring initializers are not supported except Promise.all literals")?
@@ -3299,11 +3348,7 @@ fn lower_array_destructuring(
         let mut temps = Vec::new();
         for element in elements {
             let value = if awaits > 0 {
-                let item = promise_argument(*element, "resolve", types).unwrap_or(*element);
-                if !scalar_constant(item) {
-                    return Err("Promise.all requires closed scalar values".to_owned());
-                }
-                Expr::Await(Box::new(lower_expr(item, types)?))
+                protocol::all_value(*element, types)?
             } else {
                 lower_expr(*element, types)?
             };
@@ -3448,6 +3493,13 @@ fn lower_variable_declaration_list(node: P<Node>, types: &Types<'_>) -> Result<V
         let Some(initializer) = declaration.initializer() else {
             return Err(format!("variable {name} needs an initializer"));
         };
+        if protocol::declaration(&name, initializer, types, &mut statements)? {
+            continue;
+        }
+        if let Some(address) = heap::allocate(initializer, types, &mut statements)? {
+            statements.push(heap::declare(&name, address, types)?);
+            continue;
+        }
         let mut record_annotation = None;
         let mut collection_annotation: Option<String> = None;
         let tuple_annotation = match declaration.type_() {
@@ -3685,12 +3737,10 @@ fn lower_value_statement(
     types: &Types<'_>,
     statement: impl Fn(Expr) -> Stmt,
 ) -> Result<Stmt, String> {
-    let (inner, awaits) = skip_awaits(node);
-    if awaits > 0
-        && let Some(payload) = promise_argument(inner, "reject", types)
-    {
-        return Ok(Stmt::Throw(lower_expr(payload, types)?));
+    if let Some((rejected, value)) = protocol::awaited(node, types)? {
+        return Ok(if rejected { Stmt::Throw(value) } else { statement(value) });
     }
+    let (inner, awaits) = skip_awaits(node);
     if inner.kind() != Kind::ConditionalExpression {
         return Ok(statement(lower_expr(node, types)?));
     }
@@ -3711,11 +3761,8 @@ fn lower_value_statement(
 
 fn lower_expression_statement(node: P<Node>, types: &Types<'_>) -> Result<Vec<Stmt>, String> {
     let expression = node.as_expression_statement().expression();
-    let (inner, awaits) = skip_awaits(expression);
-    if awaits > 0
-        && let Some(payload) = promise_argument(inner, "reject", types)
-    {
-        return Ok(vec![Stmt::Throw(lower_expr(payload, types)?)]);
+    if let Some(body) = protocol::statement(expression, types)? {
+        return Ok(body);
     }
     lower_expression_node(expression, types)
 }
@@ -3734,6 +3781,9 @@ fn lower_expression_node(expression: P<Node>, types: &Types<'_>) -> Result<Vec<S
         let operator = binary.operator_token().kind();
         if operator == Kind::EqualsToken {
             let left = binary.left();
+            if let Some(stmts) = heap::write(left, binary.right(), types)? {
+                return Ok(stmts);
+            }
             if left.kind() == Kind::Identifier {
                 let name = left.as_identifier().text().to_owned();
                 types.ensure_initialized(&name)?;
@@ -4026,7 +4076,7 @@ fn lower_for_of_statement(
                 stmt.as_function_declaration().asterisk_token().is_some() &&
                 stmt.as_function_declaration().name().is_some_and(|id| id.as_identifier().text()==name.as_identifier().text()))
                 .ok_or("for-of iterable must be an array literal, array variable or string variable or generator")?;
-            if !is_await && is_async_function(generator) {
+            if !is_await && generator.modifier_flags().contains(ModifierFlags::Async) {
                 return Err("async generator requires for await".to_owned());
             }
             yielded = generator_values(generator, types.file)?;
@@ -4778,9 +4828,11 @@ fn user_call_in_num(expression: &NumExpr, signatures: &BTreeMap<String, Signatur
     match expression {
         NumExpr::Await(value) | NumExpr::Neg(value) => user_call_in_num(value, signatures),
         NumExpr::DynamicIndex { index, .. } => user_call_in_num(index, signatures),
-        NumExpr::Const(_) | NumExpr::Var(_) | NumExpr::Index { .. } | NumExpr::Length { .. } => {
-            false
-        }
+        NumExpr::Decimal(_)
+        | NumExpr::Const(_)
+        | NumExpr::Var(_)
+        | NumExpr::Index { .. }
+        | NumExpr::Length { .. } => false,
         NumExpr::Add(left, right)
         | NumExpr::Sub(left, right)
         | NumExpr::Mul(left, right)
@@ -4941,9 +4993,11 @@ fn validate_restricted_call_num(
         NumExpr::DynamicIndex { index, .. } => {
             validate_restricted_call_num(index, signatures, in_try)
         }
-        NumExpr::Const(_) | NumExpr::Var(_) | NumExpr::Index { .. } | NumExpr::Length { .. } => {
-            Ok(())
-        }
+        NumExpr::Decimal(_)
+        | NumExpr::Const(_)
+        | NumExpr::Var(_)
+        | NumExpr::Index { .. }
+        | NumExpr::Length { .. } => Ok(()),
         NumExpr::Add(left, right)
         | NumExpr::Sub(left, right)
         | NumExpr::Mul(left, right)
@@ -5472,12 +5526,34 @@ fn numeric_builtin(node: P<Node>, types: &Types<'_>) -> Option<Expr> {
 }
 
 fn lower_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
+    if node.kind() == Kind::AwaitExpression
+        && let Some((rejected, value)) = protocol::awaited(node, types)?
+    {
+        if rejected {
+            return Err("nested rejection requires a separate await statement".to_owned());
+        }
+        return Ok(value);
+    }
+    if let Some(value) = protocol::property(node, types) {
+        return Ok(value);
+    }
+    if types.heap.borrow().is_some()
+        && let Some((ty, value)) = heap::read(node, types)?
+    {
+        if ty == Type::Record {
+            return Err("heap addresses cannot escape as scalar values".to_owned());
+        }
+        return Ok(value);
+    }
     match node.kind() {
         Kind::AwaitExpression => {
             Ok(Expr::Await(Box::new(lower_expr(node.as_await_expression().expression(), types)?)))
         }
         Kind::NumericLiteral => {
             let text = node.as_numeric_literal().text();
+            if types.arithmetic != crate::ir::Arithmetic::Kernel && text.contains(['.', 'e', 'E']) {
+                return Ok(Expr::Num(NumExpr::Decimal(text.to_owned())));
+            }
             let value =
                 text.parse::<i128>().map_err(|_| format!("invalid numeric literal {text}"))?;
             Ok(Expr::Num(NumExpr::Const(value)))
@@ -5540,6 +5616,23 @@ fn lower_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
                     let object_name = object.as_identifier().text();
                     let method = property.as_identifier().text();
                     let args = call.arguments().nodes();
+                    if types.arithmetic == crate::ir::Arithmetic::Ieee754
+                        && builtin(object_name, types)
+                        && matches!(
+                            (object_name, method),
+                            ("Number", "isNaN" | "isFinite") | ("Object", "is")
+                        )
+                    {
+                        let args = args
+                            .iter()
+                            .map(|arg| lower_num_expr(*arg, types).map(Expr::Num))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        return Ok(Expr::Bool(BoolExpr::Call {
+                            name: format!("{object_name}.{method}"),
+                            args,
+                            span: types.span(node),
+                        }));
+                    }
                     if object_name == "Promise"
                         && method == "resolve"
                         && builtin(object_name, types)
@@ -6176,6 +6269,17 @@ fn lower_equality(
     equal: bool,
     types: &Types<'_>,
 ) -> Result<Expr, String> {
+    match (heap::reference(left, types)?, heap::reference(right, types)?) {
+        (Some(a), Some(b)) => {
+            return Ok(Expr::Bool(BoolExpr::compare(
+                if equal { CmpOp::Eq } else { CmpOp::Ne },
+                a,
+                b,
+            )));
+        }
+        (None, None) => {}
+        _ => return Err("cannot compare heap addresses and scalars".to_owned()),
+    }
     if left.kind() == Kind::Identifier
         && right.kind() == Kind::Identifier
         && let (Some(a), Some(b)) = (
@@ -6336,6 +6440,14 @@ fn lower_string_expr(node: P<Node>, types: &Types<'_>) -> Option<StringExpr> {
 }
 
 fn lower_bool_expr(node: P<Node>, types: &Types<'_>) -> Result<BoolExpr, String> {
+    if node.kind() == Kind::AwaitExpression
+        && let Some((rejected, value)) = protocol::awaited(node, types)?
+    {
+        if rejected {
+            return Err("nested rejection requires a separate await statement".to_owned());
+        }
+        return expr_to_bool(value);
+    }
     match node.kind() {
         Kind::AwaitExpression => Ok(BoolExpr::Await(Box::new(lower_bool_expr(
             node.as_await_expression().expression(),
@@ -6407,6 +6519,14 @@ fn lower_bool_expr(node: P<Node>, types: &Types<'_>) -> Result<BoolExpr, String>
 }
 
 fn lower_num_expr(node: P<Node>, types: &Types<'_>) -> Result<NumExpr, String> {
+    if node.kind() == Kind::AwaitExpression
+        && let Some((rejected, value)) = protocol::awaited(node, types)?
+    {
+        if rejected {
+            return Err("nested rejection requires a separate await statement".to_owned());
+        }
+        return expr_to_num(value);
+    }
     match node.kind() {
         Kind::AwaitExpression => Ok(NumExpr::Await(Box::new(lower_num_expr(
             node.as_await_expression().expression(),
@@ -6414,6 +6534,9 @@ fn lower_num_expr(node: P<Node>, types: &Types<'_>) -> Result<NumExpr, String> {
         )?))),
         Kind::NumericLiteral => {
             let text = node.as_numeric_literal().text();
+            if types.arithmetic != crate::ir::Arithmetic::Kernel && text.contains(['.', 'e', 'E']) {
+                return Ok(NumExpr::Decimal(text.to_owned()));
+            }
             let value =
                 text.parse::<i128>().map_err(|_| format!("invalid numeric literal {text}"))?;
             Ok(NumExpr::Const(value))

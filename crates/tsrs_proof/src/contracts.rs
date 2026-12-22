@@ -27,6 +27,9 @@ pub enum AnnotationKind {
     NeverPanics,
     NoThrow,
     Signals,
+    Nonlinear,
+    Ieee754,
+    Heap,
     Assert,
     Assume,
 }
@@ -192,6 +195,9 @@ fn parse_annotation(rest: &str) -> Option<Annotation> {
         "verified" => AnnotationKind::Verified,
         "total" => AnnotationKind::Total,
         "never_panics" => AnnotationKind::NeverPanics,
+        "nonlinear" => AnnotationKind::Nonlinear,
+        "heap" => AnnotationKind::Heap,
+        "ieee754" => AnnotationKind::Ieee754,
         "signals" => AnnotationKind::Signals,
         "no_throw" => AnnotationKind::NoThrow,
         "assert" => AnnotationKind::Assert,
@@ -355,6 +361,7 @@ enum Token {
     Ident(String),
     Text(String),
     Number(i128),
+    Decimal(String),
     Op(&'static str),
     Eof,
 }
@@ -393,6 +400,16 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             let start = index;
             while index < chars.len() && chars[index].is_ascii_digit() {
                 index += 1;
+            }
+            if chars.get(index) == Some(&'.')
+                && chars.get(index + 1).is_some_and(char::is_ascii_digit)
+            {
+                index += 1;
+                while index < chars.len() && chars[index].is_ascii_digit() {
+                    index += 1;
+                }
+                tokens.push(Token::Decimal(chars[start..index].iter().collect()));
+                continue;
             }
             let text: String = chars[start..index].iter().collect();
             let value = text.parse::<i128>().map_err(|_| format!("invalid number {text}"))?;
@@ -642,6 +659,7 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<Expr, String> {
         match self.next() {
             Token::Text(value) => Ok(Expr::String(value)),
+            Token::Decimal(text) => Ok(Expr::Num(NumExpr::Decimal(text))),
             Token::Number(value) => Ok(Expr::Num(NumExpr::Const(value))),
             Token::Ident(name) if name == "true" => Ok(Expr::Bool(BoolExpr::True)),
             Token::Ident(name) if name == "false" => Ok(Expr::Bool(BoolExpr::False)),

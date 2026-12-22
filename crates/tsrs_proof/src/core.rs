@@ -1148,6 +1148,7 @@ fn lower_num_to_core(expression: &NumExpr) -> Result<CoreExpr, CoreError> {
         NumExpr::Await(_) => {
             Err(CoreError::Unsupported("await is not in the core subset".to_owned()))
         }
+        NumExpr::Decimal(_) => Err(CoreError::Unsupported("decimal literal".to_owned())),
         NumExpr::Const(value) => Ok(CoreExpr::Int(*value)),
         NumExpr::Var(name) => {
             if matches!(

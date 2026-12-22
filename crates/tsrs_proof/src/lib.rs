@@ -3,8 +3,8 @@
 //! The crate is deliberately split into a small trusted kernel and untrusted
 //! front ends:
 //!
-//! * [`kernel`] checks proof terms. It is the only part whose verdict is
-//!   trusted.
+//! * [`kernel`] checks proof terms in the default arithmetic mode.
+//! * Opt-in SMT modes trust an external Z3 decision and do not issue certificates.
 //! * [`contracts`] reads `@requires`/`@ensures`/`@invariant` annotations from
 //!   TypeScript source text.
 //! * [`lower`] lowers a small TypeScript subset into [`ir`].
@@ -25,5 +25,6 @@ mod js_string;
 pub mod kernel;
 pub mod lower;
 mod names;
+mod smt;
 pub mod vc;
 pub mod verify;

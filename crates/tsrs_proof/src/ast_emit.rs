@@ -28,11 +28,16 @@ struct JsNames {
     nums: BTreeMap<String, String>,
     bools: BTreeMap<String, String>,
     div_helper: String,
+    ieee: bool,
 }
 
 impl JsNames {
     fn for_code(function: &Function, div_helper: &str) -> JsNames {
-        let mut names = JsNames { div_helper: div_helper.to_owned(), ..Default::default() };
+        let mut names = JsNames {
+            ieee: function.arithmetic == crate::ir::Arithmetic::Ieee754,
+            div_helper: div_helper.to_owned(),
+            ..Default::default()
+        };
         for param in &function.params {
             names.nums.insert(param.name.clone(), param.name.clone());
             names.bools.insert(param.name.clone(), param.name.clone());
@@ -46,7 +51,11 @@ impl JsNames {
         program_names: &BTreeSet<String>,
     ) -> JsNames {
         let mut allocator = NameAllocator::new(program_names.clone());
-        let mut names = JsNames { div_helper: div_helper.to_owned(), ..Default::default() };
+        let mut names = JsNames {
+            ieee: function.arithmetic == crate::ir::Arithmetic::Ieee754,
+            div_helper: div_helper.to_owned(),
+            ..Default::default()
+        };
         for param in &function.params {
             names.nums.insert(param.name.clone(), param.name.clone());
             names.bools.insert(param.name.clone(), param.name.clone());
@@ -210,7 +219,11 @@ fn collect_num_bindings(expression: &NumExpr, bindings: &mut BTreeSet<String>) {
             collect_num_bindings(else_value, bindings);
         }
         NumExpr::DynamicIndex { index, .. } => collect_num_bindings(index, bindings),
-        NumExpr::Const(_) | NumExpr::Var(_) | NumExpr::Index { .. } | NumExpr::Length { .. } => {}
+        NumExpr::Decimal(_)
+        | NumExpr::Const(_)
+        | NumExpr::Var(_)
+        | NumExpr::Index { .. }
+        | NumExpr::Length { .. } => {}
     }
 }
 
@@ -501,6 +514,7 @@ impl AstEmitter {
             NumExpr::Await(value) => {
                 Ok(self.paren(self.factory.new_await_expression(self.num_expr(value, names)?)))
             }
+            NumExpr::Decimal(text) => Ok(self.number(text)),
             NumExpr::Const(value) => {
                 if let Some(magnitude) = value.to_string().strip_prefix('-') {
                     Ok(self.paren(self.neg(self.number(magnitude))))
@@ -527,6 +541,9 @@ impl AstEmitter {
             NumExpr::Div { left, right, .. } => {
                 let left = self.num_expr(left, names)?;
                 let right = self.num_expr(right, names)?;
+                if names.ieee {
+                    return Ok(self.paren(self.binary(left, Kind::SlashToken, right)));
+                }
                 Ok(self.call(self.callee(&names.div_helper), vec![left, right]))
             }
             NumExpr::Neg(value) => Ok(self.paren(self.neg(self.num_expr(value, names)?))),
@@ -1447,6 +1464,9 @@ fn validate_calls(program: &Program) -> Result<(), String> {
                     | "Math.acos"
                     | "Math.atan2"
                     | "Math.hypot"
+                    | "Number.isNaN"
+                    | "Number.isFinite"
+                    | "Object.is"
             ) && !is_supported_string_method(&name)
                 && !program.functions.iter().any(|candidate| candidate.name == name)
             {

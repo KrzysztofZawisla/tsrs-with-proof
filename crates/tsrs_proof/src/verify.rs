@@ -63,6 +63,11 @@ pub fn trusted_base_report(program: &Program, report: &ProgramReport) -> Trusted
         let mut assumptions = Vec::new();
         if function.trusted {
             assumptions.push("trusted contract is assumed as an axiom".to_owned());
+        } else if function.arithmetic != crate::ir::Arithmetic::Kernel {
+            assumptions.push(
+                "External Z3 verdict. No kernel certificate or core translation validation."
+                    .to_owned(),
+            );
         } else if core_validated {
             assumptions.push("core-to-bytecode translation validated".to_owned());
         } else {

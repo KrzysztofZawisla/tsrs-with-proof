@@ -547,7 +547,7 @@ fn verify_program_inner(
     let mut core_reports = Vec::new();
     if mode != Mode::Off {
         for (index, function) in program.functions.iter().enumerate() {
-            if function.trusted {
+            if function.trusted || function.arithmetic != crate::ir::Arithmetic::Kernel {
                 continue;
             }
             match verify_function_core(function) {
@@ -638,6 +638,9 @@ fn verify_function_inner(
             warnings: Vec::new(),
             errors: Vec::new(),
         };
+    }
+    if function.arithmetic != crate::ir::Arithmetic::Kernel {
+        return crate::smt::verify(function);
     }
     let declared = is_declared(function);
     if !declared {
@@ -1150,6 +1153,9 @@ fn regenerate_obligations(
     program: &Program,
     mode: Mode,
 ) -> Result<Vec<ObligationTemplate>, String> {
+    if function.arithmetic != crate::ir::Arithmetic::Kernel {
+        return Err("external solver verdicts have no kernel certificate".to_owned());
+    }
     let mut templates = Vec::new();
     let report =
         verify_function_inner(function, program, mode, None, Some(&mut templates), false, None);
@@ -1168,6 +1174,12 @@ fn issue_certificate(
     program: &Program,
     mode: Mode,
 ) -> Result<FunctionCertificate, String> {
+    if function.arithmetic != crate::ir::Arithmetic::Kernel {
+        return Err(format!(
+            "external SMT verdict for {} has no kernel certificate",
+            function.name
+        ));
+    }
     let mut certificate = None;
     let report =
         verify_function_inner(function, program, mode, Some(&mut certificate), None, true, None);
@@ -1216,6 +1228,12 @@ pub fn certificate_for_function(
     program: &Program,
     mode: Mode,
 ) -> Result<FunctionCertificate, String> {
+    if function.arithmetic != crate::ir::Arithmetic::Kernel {
+        return Err(format!(
+            "external SMT verdict for {} has no kernel certificate",
+            function.name
+        ));
+    }
     let report = verify_program(program, mode);
     let target = report
         .functions
@@ -1688,7 +1706,7 @@ fn collect_contract_num_vars(
 ) -> Result<(), String> {
     match expression {
         NumExpr::Await(value) | NumExpr::Neg(value) => collect_contract_num_vars(value, out),
-        NumExpr::Const(_) => Ok(()),
+        NumExpr::Decimal(_) | NumExpr::Const(_) => Ok(()),
         NumExpr::Var(name) => {
             out.push((name.clone(), Type::Number));
             Ok(())
@@ -1761,9 +1779,11 @@ fn num_expr_has_user_call(expression: &NumExpr, program: &Program) -> bool {
     match expression {
         NumExpr::Await(value) | NumExpr::Neg(value) => num_expr_has_user_call(value, program),
         NumExpr::DynamicIndex { index, .. } => num_expr_has_user_call(index, program),
-        NumExpr::Const(_) | NumExpr::Var(_) | NumExpr::Index { .. } | NumExpr::Length { .. } => {
-            false
-        }
+        NumExpr::Decimal(_)
+        | NumExpr::Const(_)
+        | NumExpr::Var(_)
+        | NumExpr::Index { .. }
+        | NumExpr::Length { .. } => false,
         NumExpr::Add(left, right)
         | NumExpr::Sub(left, right)
         | NumExpr::Mul(left, right)
@@ -3675,6 +3695,7 @@ fn eval_num_inner(
             cond.push(Formula::or(formula, Formula::eq(value_lin, else_lin)));
             Ok(value)
         }
+        NumExpr::Decimal(_) => Err("decimal constants require @ieee754 or @nonlinear".to_owned()),
         NumExpr::Const(value) => Ok(NumExpr::Const(*value)),
         NumExpr::Var(name) => {
             state.nums.get(name).cloned().ok_or_else(|| format!("unbound numeric variable {name}"))
@@ -4755,6 +4776,9 @@ fn eval_call(
         .find(|function| function.name == name)
         .cloned()
         .ok_or_else(|| format!("call to unknown function {name}"))?;
+    if callee.arithmetic != crate::ir::Arithmetic::Kernel {
+        return Err("cannot import SMT contracts into kernel arithmetic".to_owned());
+    }
     if ctx.try_depth > 0 && !callee.no_throw && callee.signals.is_empty() {
         return Err(format!(
             "call to {name} inside a try statement may throw and is not supported; inline the call or move it outside try"
@@ -5398,7 +5422,11 @@ fn collect_calls_expr(expression: &Expr, calls: &mut BTreeSet<String>) {
 fn collect_calls_num(expression: &NumExpr, calls: &mut BTreeSet<String>) {
     match expression {
         NumExpr::DynamicIndex { index, .. } => collect_calls_num(index, calls),
-        NumExpr::Const(_) | NumExpr::Var(_) | NumExpr::Index { .. } | NumExpr::Length { .. } => {}
+        NumExpr::Decimal(_)
+        | NumExpr::Const(_)
+        | NumExpr::Var(_)
+        | NumExpr::Index { .. }
+        | NumExpr::Length { .. } => {}
         NumExpr::StringLength(expression) => collect_calls_string_expr(expression, calls),
         NumExpr::StringMethod { object, args, .. } => {
             collect_calls_string_expr(object, calls);

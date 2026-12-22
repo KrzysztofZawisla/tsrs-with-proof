@@ -20,19 +20,80 @@ from the repository root.
 
 | Area | Supported behavior | Boundary |
 | --- | --- | --- |
-| Local objects | A fresh record or class instance owns scalar fields. A direct alias shares the fields. Reads, writes with `=` and identity tests on local names observe that sharing. | The lowering uses fresh field bindings. A record that is aliased cannot also be rebound. No escaping references, nested heap, prototypes or general dynamic aliasing. |
+| Local objects (default) | A fresh record or class instance owns scalar fields. A direct alias shares the fields. Reads, writes with `=` and identity tests on local names observe that sharing. | The lowering uses fresh field bindings. A record that is aliased cannot also be rebound. No escaping references, nested heap, prototypes or general dynamic aliasing. |
 | Classes and interfaces | Private classes with literal field initializers or an empty constructor with required scalar parameter properties. Local records can use a same-file interface with a matching scalar shape, including explicit scalar type arguments. | No methods, subclassing, getters, merged interface model or polymorphic dispatch. Class instances are flattened in the emitted code. |
 | Types | Scalar-constrained function type parameters, same-kind literal unions including named aliases, and private numeric or string enum types and member reads. | Types are erased to their scalar representation. The proof does not infer a disjunction from union types. No mixed representations or general generic instantiation. |
 | Labels | Loop and switch labels, including jumps across nested `while`, `do` and classic `for` loops. | No labeled blocks or jumps across an intervening `switch`, `for-in` or `for-of` target. |
-| Iteration and promises | Direct iteration of private parameterless generators containing only scalar literal yields. Async generators require `for await`. Directly awaited `Promise.resolve`, rejection in statement or return position, and destructuring awaited `Promise.all` of scalar literals or resolved literals. | Lowering expands finite sequences and models outcomes. No general suspension, iterator protocol, scheduler, thenables, cancellation or concurrent effects. |
+| Iteration and promises | Finite generators, local iterator handles, direct async steps, scalar Promise outcomes and selected combinators. See [protocol objects](#local-heap-and-protocol-objects). | No general suspension, scheduler, thenables or concurrent effects. |
 | Exceptions | Numeric `@signals` clauses, exceptional call paths, scalar throws and flat object literal throws with scalar fields. A catch can read a field such as `e.code`. | No arbitrary object graph, class-based exception matching or object-valued `@signals`. |
 | Strings | Equality and inequality on variables and unescaped quoted literals, plus UTF-16 `.length` in contracts. | Unknown string equalities become propositional atoms. No general string solver or automatic inference of length from equality. |
-| Products | Checked polynomial expansion cancels matching terms and proves nonnegativity of sums of even monomials. | Degree at most 16, at most 256 terms, and a 4096-step expansion budget. Remaining nonlinear comparisons fail verification. |
-| Floating point | Closed numeric expressions in `Object.is`, `Number.isNaN`, `Number.isFinite`, `Number.isInteger` and selected `Number(...)` conversions. | Only safe integer conversion results other than negative zero enter the integer IR. Symbolic arithmetic still uses mathematical numbers. |
+| Products (kernel) | Checked polynomial expansion cancels matching terms and proves nonnegativity of sums of even monomials. | Degree at most 16, at most 256 terms, and a 4096-step expansion budget. Remaining nonlinear comparisons fail verification. |
+| Floating point (kernel) | Closed numeric expressions in `Object.is`, `Number.isNaN`, `Number.isFinite`, `Number.isInteger` and selected `Number(...)` conversions. | Only safe integer conversion results other than negative zero enter the integer IR. Symbolic arithmetic still uses mathematical numbers. |
 
 These reductions are trusted steps before kernel checking. A certificate checks the resulting
 obligations. It does not certify the reductions themselves or the equivalence of the emitted
 JavaScript with all observable behavior of the input.
+
+### Local heap and protocol objects
+
+Add `// @heap` above a function to enable the [heap examples](../crates/tsrs_proof/tests/fixtures/heap.ts).
+Each allocation site gets a distinct address. Local references can be reassigned, selected by
+a branch, compared for identity, stored in fields and linked into cycles. Field reads and
+writes use checked array indices. Dereferencing `null` fails the bounds obligation even with
+a TypeScript non-null assertion. Each function supports up to 256 allocation sites and 128
+distinct field names across different object layouts. Each field name has a consistent
+numeric, boolean or nullable reference type. Missing fields fail a bounds check. Allocation in
+loops, escaping references, prototypes and interprocedural heap effects are outside this model.
+
+The [protocol examples](../crates/tsrs_proof/tests/fixtures/protocol.ts) use local handles.
+Aliases of a finite numeric generator share a cursor, including handles from
+`[Symbol.iterator]()` and `[Symbol.asyncIterator]()`. Standalone yields discard numeric
+resume inputs. Each `next()` snapshots the step,
+including a terminal numeric return when present. Reading an exhausted step as a number
+fails verification. Generators also support `return()`, `return(number)` and `throw(number)`. Await
+each async step directly. Numeric array literals support `[Symbol.iterator]()` and `next()`.
+There is no general resumption model, custom iterator implementation or generator cleanup.
+
+Promises capture scalar outcomes at creation. The subset includes `resolve`, `reject`,
+expression-bodied executors with one immediate settlement, closed numeric `then` and
+`catch` callbacks, and empty or literal-returning `finally` callbacks. Use array literals
+of immediate values for `race`, `any`, or destructured `all` and `allSettled`.
+The verifier rejects pending races, all-rejected `any` and rejected `all` inputs. These
+reductions preserve the modeled outcomes only. Microtask timing, thenables, unhandled
+rejection events and concurrent side effects are outside the model.
+
+### Optional Z3 arithmetic
+
+Select one arithmetic mode per synchronous function with an `@ensures` contract.
+The [solver examples](../crates/tsrs_proof/tests/fixtures/solver.ts) show both modes.
+
+- `@ieee754` uses binary64 arguments and round-to-nearest, ties-to-even for addition,
+  subtraction, multiplication and division. Comparisons account for unordered NaNs.
+  The body can use `Number.isNaN`, `Number.isFinite` and numeric `Object.is`.
+  Division in the generated JavaScript uses native JavaScript semantics.
+- `@nonlinear` submits quantifier-free polynomial conditions over mathematical reals
+  to Z3 (QF_NRA). Decimal literals are exact in this model. JavaScript still rounds
+  at runtime, so the real-number result does not guarantee a binary64 contract.
+
+Both modes support numeric and boolean bindings, assignments, branches, assertions
+and scalar returns on every path. Loops, general calls and exception contracts are
+unsupported. Queries are bounded by 8192 symbols and 256 live paths. Only an
+`unsat` result for the counterexample query verifies the function. Missing configuration,
+a timeout or `unknown` fails verification. **The solver and translation are trusted.**
+These functions have no kernel certificate or core translation validation, and kernel
+proofs cannot use their contracts as lemmas.
+
+Set `TSRS_PROOF_Z3` to an absolute path to a trusted Z3 executable or to the installed
+`z3-solver` module directory. The latter requires Node.js. For example, from PowerShell
+at the repository root, with the development CLI already built, run
+
+```powershell
+npm install --prefix target/proof-tools --ignore-scripts --no-save z3-solver@4.15.4
+$env:TSRS_PROOF_Z3 = (Resolve-Path target/proof-tools/node_modules/z3-solver).Path
+target/debug/tsrs --proof --proof-mode strict crates/tsrs_proof/tests/fixtures/solver.ts
+```
+
+The default kernel mode has no external solver dependency.
 
 ### Exceptional exits
 
@@ -588,7 +649,7 @@ index, extra arguments to `startsWith`/`endsWith`/`includes`/
   index, general heap identity, record parameters and returns, heterogeneous unions,
   dynamic dispatch, tuple mutation and nested destructuring. The [extended subset](#extended-subset)
   lists the precise limits on exceptions, iteration, promises, coercion and nonlinear reasoning.
-  The verifier does not model symbolic IEEE-754 rounding or general JavaScript execution.
+  Symbolic binary64 rounding requires [optional Z3 arithmetic](#optional-z3-arithmetic). General JavaScript execution is outside the subset.
 
 ## How a proof is checked
 

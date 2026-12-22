@@ -52,6 +52,7 @@ pub struct StaticOperand<T> {
 pub enum NumExpr {
     Await(Box<NumExpr>),
     Const(i128),
+    Decimal(String),
     Var(String),
     Add(Box<NumExpr>, Box<NumExpr>),
     Sub(Box<NumExpr>, Box<NumExpr>),
@@ -101,6 +102,7 @@ impl NumExpr {
     pub fn subst(&self, values: &BTreeMap<String, NumExpr>) -> NumExpr {
         match self {
             NumExpr::Await(value) => NumExpr::Await(Box::new(value.subst(values))),
+            NumExpr::Decimal(_) => self.clone(),
             NumExpr::Const(value) => NumExpr::Const(*value),
             NumExpr::Var(name) => values.get(name).cloned().unwrap_or_else(|| self.clone()),
             NumExpr::Add(left, right) => NumExpr::add(left.subst(values), right.subst(values)),
@@ -171,6 +173,9 @@ impl NumExpr {
     pub fn to_lin(&self) -> Result<Lin, String> {
         match self {
             NumExpr::Await(value) => value.to_lin(),
+            NumExpr::Decimal(_) => {
+                Err("decimal constants require @ieee754 or @nonlinear".to_owned())
+            }
             NumExpr::Const(value) => Ok(Lin::constant(Rat::from_i128(*value))),
             NumExpr::Var(name) => Ok(Lin::var(name)),
             NumExpr::Add(left, right) => {
@@ -768,9 +773,21 @@ pub struct Param {
     pub default: Option<ScalarLiteral>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Arithmetic {
+    #[default]
+    Kernel,
+    Nonlinear,
+    Ieee754,
+}
+
 /// A function in the verified subset.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Function {
+    #[serde(default)]
+    pub arithmetic: Arithmetic,
+    #[serde(default)]
+    pub heap: bool,
     pub name: String,
     pub exported: bool,
     pub default: bool,
