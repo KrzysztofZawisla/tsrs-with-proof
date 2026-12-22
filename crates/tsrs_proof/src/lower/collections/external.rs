@@ -176,22 +176,8 @@ impl Builder {
         }
         let op =
             super::string_literal_value(*operation).ok_or("expected literal external operation")?;
-        if !matches!(
-            op.as_str(),
-            "get"
-                | "set"
-                | "has"
-                | "deleteProperty"
-                | "getPrototypeOf"
-                | "setPrototypeOf"
-                | "isExtensible"
-                | "preventExtensions"
-                | "ownKeys"
-                | "defineProperty"
-                | "getOwnPropertyDescriptor"
-                | "apply"
-                | "construct"
-        ) || (source.0 == Ty::ForeignAccessor && !matches!(op.as_str(), "get" | "set"))
+        if !super::proxy::TRAPS.contains(&op.as_str())
+            || (source.0 == Ty::ForeignAccessor && !matches!(op.as_str(), "get" | "set"))
         {
             return Err("unsupported external operation".into());
         }

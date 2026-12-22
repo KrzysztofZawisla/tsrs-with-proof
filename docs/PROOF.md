@@ -444,9 +444,7 @@ the pattern in both directions. Outer variables keep their original
 locations. Direct assignments to `this.get` and `this["get"]` are
 recognized, even for temporary replacements during recursion.
 
-The static set of function bodies and tracked handler slots must still
-be finite. Proofs do not enumerate arbitrary chains of saved functions,
-execute dynamically generated source or infer unknown captured values.
+Induction tracks a finite set of construction sites and descriptor layouts.
 Changing accessor layouts during induction and merging incompatible
 layouts at a call join remain unsupported.
 
@@ -480,6 +478,105 @@ revoke its own proxy and finish normally. Subsequent dispatch observes
 the revocation. This is a synchronous model. Unsupported JavaScript
 expressions and untracked prototype walks remain outside the
 proof, even inside a catch block.
+
+#### Generated functions, handler fields and closure chains
+
+[Executable examples](../crates/tsrs_proof/tests/fixtures/generated-chains.ts)
+exercise `Function` and `new Function`. The checker parses the generated
+body without executing source text. Every construction allocates a new
+function identity, even when code is reused during induction. Generated
+functions have no lexical access to the constructor's caller.
+
+```ts
+// @collections
+// @requires isIdentifierKey(field)
+// @ensures sameValue(result, t[field])
+export function read(t: { [key: string]: unknown }, field: string): unknown {
+  const fn = new Function("t", "return t." + field);
+  return fn(t);
+}
+```
+
+The `return t.` and `throw t.` templates accept an arbitrary symbolic
+ASCII identifier from the supported data keys, with an optional trailing
+semicolon. `isIdentifierKey` checks the entire interpolated fragment.
+For literal concatenation and other fixed fragments, use a premise such
+as `@requires functionSource(fragment, "x")`. The proof checks equality
+to the witness at construction. Supported statements include return,
+throw, strict equality tests and direct parameter field operations.
+Generated writes require an explicit `'use strict';` or `"use strict";`
+prefix. Parameters must be simple names. The expression subset includes
+parentheses, numeric addition, subtraction and multiplication, comparisons
+and boolean negation. An empty `Function()` returns a fresh callable whose
+result is `undefined`.
+
+[Dynamic call examples](../crates/tsrs_proof/tests/fixtures/dynamic-calls.ts)
+also exercise direct, unshadowed `eval` in strict code. A known script can
+read visible bindings, assign modeled mutable cells and fields, evaluate
+expressions and throw. The last expression supplies the completion value.
+Aliases and closures see the writes even when a later statement throws.
+For example, `@requires functionSource(source, "cell = other; t.x = cell; cell")`
+lets the checker prove that `eval(source)` returns the very object stored in
+both locations. A proven non-string argument passes through unchanged.
+
+For arbitrary string inputs use `@requires opaqueCode(source)`. This is a
+**trusted assumption** of synchronous return or throw, standard builtins
+and preservation of modeled object kinds and representations. The checker
+does not inspect the program or establish these assumptions. It allows a
+construction exception for `Function` and models calls and direct eval with
+unknown results, exceptions and changes to the heap and lexical cells.
+Opaque direct eval requires a nonrecursive entry frame. This abstraction
+cannot prove the behavior of arbitrary code. Indirect eval, declarations,
+embedded calls and general syntax errors are outside the precise fragment.
+
+The 13 Proxy operations have fixed names. An ordinary handler may also
+have arbitrarily many data fields. The heap indexes these by object
+identity and property key. Use `handlerField(h, k)` and
+`hasHandlerField(h, k)` for own auxiliary fields outside quantifiers.
+A symbolic write must preserve known trap and accessor slots. A symbolic
+callable field can be read, saved and invoked when the proof establishes
+the loaded function identity. An earlier write is only a candidate for
+this proof. Open ordinary input handlers use `isPrototypeNode` or
+`isMutablePrototypeNode` and must establish an absent or nullish trap
+for forwarding. Unknown executable handlers still use the external
+effects model.
+
+For a structural chain, save the previous method in a local `const` and
+assign a wrapper at a `freshTrap` site. A pure forwarding call such as
+`this.get = (t, k, r) => previous!(t, k, r)` invokes the seed as a standalone
+call. For effectful chains, give the seed a contract. A wrapper with the
+same parameter names can inherit it. To specify a different contract,
+place annotations between the assignment and the arrow parameters.
+
+```ts
+const previous = this.get;
+this.get =
+  // @requires isString(label)
+  // @ensures result === obj
+  (obj, label, receiver) => {
+    const value = previous!(obj, "inside", obj);
+    return obj;
+  };
+```
+
+The checker proves the seed and repeated step on arbitrary stores. It
+evaluates transformed arguments in order, checks each possible callee's
+preconditions and uses its own `@ensures` and `@signals` for the two exits.
+The structural proof has no fixed chain length.
+
+For a cycle, capture a mutable `let` link and reassign it to
+`this.<slot>` after installing the wrapper. Establish the final identity
+in the installer, for example with
+`@ensures trapCapture(this, "get", "previous") === this.get`.
+The checker follows the links through a finite set of known methods back
+to the starting method. Every edge must preserve the captured identity
+and strictly decrease a nonnegative integer `@decreases` measure relative
+to the caller's entry. See `cyclic` and `mutual` in the dynamic call examples.
+
+These proofs require a single predecessor per wrapper, compatible arity
+and argument domains, and stable descriptor layouts. Structural induction
+uses one repeated wrapper body. Nested independent inductions, arbitrary
+rewiring during traversal and native stack exhaustion are outside the model.
 
 ### Typed local data and finite specialization
 

@@ -1061,3 +1061,113 @@ fn escaping_frames_and_checked_effects() {
         );
     }
 }
+
+#[test]
+fn generated_methods_open_fields_and_structural_chains() {
+    let src = include_str!("../fixtures/generated-chains.ts");
+    let js = tsrs_proof::compiler::emit_js("generated-chains.ts", src).unwrap();
+    run_effects_js(
+        &js,
+        r"
+        const token={}, key=Symbol(), h=Object.create(null);
+        for(let i=0;i<1000;i++)h[Symbol()]=i;
+        const bag=n=>({items:Array(n),x: NaN,y: token});
+        const t=bag(0);
+        if(!generated(t,'x')||computed(t,'y')!==token||!Object.is(computed(t,'x'),NaN))throw Error('Function');
+        if(generatedWrite(t,token)!==token || t.x!==token)throw Error('strict write');
+        if(!fieldTable(t,key,token)||!openTable(t,h,key)||h[key]!==t)throw Error('fields');
+        for(const n of [0,1,7,200]){
+            if(!tailChain(bag(n))||!chained(bag(n))||!unwindChain(bag(n)))throw Error('chain');
+            if(!growing(bag(n))||regenerated(bag(n),'y')!==token)throw Error('induction');
+        }
+    ",
+    );
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    verified(src, 10);
+    let case = |name: &str| src.split("// @collections").find(|s| s.contains(name)).unwrap();
+    let prefix = format!("{}// @collections", src.split("// @collections").next().unwrap());
+    let chain = case("function chained(");
+    let computed = case("function computed(");
+    for bad in [
+        chain.replace("t.x = v;", "t.y = v;"),
+        chain.replace("return v;", "return false;"),
+        chain.replace("t.x = t; return t;", "t.x = t; return false;"),
+        case("function unwindChain(").replace("throw e;", "throw false;"),
+        case("function regenerated(").replace("before !== after", "before === after"),
+        computed.replace("// @requires isIdentifierKey(field)", ""),
+        case("function fieldTable(").replace("saved !== next", "saved === next"),
+        case("function fieldTable(").replace(
+            "const direct = alias[other]();",
+            "delete alias[other]; const direct = alias[other]();",
+        ),
+    ] {
+        rejected(&format!("{prefix}{bad}"), "counterexample");
+    }
+    verified(&format!("{prefix}{}", chain.replace("previous!(t, k, r)", "previous!(t, k, t)")), 1);
+    rejected(
+        &format!("{prefix}{}", case("function generatedWrite(").replace("'use strict'; ", "")),
+        "unsupported generated function body",
+    );
+    let generated = case("function generated(");
+    rejected(
+        &format!("{prefix}{}", generated.replace("return t.x;", "return field;")),
+        "unsupported generated function body",
+    );
+}
+
+#[test]
+fn dynamic_calls_and_cycle_obligations() {
+    let src = include_str!("../fixtures/dynamic-calls.ts");
+    let js = tsrs_proof::compiler::emit_js("dynamic-calls.ts", src).unwrap();
+    run_effects_js(
+        &js,
+        r"
+    const token = {};
+    const bag = n => ({items: Array(n), x: null});
+    for (const n of [0, 1, 2, 7, 100]) {
+      if (!transformed(bag(n))) throw Error('transformed');
+      if (!cyclic(bag(n))) throw Error('cyclic');
+      if (!mutual(bag(n))) throw Error('mutual');
+    }
+    const t = bag(0);
+    const value = lexical(t, token, 'cell = other; t.x = cell; cell');
+    if (value !== token || t.x !== token) throw Error('lexical');
+    if (!evalThrow(t) || nonString(t) !== t) throw Error('eval');
+    if (!unknownEval('throw 42') || !unknownEval('let v=1; v+1;')) throw Error('unknownEval');
+    if (!unknownFunction('t.x=t;throw t', t) || t.x !== t) throw Error('unknownFunction');
+    if (!unknownFunction('return )', t)) throw Error('syntax');
+    if (arithmetic(3) !== 7) throw Error('arithmetic');
+ ",
+    );
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    verified(src, 9);
+    let case = |name: &str| src.split("// @collections").find(|s| s.contains(name)).unwrap();
+    let p = "interface Bag { items: unknown[]; x: unknown }\n// @collections";
+    let cyclic = case("function cyclic(");
+    let mutual = case("function mutual(");
+    let chain = case("function transformed(");
+    for bad in [
+        cyclic.replace("t.items.pop();", ""),
+        cyclic
+            .replace("      previous = this.get;", "")
+            .replace("let previous = this.get;", "let previous = this.get; previous = this.get;"),
+        mutual.replace("obj.items.pop();", ""),
+        mutual.replace("return !answer;", "return answer;"),
+        chain.replace("previous!(obj, \"inside\", obj)", "previous!(obj, Symbol(), obj)"),
+        chain.replace("v === \"inside\" || v === obj", "v === obj"),
+        case("function lexical(").replace("return proxy.x;", "return t;"),
+        case("function unknownFunction(")
+            .replace("@ensures result", "@ensures sameValue(t.x, old(t.x))"),
+        case("function unknownEval(").replacen("return true;", "return false;", 1),
+    ] {
+        rejected(&format!("{p}{bad}"), "counterexample");
+    }
+    rejected(
+        &format!("{p}{}", cyclic.replace("// @decreases t.items.length", "")),
+        "cyclic predecessor requires @decreases",
+    );
+}

@@ -5,6 +5,22 @@ use super::{Builder, Kind, Node, P, Result, State, Term, Ty, check_binding, fiel
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+pub(super) const TRAPS: [&str; 13] = [
+    "get",
+    "set",
+    "has",
+    "deleteProperty",
+    "getPrototypeOf",
+    "setPrototypeOf",
+    "isExtensible",
+    "preventExtensions",
+    "ownKeys",
+    "defineProperty",
+    "getOwnPropertyDescriptor",
+    "apply",
+    "construct",
+];
+
 #[derive(Clone)]
 pub(super) struct Proxy {
     file: P<super::SourceFile>,
@@ -175,7 +191,12 @@ impl Builder {
                 || handler.as_object_literal_expression().properties().nodes().iter().any(|p| {
                     p.kind() == Kind::ShorthandPropertyAssignment
                         || (p.kind() == Kind::PropertyAssignment
-                            && p.as_property_assignment().initializer().kind() == Kind::Identifier)
+                            && (p.as_property_assignment().initializer().kind()
+                                == Kind::Identifier
+                                || super::generated::constructor(
+                                    p.as_property_assignment().initializer(),
+                                )
+                                .is_some()))
                 })
             {
                 Some(self.dynamic_literal(st, *handler)?)
@@ -184,7 +205,7 @@ impl Builder {
             }
         } else {
             let h = self.expr(st, *handler)?;
-            if !matches!(h.0, Ty::Dynamic | Ty::Opaque) {
+            if !matches!(h.0, Ty::Dynamic | Ty::Opaque | Ty::External) {
                 return Err("expected an inline handler or local ProxyHandler".into());
             }
             Some(h)
@@ -217,22 +238,7 @@ impl Builder {
                 let name = ident(member.name().ok_or("missing trap name")?)?;
                 let callable = matches!(name.as_str(), "apply" | "construct");
                 if callable != (target.0 == Ty::Callable)
-                    || !matches!(
-                        name.as_str(),
-                        "get"
-                            | "set"
-                            | "has"
-                            | "deleteProperty"
-                            | "getPrototypeOf"
-                            | "setPrototypeOf"
-                            | "isExtensible"
-                            | "preventExtensions"
-                            | "ownKeys"
-                            | "defineProperty"
-                            | "getOwnPropertyDescriptor"
-                            | "apply"
-                            | "construct"
-                    )
+                    || !TRAPS.contains(&name.as_str())
                     || !matches!(trap.kind(), Kind::ArrowFunction | Kind::MethodDeclaration)
                     || trap.modifiers().is_some()
                     || traps.insert(name, trap).is_some()
@@ -656,7 +662,10 @@ impl Builder {
         } else {
             None
         };
-        if method.is_some_and(|id| self.methods[id].value.0 == Ty::ForeignAccessor) {
+        if method.is_some_and(|id| {
+            self.methods[id].value.0 == Ty::ForeignAccessor
+                || self.opaque_functions.contains(&self.methods[id].node)
+        }) {
             return self.opaque_effect(st, None, op);
         }
         let Some(trap) =
@@ -683,7 +692,13 @@ impl Builder {
         args.insert(0, proxy.target.clone());
         let file = method.map_or(proxy.file, |id| self.methods[id].file);
         let outer_file = std::mem::replace(&mut self.file, file);
-        let result = self.execute_trap(st, r, trap, &args, method)?;
+        let result = if let Some(id) = method
+            && self.chains.contains_key(&id)
+        {
+            self.execute_chain(st, id, &args)?
+        } else {
+            self.execute_trap(st, r, trap, &args, method)?
+        };
         self.file = outer_file;
         let value = result.js()?;
         // Invariants inspect the target *after* the handler has run.

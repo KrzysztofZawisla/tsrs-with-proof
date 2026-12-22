@@ -1,7 +1,9 @@
 //! SMT model for open inputs. All references address the same heap.
 //! Generated variables are independent of source identifiers.
+mod chain;
 mod completion;
 mod external;
+mod generated;
 mod objects;
 mod proxy;
 use super::{
@@ -61,6 +63,7 @@ const PRELUDE: &str = r"
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ty {
+    Predecessor,
     Binding,
     Proxy,
     Handle,
@@ -89,7 +92,7 @@ struct Term(Ty, String);
 impl Term {
     fn js(&self) -> Result<String> {
         Ok(match self.0 {
-            Ty::Binding => return Err("unresolved lexical location".into()),
+            Ty::Binding | Ty::Predecessor => return Err("unresolved lexical location".into()),
             Ty::Bool => format!("(bit {})", self.1),
             Ty::Integer => {
                 return Err("mathematical index used as JS value; use asNumber(i)".into());
@@ -192,6 +195,17 @@ struct Iteration {
 }
 pub(super) type Sources = BTreeMap<String, (P<SourceFile>, P<Node>)>;
 struct Builder {
+    // Candidates are hints only. Calling through a symbolic field always
+    // requires an SMT proof of the loaded function's identity.
+    field_candidates: BTreeMap<(String, String), usize>,
+    loaded_candidates: BTreeMap<String, usize>,
+    opaque_code: std::collections::BTreeSet<String>,
+    opaque_functions: Vec<P<Node>>,
+    eval_cells: std::collections::BTreeSet<String>,
+    compiled: Vec<generated::Body>,
+    sources: BTreeMap<String, String>,
+    chains: BTreeMap<usize, chain::Chain>,
+    induction: Option<chain::Hypothesis>,
     imports: Sources,
     root_file: P<SourceFile>,
     effects: BTreeMap<(String, String), external::Effect>,
@@ -252,6 +266,8 @@ fn check_binding(name: &str) -> Result<()> {
         "exception"
             | "TypeError"
             | "Symbol"
+            | "eval"
+            | "Function"
             | "Proxy"
             | "Reflect"
             | "undefined"
@@ -716,6 +732,23 @@ impl Builder {
                 }
                 ("externalReadsOnly" | "externalWrites" | "externalStores", args) => {
                     return self.verify_frame(st, &name, args);
+                }
+                ("isIdentifierKey", [arg]) => {
+                    let key = self.expr(st, *arg)?.js()?;
+                    return Ok(Term(Ty::Bool, Self::identifier_key(&key)));
+                }
+                ("functionSource", [arg, body]) => {
+                    let value = self.expr(st, *arg)?.js()?;
+                    let source =
+                        string_literal_value(*body).ok_or("expected a literal source witness")?;
+                    let literal = proxy::text_key(&source);
+                    self.sources.insert(value.clone(), source);
+                    return Ok(Term(Ty::Bool, format!("(= {value} {literal})")));
+                }
+                ("handlerField" | "hasHandlerField", [h, k]) => {
+                    let obj = self.expr(st, *h)?;
+                    let key = self.property_key(st, *k)?;
+                    return self.handler_field(st, &obj, &key.1, name == "hasHandlerField");
                 }
                 ("trapCapture", [h, key, name]) => {
                     let handler = self.expr(st, *h)?;
@@ -1769,6 +1802,14 @@ impl Builder {
         Ok(value)
     }
     fn effect(&mut self, st: &mut State, n: P<Node>) -> Result<Term> {
+        if n.kind() == Kind::CallExpression
+            && ident(n.as_call_expression().expression()).as_deref() == Ok("eval")
+        {
+            return self.direct_eval(st, n);
+        }
+        if let Some(id) = self.generated_method(st, n)? {
+            return Ok(self.methods[id].value.clone());
+        }
         if let Some(result) = self.object_effect(st, n)? {
             return Ok(result);
         }
@@ -1792,8 +1833,11 @@ impl Builder {
             }
         }
         if n.kind() == Kind::CallExpression
-            && n.as_call_expression().expression().kind() == Kind::Identifier
+            && chain::bare(n.as_call_expression().expression()).kind() == Kind::Identifier
         {
+            if let Some(value) = self.call_saved(st, n)? {
+                return Ok(value);
+            }
             return self.inline(st, n);
         }
         if n.kind() == Kind::ObjectLiteralExpression {
@@ -2073,12 +2117,12 @@ impl Builder {
                         self.capture(&name, &value);
                     }
                     let value = if list.flags().intersects(tsrs_ast::NodeFlags::Let)
-                        && self
-                            .scope
-                            .last()
-                            .is_some_and(|&scope| assigned(scope, &name) && captured(scope, &name))
-                    {
+                        && self.scope.last().is_some_and(|&scope| {
+                            (assigned(scope, &name) && captured(scope, &name))
+                                || mentions(scope, "eval")
+                        }) {
                         let id = self.fresh();
+                        self.eval_cells.insert(id.clone());
                         st.lexical.insert(id.clone(), value);
                         Term(Ty::Binding, id)
                     } else {
@@ -2280,6 +2324,15 @@ fn obligations(
     }
     let f = node.as_function_declaration();
     let mut b = Builder {
+        field_candidates: BTreeMap::new(),
+        loaded_candidates: BTreeMap::new(),
+        opaque_code: std::collections::BTreeSet::new(),
+        opaque_functions: Vec::new(),
+        eval_cells: std::collections::BTreeSet::new(),
+        compiled: Vec::new(),
+        sources: BTreeMap::new(),
+        chains: BTreeMap::new(),
+        induction: None,
         imports: imports.clone(),
         root_file: file,
         effects: BTreeMap::new(),
@@ -2331,6 +2384,17 @@ fn obligations(
         match a.kind {
             AnnotationKind::Requires => {
                 let req = formula(&a.text)?;
+                if req.kind() == Kind::CallExpression
+                    && ident(req.as_call_expression().expression()).as_deref() == Ok("opaqueCode")
+                {
+                    let [arg] = req.as_call_expression().arguments().nodes() else {
+                        return Err("opaqueCode expects one source input".into());
+                    };
+                    let value = st.binding(&ident(*arg)?).ok_or("missing source input")?.js()?;
+                    st.path = b.define("Bool", &format!("(and {} ((_ is txt) {value}))", st.path));
+                    b.opaque_code.insert(value);
+                    continue;
+                }
                 if b.effect_clause(&st, req)? {
                     continue;
                 }
@@ -2354,6 +2418,14 @@ fn obligations(
         b.rank = Some(b.measure(&st, &a.text)?);
     }
     b.spec = false;
+    if mentions(f.body().ok_or("missing function body")?, "eval") {
+        for value in st.env.values_mut() {
+            let id = b.fresh();
+            b.eval_cells.insert(id.clone());
+            st.lexical.insert(id.clone(), value.clone());
+            *value = Term(Ty::Binding, id);
+        }
+    }
     for exit in b.block(st, f.body().ok_or("expected function body")?)? {
         b.finish(exit, Term(Ty::Js, "undef".into()))?;
     }

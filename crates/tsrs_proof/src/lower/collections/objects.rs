@@ -16,6 +16,8 @@ pub(super) struct Shape {
 // A site denotes code and invariant captures, never a shared function
 // identity. Each evaluation and each summarized exit allocates anew.
 pub(super) struct Fresh {
+    file: P<super::SourceFile>,
+    chain: Option<(usize, super::chain::Chain)>,
     start: usize,
     locals: BTreeSet<String>,
     handler: Term,
@@ -74,6 +76,14 @@ impl Builder {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         if let Some(site) = self.fresh.last().into_iter().flatten().find(|f| f.node == n) {
+            if let Some((previous, chain)) = &site.chain {
+                if chain.cycle.is_none()
+                    && st.binding(&chain.link) != Some(&self.methods[*previous].value)
+                {
+                    return Err("unexpected predecessor binding".into());
+                }
+                self.chains.insert(self.methods.len(), chain.clone());
+            }
             captures.retain(|name, _| site.captures.contains_key(name));
             if captures != site.captures {
                 return Err("changing trap captures".into());
@@ -244,26 +254,33 @@ impl Builder {
             s.enumerable.insert(key.clone());
             s.access.remove(&key);
             s.methods.remove(&key);
-            let value = if matches!(
+            let id = if matches!(
                 prop.kind(),
                 Kind::MethodDeclaration | Kind::ArrowFunction | Kind::FunctionExpression
             ) {
-                let id = self.method(st, prop)?;
-                st.shapes.get_mut(&obj.1).unwrap().methods.insert(key.clone(), id);
-                self.methods[id].value.clone()
-            } else if let Some(id) = self.source_callback(st, prop)? {
-                st.shapes.get_mut(&obj.1).unwrap().methods.insert(key.clone(), id);
+                Some(self.method(st, prop)?)
+            } else if let Some(id) = self.generated_method(st, prop)? {
+                Some(id)
+            } else {
+                self.source_callback(st, prop)?
+            };
+            let value = if let Some(id) = id {
                 self.methods[id].value.clone()
             } else {
                 self.expr(st, prop)?
             };
+            if value.0 == Ty::Callable
+                && let Some(id) = self.replacement(&value)
+            {
+                st.shapes.get_mut(&obj.1).unwrap().methods.insert(key.clone(), id);
+            }
             self.store_data(st, &obj, &key, &value.js()?);
         }
         Ok(obj)
     }
     // Number direct assignments in source order, excluding nested functions.
     // Two sites for the same key can have different normal/throw contracts.
-    pub(super) fn fresh_sites(&self, st: &State, trap: P<Node>) -> Result<Vec<Fresh>> {
+    pub(super) fn fresh_sites(&mut self, st: &State, trap: P<Node>) -> Result<Vec<Fresh>> {
         // Discover temporary replacements too. Only a function that escapes
         // through a postcondition needs an explicit freshTrap clause.
         fn collect(
@@ -293,10 +310,10 @@ impl Builder {
                 Kind::BinaryExpression => {
                     let b = n.as_binary_expression();
                     if b.operator_token().kind() == Kind::EqualsToken
-                        && matches!(
+                        && (matches!(
                             b.right().kind(),
                             Kind::ArrowFunction | Kind::FunctionExpression
-                        )
+                        ) || super::generated::constructor(b.right()).is_some())
                     {
                         let lhs = b.left();
                         let key = match lhs.kind() {
@@ -319,17 +336,21 @@ impl Builder {
                         };
                         if let Some(key) = key {
                             let node = b.right();
-                            let locals = visible
-                                .iter()
-                                .filter(|name| {
-                                    super::mentions(node, name)
-                                        && !node.parameters().iter().any(|p| {
-                                            ident(p.as_parameter_declaration().name()).as_ref()
-                                                == Ok(name)
-                                        })
-                                })
-                                .cloned()
-                                .collect();
+                            let locals = if super::generated::constructor(node).is_some() {
+                                BTreeSet::new()
+                            } else {
+                                visible
+                                    .iter()
+                                    .filter(|name| {
+                                        super::mentions(node, name)
+                                            && !node.parameters().iter().any(|p| {
+                                                ident(p.as_parameter_declaration().name()).as_ref()
+                                                    == Ok(name)
+                                            })
+                                    })
+                                    .cloned()
+                                    .collect()
+                            };
                             sites.push((key, node, locals));
                         }
                     }
@@ -355,17 +376,29 @@ impl Builder {
         }
         let handler = st.env.get("this").ok_or("missing handler")?.clone();
         captures.retain(|name, v| self.capturable(name, v));
-        Ok(sites
+        sites
             .into_iter()
-            .map(|(key, node, locals)| Fresh {
-                start: self.methods.len(),
-                locals,
-                handler: handler.clone(),
-                key,
-                node,
-                captures: captures.clone(),
+            .map(|(key, node, locals)| {
+                let (node, file, captures) = if let Some(body) = self.generated_body(st, node)? {
+                    (body.node, body.file, body.captures)
+                } else {
+                    (node, self.file, captures.clone())
+                };
+                Ok(Fresh {
+                    file,
+                    chain: shape(st, &handler)?
+                        .methods
+                        .get(&key)
+                        .and_then(|&id| self.chain_site(trap, node, &locals, id, &handler)),
+                    start: self.methods.len(),
+                    locals,
+                    handler: handler.clone(),
+                    key,
+                    node,
+                    captures,
+                })
             })
-            .collect())
+            .collect::<Result<Vec<_>>>()
     }
     fn fresh_key(
         &mut self,
@@ -412,7 +445,8 @@ impl Builder {
     }
     fn matches_site(&self, site: &Fresh, id: usize) -> bool {
         let m = &self.methods[id];
-        m.node == site.node
+        self.chains.get(&id) == site.chain.as_ref().map(|(_, chain)| chain)
+            && m.node == site.node
             && m.captures.len() == site.captures.len() + site.locals.len()
             && site.captures.iter().all(|(name, v)| m.captures.get(name) == Some(v))
             && site
@@ -473,6 +507,9 @@ impl Builder {
                 {
                     return false;
                 }
+                if self.chains.get(&wanted) != self.chains.get(id) {
+                    return false;
+                }
                 let a = &self.methods[wanted];
                 let b = &self.methods[*id];
                 if a.node != b.node || a.captures.len() != b.captures.len() {
@@ -510,7 +547,7 @@ impl Builder {
                 })
         })
     }
-    fn replacement(&self, v: &Term) -> Option<usize> {
+    pub(super) fn replacement(&self, v: &Term) -> Option<usize> {
         self.methods.iter().position(|m| m.value.1 == v.1)
     }
     fn trap_effect(
@@ -575,6 +612,8 @@ impl Builder {
                     return Err("invalid fresh effect".into());
                 }
                 let node = f.node;
+                let file = f.file;
+                let chain = f.chain.clone();
                 let mut captures = f.captures.clone();
                 let locals = f.locals.clone();
                 for name in locals {
@@ -597,7 +636,10 @@ impl Builder {
                 s.enumerable.insert(key.clone());
                 s.methods.insert(key.clone(), self.methods.len());
                 self.store_data(st, &h, &key, &value.1);
-                self.methods.push(Method { file: self.file, node, captures, value });
+                if let Some((_, chain)) = chain {
+                    self.chains.insert(self.methods.len(), chain);
+                }
+                self.methods.push(Method { file, node, captures, value });
                 continue;
             }
             if ident(c.expression()).as_deref() != Ok("trapIs") {
@@ -642,6 +684,31 @@ impl Builder {
         let i = shape(st, h)?.methods.get(k).ok_or("expected a stable handler method")?;
         Ok(self.methods[*i].value.clone())
     }
+    pub(super) fn handler_field(
+        &mut self,
+        st: &State,
+        h: &Term,
+        k: &str,
+        present: bool,
+    ) -> Result<Term> {
+        if st.binder_depth != 0 {
+            return Err("bind handler keys outside quantifiers".into());
+        }
+        let slot = if h.0 == Ty::External {
+            self.external_cell(st, h, k, true)?
+        } else {
+            let s = shape(st, h)?;
+            for fixed in s.access.keys().chain(s.methods.keys()) {
+                self.check(st, &format!("(distinct {k} {fixed})"));
+            }
+            format!("(select {} {k})", st.cells(h))
+        };
+        Ok(if present {
+            Term(Ty::Bool, format!("(distinct {slot} hole)"))
+        } else {
+            Term(Ty::Js, format!("(readCell {slot})"))
+        })
+    }
     pub(super) fn handler_method(
         &mut self,
         st: &mut State,
@@ -649,6 +716,12 @@ impl Builder {
         op: &str,
     ) -> Result<Option<usize>> {
         let key = text_key(op);
+        if h.0 == Ty::External {
+            let cell = self.external_cell(st, h, &key, false)?;
+            self.check(st, &format!("(not ((_ is obj) {cell}))"));
+            self.type_guard(st, &format!("(or (= {cell} hole) (= {cell} undef) (= {cell} nil))"));
+            return Ok(None);
+        }
         let mut cur = h.clone();
         while cur.0 == Ty::Dynamic {
             let s = shape(st, &cur)?.clone();
@@ -658,7 +731,9 @@ impl Builder {
                 };
                 // An external getter may itself return arbitrary trap code.
                 // Dispatch will abstract both calls as one internal operation.
-                if self.methods[i].value.0 == Ty::ForeignAccessor {
+                if self.methods[i].value.0 == Ty::ForeignAccessor
+                    || self.opaque_functions.contains(&self.methods[i].node)
+                {
                     return Ok(Some(i));
                 }
                 let value = self.accessor(st, h, i, None)?;
@@ -697,6 +772,9 @@ impl Builder {
         arg: Option<&Term>,
     ) -> Result<Term> {
         let method = &self.methods[id];
+        if self.opaque_functions.contains(&method.node) {
+            return self.opaque_effect(st, None, "apply");
+        }
         if method.value.0 == Ty::ForeignAccessor {
             let source = method.value.clone();
             return self.opaque_effect(
@@ -1158,6 +1236,22 @@ impl Builder {
         }
         if n.kind() == Kind::CallExpression {
             let c = n.as_call_expression();
+            if c.expression().kind() == Kind::ElementAccessExpression {
+                let p = c.expression().as_element_access_expression();
+                if let Some(obj) = local(st, p.expression())
+                    && obj.0 == Ty::Dynamic
+                {
+                    let key = self.property_key(st, p.argument_expression())?;
+                    if let Some(&id) = shape(st, &obj)?.methods.get(&key.1) {
+                        return self.invoke_method(st, id, obj, c.arguments().nodes()).map(Some);
+                    }
+                    if let Some(&id) = self.field_candidates.get(&(obj.1.clone(), key.1.clone())) {
+                        let read = self.object_op(st, &obj, "get", &[key])?.js()?;
+                        self.check(st, &format!("(= {read} {})", self.methods[id].value.1));
+                        return self.invoke_method(st, id, obj, c.arguments().nodes()).map(Some);
+                    }
+                }
+            }
             if c.expression().kind() != Kind::PropertyAccessExpression {
                 return Ok(None);
             }
@@ -1256,7 +1350,9 @@ impl Builder {
             return self.method_value(st, &obj, &key.1).map(Some);
         }
         if let Some(rhs) = rhs {
-            let existing = if rhs.kind() == Kind::Identifier {
+            let existing = if let Some(id) = self.generated_method(st, rhs)? {
+                Some(id)
+            } else if rhs.kind() == Kind::Identifier {
                 st.binding(&ident(rhs)?).and_then(|v| self.replacement(v))
             } else if rhs.kind() == Kind::PropertyAccessExpression {
                 let p = rhs.as_property_access_expression();
@@ -1274,8 +1370,20 @@ impl Builder {
                 || matches!(rhs.kind(), Kind::ArrowFunction | Kind::FunctionExpression)
             {
                 let s = shape(st, &obj)?;
-                if !key.1.starts_with("(txt ")
-                    || s.access.contains_key(&key.1)
+                if !key.1.starts_with("(txt ") {
+                    // Auxiliary callable fields belong to the unbounded data
+                    // heap. A symbolic write must preserve the trap table.
+                    for name in super::proxy::TRAPS {
+                        self.check(st, &format!("(distinct {} {})", key.1, text_key(name)));
+                    }
+                    let id = if let Some(i) = existing { i } else { self.method(st, rhs)? };
+                    let value = self.methods[id].value.clone();
+                    self.field_candidates.insert((obj.1.clone(), key.1.clone()), id);
+                    let ok = self.object_op(st, &obj, "set", &[key, value.clone()])?;
+                    self.type_guard(st, &ok.1);
+                    return Ok(Some(value));
+                }
+                if s.access.contains_key(&key.1)
                     || s.parent.0 != Ty::Intrinsic && s.parent.1 != "nil"
                 {
                     return Err("expected a named own method".into());
@@ -1294,7 +1402,14 @@ impl Builder {
             self.type_guard(st, &ok);
             return Ok(Some(v));
         }
+        let candidate = self.field_candidates.get(&(obj.1.clone(), key.1.clone())).copied();
         let v = self.object_op(st, &obj, op, &[key])?;
+        if op == "get"
+            && v.0 == Ty::Js
+            && let Some(id) = candidate
+        {
+            self.loaded_candidates.insert(v.1.clone(), id);
+        }
         if op == "deleteProperty" {
             self.type_guard(st, &v.1);
         }
