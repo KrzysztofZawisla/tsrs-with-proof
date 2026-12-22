@@ -321,7 +321,8 @@ fn trusted_base_report_lists_coverage_and_trusted_assumptions() {
     let report = verify_program(&program, Mode::Gradual);
     let base = trusted_base_report(&program, &report);
     assert!(base.compiler_and_emitter_trusted);
-    assert_eq!(base.notes.len(), 3);
+    assert!(base.notes.iter().any(|note| note.contains("polynomial normalization")));
+    assert!(base.notes.iter().any(|note| note.contains("scheduling")));
     let id = base.functions.iter().find(|entry| entry.function == "id").expect("id entry");
     assert!(id.core_validated, "{:?}", id.assumptions);
     let assumed =

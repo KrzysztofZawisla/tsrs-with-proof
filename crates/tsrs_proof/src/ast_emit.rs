@@ -131,6 +131,7 @@ fn collect_stmt_bindings(statements: &[Stmt], bindings: &mut BTreeSet<String>) {
             | Stmt::Throw(expression)
             | Stmt::Expr(expression) => collect_expr_bindings(expression, bindings),
             Stmt::Return(None, _)
+            | Stmt::Jump { .. }
             | Stmt::Break
             | Stmt::Continue
             | Stmt::Assert(..)
@@ -830,7 +831,7 @@ impl AstEmitter {
                 } else {
                     condition
                 };
-                let has_checks = invariant.is_some() || decreases.is_some();
+                let has_checks = invariant.is_some() || decreases.is_some() || has_jump(body);
                 if has_checks {
                     let mut statements = Vec::new();
                     if let Some(invariant) = &invariant {
@@ -849,6 +850,9 @@ impl AstEmitter {
                         loop_label: Some(loop_label.clone()),
                         continue_label: Some(continue_label.clone()),
                     });
+                    if let Some(previous) = &previous_loop {
+                        flow.enclosing.push(previous.clone());
+                    }
                     if let Some(decreases) = decreases {
                         statements.push(self.let_statement(
                             false,
@@ -935,6 +939,9 @@ impl AstEmitter {
                             self.bool_expr(invariant, code_names)?,
                             &format!("loop invariant failed at exit in {}", function.name),
                         ));
+                    }
+                    if previous_loop.is_some() {
+                        flow.enclosing.pop();
                     }
                     flow.loop_ctx = previous_loop;
                     Ok(self.block(statements))
@@ -1068,6 +1075,18 @@ impl AstEmitter {
                 Ok(empty)
             }
             Stmt::Expr(expression) => Ok(self.expr_statement(self.expr(expression, code_names)?)),
+            Stmt::Jump { depth, breaking } => {
+                let target = flow
+                    .enclosing
+                    .iter()
+                    .rev()
+                    .nth(depth.checked_sub(1).ok_or("invalid jump depth")?)
+                    .ok_or("missing jump target")?;
+                let label = if *breaking { &target.loop_label } else { &target.continue_label };
+                Ok(self.factory.new_break_statement(Some(
+                    self.id(label.as_deref().ok_or("unlabeled jump target")?),
+                )))
+            }
             Stmt::Break => {
                 let label = flow
                     .loop_ctx
@@ -1252,7 +1271,39 @@ impl AstEmitter {
         let call = self.call(self.id(impl_name), args);
         let call = if function.is_async { self.factory.new_await_expression(call) } else { call };
         let result_name = contract_names.num("result");
-        body_statements.push(self.let_statement(true, &result_name, None, call));
+        if function.signals.is_empty() {
+            body_statements.push(self.let_statement(true, &result_name, None, call));
+        } else {
+            body_statements.push(self.factory.new_variable_statement(
+                None,
+                self.factory.new_variable_declaration_list(
+                    self.list(vec![self.factory.new_variable_declaration(
+                        self.id(&result_name),
+                        None,
+                        Some(ts_type(&self.factory, function.return_type)),
+                        None,
+                    )]),
+                    NodeFlags::Let,
+                ),
+            ));
+            let attempt = self.block(vec![self.assign_statement(self.id(&result_name), call)]);
+            let variable = self.factory.new_variable_declaration(
+                self.id("exception"),
+                None,
+                Some(self.factory.new_keyword_type_node(Kind::AnyKeyword)),
+                None,
+            );
+            let mut handler = Vec::new();
+            for (formula, _) in &function.signals {
+                handler.push(self.if_throw(
+                    self.bool_expr(formula, &contract_names)?,
+                    &format!("exceptional postcondition failed in {}", function.name),
+                ));
+            }
+            handler.push(self.factory.new_throw_statement(self.id("exception")));
+            let catch = self.factory.new_catch_clause(Some(variable), self.block(handler));
+            body_statements.push(self.factory.new_try_statement(attempt, Some(catch), None));
+        }
         for ensures in &function.ensures {
             body_statements.push(self.if_throw(
                 self.bool_expr(ensures, &contract_names)?,
@@ -1274,6 +1325,22 @@ impl AstEmitter {
     }
 }
 
+fn has_jump(body: &[Stmt]) -> bool {
+    body.iter().any(|stmt| match stmt {
+        Stmt::Jump { .. } => true,
+        Stmt::Block(body) | Stmt::While { body, .. } | Stmt::ForOfVar { body, .. } => {
+            has_jump(body)
+        }
+        Stmt::If { then_branch, else_branch, .. } => has_jump(then_branch) || has_jump(else_branch),
+        Stmt::Try { try_block, catch_block, finally_block, .. } => {
+            has_jump(try_block)
+                || catch_block.as_deref().is_some_and(has_jump)
+                || has_jump(finally_block)
+        }
+        _ => false,
+    })
+}
+
 #[derive(Clone)]
 struct LoopContext {
     loop_label: Option<String>,
@@ -1284,6 +1351,7 @@ struct EmitFlow {
     names: NameAllocator,
     loops: usize,
     loop_ctx: Option<LoopContext>,
+    enclosing: Vec<LoopContext>,
 }
 
 impl EmitFlow {
@@ -1307,7 +1375,7 @@ impl EmitFlow {
         {
             names.reserve(name);
         }
-        EmitFlow { names, loops: 0, loop_ctx: None }
+        EmitFlow { names, loops: 0, loop_ctx: None, enclosing: Vec::new() }
     }
 }
 
@@ -1484,7 +1552,7 @@ fn emit_ts_inner(
     let div_helper = allocator.fresh("__div");
     let mut impl_names = BTreeMap::new();
     for function in &program.functions {
-        if !function.ensures.is_empty() {
+        if !function.ensures.is_empty() || !function.signals.is_empty() {
             let emitted =
                 emission_names.get(&function.name).map_or(function.name.as_str(), String::as_str);
             let impl_name = allocator.fresh(&format!("__tsrs_impl_{emitted}"));
@@ -1502,7 +1570,7 @@ fn emit_ts_inner(
         if function.return_type == Type::Void && !function.ensures.is_empty() {
             return Err(format!("ensures on void function {} cannot be emitted", function.name));
         }
-        if function.ensures.is_empty() {
+        if function.ensures.is_empty() && function.signals.is_empty() {
             let emitted =
                 emission_names.get(&function.name).map_or(function.name.as_str(), String::as_str);
             statements.extend(emitter.function_impl(

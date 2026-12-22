@@ -12,7 +12,7 @@
 use tsrs_ast::{Kind, Node, SourceFile};
 use tsrs_core::P;
 
-use crate::ir::{BoolExpr, CmpOp, Expr, NumExpr, SourceSpan};
+use crate::ir::{BoolExpr, CmpOp, Expr, NumExpr, SourceSpan, StringExpr};
 
 /// The kind of a contract annotation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +26,7 @@ pub enum AnnotationKind {
     Total,
     NeverPanics,
     NoThrow,
+    Signals,
     Assert,
     Assume,
 }
@@ -191,6 +192,7 @@ fn parse_annotation(rest: &str) -> Option<Annotation> {
         "verified" => AnnotationKind::Verified,
         "total" => AnnotationKind::Total,
         "never_panics" => AnnotationKind::NeverPanics,
+        "signals" => AnnotationKind::Signals,
         "no_throw" => AnnotationKind::NoThrow,
         "assert" => AnnotationKind::Assert,
         "assume" => AnnotationKind::Assume,
@@ -351,6 +353,7 @@ fn as_num(expression: Expr) -> Result<NumExpr, String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Token {
     Ident(String),
+    Text(String),
     Number(i128),
     Op(&'static str),
     Eof,
@@ -364,6 +367,26 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
         let ch = chars[index];
         if ch.is_whitespace() {
             index += 1;
+            continue;
+        }
+        if ch == '"' || ch == char::from(39) {
+            index += 1;
+            let mut value = String::new();
+            while let Some(&next) = chars.get(index) {
+                if next == ch {
+                    break;
+                }
+                if next == char::from(92) {
+                    return Err("escaped string literals in contracts are unsupported".to_owned());
+                }
+                value.push(next);
+                index += 1;
+            }
+            if index == chars.len() {
+                return Err("unterminated contract string".to_owned());
+            }
+            index += 1;
+            tokens.push(Token::Text(value));
             continue;
         }
         if ch.is_ascii_digit() {
@@ -401,6 +424,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             continue;
         }
         let single = match ch {
+            '.' => Some("."),
             '+' => Some("+"),
             '-' => Some("-"),
             '*' => Some("*"),
@@ -529,6 +553,15 @@ impl Parser {
         self.next();
         let right = self.parse_additive()?;
         if op == "==" || op == "!=" {
+            if matches!(left, Expr::String(_)) || matches!(right, Expr::String(_)) {
+                let text = |value| match value {
+                    Expr::String(s) => Ok(StringExpr::Const(s)),
+                    Expr::Num(NumExpr::Var(name)) => Ok(StringExpr::Var(name)),
+                    _ => Err("expected a string variable or literal".to_owned()),
+                };
+                let eq = BoolExpr::StringEq { left: text(left)?, right: text(right)? };
+                return Ok(Expr::Bool(if op == "==" { eq } else { BoolExpr::not(eq) }));
+            }
             if let (Ok(left_num), Ok(right_num)) = (as_num(left.clone()), as_num(right.clone())) {
                 let comparison = BoolExpr::compare(
                     if op == "==" { CmpOp::Eq } else { CmpOp::Ne },
@@ -591,11 +624,24 @@ impl Parser {
             let value = self.parse_unary()?;
             return Ok(Expr::Num(NumExpr::neg(as_num(value)?)));
         }
-        self.parse_primary()
+        let value = self.parse_primary()?;
+        if !self.eat_op(".") {
+            return Ok(value);
+        }
+        if self.expect_ident()? != "length" {
+            return Err("only string length is supported in contracts".to_owned());
+        }
+        let text = match value {
+            Expr::String(text) => StringExpr::Const(text),
+            Expr::Num(NumExpr::Var(name)) => StringExpr::Var(name),
+            _ => return Err("length requires a string variable or literal".to_owned()),
+        };
+        Ok(Expr::Num(NumExpr::StringLength(Box::new(text))))
     }
 
     fn parse_primary(&mut self) -> Result<Expr, String> {
         match self.next() {
+            Token::Text(value) => Ok(Expr::String(value)),
             Token::Number(value) => Ok(Expr::Num(NumExpr::Const(value))),
             Token::Ident(name) if name == "true" => Ok(Expr::Bool(BoolExpr::True)),
             Token::Ident(name) if name == "false" => Ok(Expr::Bool(BoolExpr::False)),

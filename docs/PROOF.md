@@ -12,6 +12,52 @@ the TypeScript compiler, the emitted JavaScript, or a JavaScript engine.
 It is not part of TypeScript conformance and is not a production verification
 tool.
 
+## Extended subset
+
+[The executable examples](../crates/tsrs_proof/tests/fixtures/extensions.ts) exercise the following
+cases. Run `tsrs --proof --proof-mode strict crates/tsrs_proof/tests/fixtures/extensions.ts`
+from the repository root.
+
+| Area | Supported behavior | Boundary |
+| --- | --- | --- |
+| Local objects | A fresh record or class instance owns scalar fields. A direct alias shares the fields. Reads, writes with `=` and identity tests on local names observe that sharing. | The lowering uses fresh field bindings. A record that is aliased cannot also be rebound. No escaping references, nested heap, prototypes or general dynamic aliasing. |
+| Classes and interfaces | Private classes with literal field initializers or an empty constructor with required scalar parameter properties. Local records can use a same-file interface with a matching scalar shape, including explicit scalar type arguments. | No methods, subclassing, getters, merged interface model or polymorphic dispatch. Class instances are flattened in the emitted code. |
+| Types | Scalar-constrained function type parameters, same-kind literal unions including named aliases, and private numeric or string enum types and member reads. | Types are erased to their scalar representation. The proof does not infer a disjunction from union types. No mixed representations or general generic instantiation. |
+| Labels | Loop and switch labels, including jumps across nested `while`, `do` and classic `for` loops. | No labeled blocks or jumps across an intervening `switch`, `for-in` or `for-of` target. |
+| Iteration and promises | Direct iteration of private parameterless generators containing only scalar literal yields. Async generators require `for await`. Directly awaited `Promise.resolve`, rejection in statement or return position, and destructuring awaited `Promise.all` of scalar literals or resolved literals. | Lowering expands finite sequences and models outcomes. No general suspension, iterator protocol, scheduler, thenables, cancellation or concurrent effects. |
+| Exceptions | Numeric `@signals` clauses, exceptional call paths, scalar throws and flat object literal throws with scalar fields. A catch can read a field such as `e.code`. | No arbitrary object graph, class-based exception matching or object-valued `@signals`. |
+| Strings | Equality and inequality on variables and unescaped quoted literals, plus UTF-16 `.length` in contracts. | Unknown string equalities become propositional atoms. No general string solver or automatic inference of length from equality. |
+| Products | Checked polynomial expansion cancels matching terms and proves nonnegativity of sums of even monomials. | Degree at most 16, at most 256 terms, and a 4096-step expansion budget. Remaining nonlinear comparisons fail verification. |
+| Floating point | Closed numeric expressions in `Object.is`, `Number.isNaN`, `Number.isFinite`, `Number.isInteger` and selected `Number(...)` conversions. | Only safe integer conversion results other than negative zero enter the integer IR. Symbolic arithmetic still uses mathematical numbers. |
+
+These reductions are trusted steps before kernel checking. A certificate checks the resulting
+obligations. It does not certify the reductions themselves or the equivalence of the emitted
+JavaScript with all observable behavior of the input.
+
+### Exceptional exits
+
+```ts
+// @signals exception == old(x)
+// @ensures result == old(x)
+function checked(x: number): number {
+  if (x < 0) throw x;
+  return x;
+}
+
+// @no_throw
+// @ensures result == old(x)
+function recover(x: number): number {
+  try { return checked(x); }
+  catch (e: any) { return e; }
+}
+```
+
+Each `@signals` clause must hold when a numeric exception escapes after `finally`.
+The clause can refer to the numeric payload as `exception` and to numeric or boolean inputs.
+It cannot use `result`. At a call, the verifier considers a possible exceptional exit constrained
+by the callee's clauses, separately from its normal postconditions. This can include paths that
+are unreachable at runtime. Use `@no_throw` to rule out escaping exceptions.
+
 ## Usage
 
 ```sh
@@ -176,12 +222,13 @@ function abs(x: number): number {
 | `@verified` | function | verify the function even without contracts |
 | `@total` | function | termination and no-panic obligations; a standalone `@total` function is verified, and a `@total` caller requires an explicit `@total` on its callees |
 | `@never_panics` | function | no-panic obligations (division by zero in the subset); a standalone `@never_panics` function is verified, and a `@never_panics` caller requires `@never_panics` or `@total` on its callees |
-| `@no_throw` | function | verifies that no explicit `throw` escapes (throws caught by `try`/`catch` are allowed); calls in a `@no_throw` function must target verified or trusted functions that are also `@no_throw` |
+| `@no_throw` | function | proves no modeled exception escapes, including exceptional call paths |
+| `@signals <formula>` | function | exceptional postcondition on a numeric `exception` |
 
 Formulas use `true`, `false`, integer literals, variables, `result`, `old(x)`,
 `+`, `-`, `*`, `/`, comparisons, `&&`, `||`, `!`, `=>` and `<=>`.
 
-Contract formulas may name only parameters, `result` (in `@ensures`) and
+Normal contracts may name parameters, `result` (in `@ensures`) and
 `old(param)` (in `@ensures`). Local variables and unknown names, `result` in
 `@requires`, `old(...)` in `@requires`, and type-mismatched variables are
 rejected at lowering. If a parameter is assigned in the function body, a bare
@@ -210,11 +257,11 @@ separators (including U+2028/U+2029 between code and comment) are handled.
 The public verification API accepts valid TypeScript from the following
 subset:
 
-* top-level function declarations only (including `export function` and named
+* top-level function declarations (including `export function` and named
   `export default function`) with
   `number`, `boolean` or `string` parameters and `number`, `boolean`, `void`
   or `string` return types; a UTF-8 BOM is
-  tolerated. Other top-level statements, anonymous `export default function`
+  tolerated. Outside the [extended subset](#extended-subset), other top-level statements, anonymous `export default function`
   declarations and multiple default exports are rejected.
   Identifiers named `Error`, `Math` or `this` are reserved for the built-in
   model; other identifiers, including names beginning with `__`, are accepted,
@@ -308,16 +355,17 @@ subset:
   `push`/`pop`, and `for-of`/`for await` over a literal or local variable with
   snapshot semantics; boolean arrays are local variables only (no parameters,
   returns, aliases or string-array dynamic indices);
-* local immutable records (`const p = { a: 1, b: true }`, or annotated with an
+* local records (`const p = { a: 1, b: true }`, or annotated with an
   object type literal `{ a: number; b: boolean }`): object literals with
   scalar `number`/`boolean`/`string` property values (shorthand properties
   accepted), fields flattened to independent scalar bindings in source
   evaluation order, field reads, record reassignment with the same field
   layout (`p = { a: 2, b: false }`), and object destructuring
   `const { a, b: renamed } = p` / `const { a } = { a: 1 }` with optional
-  object-type annotations; mutations (`p.a = ...`), aliases (`const q = p`),
+  object-type annotations. Mutations (`p.a = ...`) and aliases (`const q = p`) share field storage.
+  The following forms remain unsupported —
   record parameters/returns, getters/setters/methods, computed names, spreads,
-  optional fields, nested patterns, defaults and rest elements are rejected;
+  optional fields, nested patterns, defaults and rest elements;
 * local array destructuring `const [a, b] = ...` from array literals (including
   mixed scalar element types such as `[1, true]`), local
   `number[]`/`string[]`/`boolean[]` variables, local tuples or string `split`
@@ -460,8 +508,7 @@ subset:
   indexing, `split` with more than 2
   arguments, non-string separator, non-constant/negative/too-large limit or
   non-ASCII input, split result indexing with a non-constant or out-of-bounds
-  index and strings in contracts
-  are rejected;
+  index are rejected;
 * numeric and boolean expressions with linear arithmetic, comparisons,
   boolean operators and direct calls;
 * `@invariant` and `@decreases` on `while`, `for` and `do` loops. Measures are
@@ -472,17 +519,14 @@ subset:
 
 String parameters are symbolic. A function may assign them, pass them to
 another string parameter, and return them (including as `Promise<string>`);
-operations that inspect a symbolic string's value (`.length`, equality,
-indexing, methods, `for-of`, `switch`) are rejected during verification.
-Contracts cannot mention string parameters or string results because formulas
-have no string sort.
+symbolic equality and UTF-16 length are supported. Symbolic indexing, methods and iteration remain unsupported.
 
-It rejects duplicate function names, top-level non-function statements,
+It rejects duplicate function names, unsupported top-level statements,
 anonymous or duplicate `export default` functions, user identifiers named
 `Error`, `Math` or `this`, invalid contract
 formulas (local or unknown names, wrong types, `result`/`old` in `@requires`,
 bare reassigned parameters in `@ensures`, invalid or non-numeric function-level `@decreases`),
-generators (including async generators),
+generators beyond the finite literal subset,
 shorthand async return types, type annotations on `for-of` loop variables,
 zero-argument `split`, optional and rest parameters, Promise parameters and
 locals, Promise return types on
@@ -501,9 +545,7 @@ lowering checks apply even to `@trusted` bodies and in `off` mode. Calls to
 user-defined functions in the right operand of `&&`/`||` are
 evaluated path-sensitively (the right operand is skipped when the left operand
 short-circuits, and its obligations and facts are guarded by the left
-condition); calls inside `try` statements are still rejected unless the call
-is hoisted outside the `try`, because exceptional call modeling is outside
-the subset. Division inside `try` uses the existing `@never_panics`/`@total`
+condition). User calls inside `try` require `@signals` or `@no_throw` on the callee. Division inside `try` uses the existing `@never_panics`/`@total`
 flag only to decide whether a division-by-zero obligation is generated; for
 other functions inside `try` a local division-by-zero obligation is generated
 and must be proved without `@total`. It also rejects `break`/`continue` inside a
@@ -515,15 +557,15 @@ incrementor through a body declaration shadowing its target, and non-ASCII
 `padStart`/`padEnd` padding. Variable-iterable
 `for-of` loops
 model `break`/`continue` through `try`/`finally` with native control flow. It
-also rejects `for-in` loops,
+also rejects `for-in` beyond closed local records,
 mixed-type
 elements in either form of `for-of`, element assignment to the iterable
 array inside the loop, loop annotations on either form,
-`try` without `catch` or `finally`, classes,
+`try` without `catch` or `finally`, classes outside the data-only subset,
 conditionals with string/array branches, method calls other than the
-supported `Math.*` built-ins, string methods, local closed `Map`/`Set`
+supported numeric and Promise built-ins, string methods, local closed `Map`/`Set`
 `get`/`has` queries and local array `push`/`pop`, property access other than
-the supported `Math` constants, `.length`, local record fields and closed
+the supported `Math` constants, enum members, `.length`, local record fields and closed
 `Map`/`Set` `.size`, string
 plus number, dynamic string
 indices, string index assignment, unsupported string methods, nested methods on
@@ -543,28 +585,10 @@ index, extra arguments to `startsWith`/`endsWith`/`includes`/
   indexing, `split` with no separator or more than 2 arguments, non-string
   separator, non-constant/negative/too-large limit or
   non-ASCII input, split result indexing with a non-constant or out-of-bounds
-  index, strings in contracts,
-general objects with heap identity, records with identity/aliases/mutation or
-record parameters/returns, interfaces/classes/generics/type parameters/
-unions/enums, tuple parameters/returns/aliases/mutation/rest/optional/named
-members, destructuring beyond the supported flat local array/object/tuple
-patterns, exceptional postconditions (`@signals`) and interprocedural
-throwing-call modeling, arrays beyond the fixed-size local numeric, boolean and
-string subsets (array parameters/returns/aliases, string-array dynamic
-indices, awaited dynamic indices, array constructors/methods beyond `push`/
-`pop`), closed Map/Set mutation, dynamic keys/elements, iteration and
-non-literal constructors, `for-in` beyond local closed records, labels and
-labeled break/continue, full Promise/async
-iterator/generator/event/scheduler/I/O modeling, bare package imports, full
-runtime module objects, arbitrary thrown objects, IEEE-754/NaN/Infinity and
-JavaScript coercion, nonlinear arithmetic, strings in contract formulas, and
-other JavaScript features. These areas are deliberately left outside the
-verified subset rather than approximated unsoundly: they require heap/identity
-modeling, resumable execution, environment/temporal semantics, or a different
-decision procedure.
-The verified subset treats `number` as a mathematical number in linear
-rational arithmetic. It does not model IEEE-754
-rounding, `NaN` or JavaScript coercion.
+  index, general heap identity, record parameters and returns, heterogeneous unions,
+  dynamic dispatch, tuple mutation and nested destructuring. The [extended subset](#extended-subset)
+  lists the precise limits on exceptions, iteration, promises, coercion and nonlinear reasoning.
+  The verifier does not model symbolic IEEE-754 rounding or general JavaScript execution.
 
 ## How a proof is checked
 
@@ -684,7 +708,7 @@ checked by translation validation:
 
 The core subset supports integers, booleans, linear arithmetic, comparisons,
 boolean operations, `if` and `let`.  It does not support loops, calls,
-assignment, division, nonlinear multiplication or `await`.  The translation-validation
+assignment, division or `await`. Products can be validated through bounded polynomial normalization.  The translation-validation
 report appears as `core <function>: verified=true ...` in the CLI output.
 
 ## Runtime checks
@@ -693,6 +717,7 @@ report appears as `core <function>: verified=true ...` in the CLI output.
 boundary:
 
 * `@requires` is checked at function entry;
+* `@signals` is checked on escaping exceptions before rethrowing the original payload;
 * `@ensures` is checked after the implementation returns, including after any
   `finally` blocks, with `result` bound to the returned value and `old(x)`
   bound to the parameter's entry value. Functions with postconditions are

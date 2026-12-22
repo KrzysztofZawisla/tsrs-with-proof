@@ -339,7 +339,7 @@ struct State {
     string_arrays: BTreeMap<String, Vec<StringExpr>>,
     records: BTreeMap<String, BTreeMap<String, (Expr, Type)>>,
     strings: BTreeMap<String, String>,
-    symbolic_strings: BTreeSet<String>,
+    symbolic_strings: BTreeMap<String, String>,
     types: BTreeMap<String, Type>,
 }
 
@@ -380,10 +380,10 @@ impl State {
         self.strings.insert(name, value);
     }
 
-    fn insert_symbolic_string(&mut self, name: String) {
+    fn insert_symbolic_string(&mut self, name: String, origin: String) {
         self.types.insert(name.clone(), Type::String);
         self.strings.remove(&name);
-        self.symbolic_strings.insert(name);
+        self.symbolic_strings.insert(name, origin);
     }
 
     fn array_of(&self, name: &str) -> Option<&Vec<NumExpr>> {
@@ -427,6 +427,7 @@ enum Flow {
     Break,
     Continue,
     Throw(Type),
+    Jump { depth: usize, breaking: bool },
     Return,
 }
 
@@ -452,6 +453,7 @@ struct VcContext<'a> {
     old_nums: BTreeMap<String, NumExpr>,
     old_bools: BTreeMap<String, BoolExpr>,
     try_depth: usize,
+    exceptional_exits: Vec<Path>,
     decreases_entry: Option<Lin>,
 }
 
@@ -473,6 +475,7 @@ impl<'a> VcContext<'a> {
             old_nums: BTreeMap::new(),
             old_bools: BTreeMap::new(),
             try_depth: 0,
+            exceptional_exits: Vec::new(),
             decreases_entry: None,
         }
     }
@@ -781,7 +784,7 @@ fn verify_function_inner(
                 };
             }
             Type::String => {
-                state.insert_symbolic_string(param.name.clone());
+                state.insert_symbolic_string(param.name.clone(), param.name.clone());
             }
         }
     }
@@ -815,6 +818,11 @@ fn verify_function_inner(
         Formula::lt(Lin::constant(Rat::from_i128(0)), Lin::var("Math.LOG10E")),
         Formula::lt(Lin::var("Math.LOG10E"), Lin::constant(Rat::from_i128(1))),
     ];
+    for param in &function.params {
+        if param.ty == Type::String {
+            cond.push(Formula::le(Lin::zero(), Lin::var(&format!("#length:{}", param.name))));
+        }
+    }
     for requires in &function.requires {
         match requires.to_formula() {
             Ok(formula) => cond.push(formula),
@@ -875,7 +883,10 @@ fn verify_function_inner(
             Vec::new()
         }
     };
-    if fallthrough.iter().any(|path| matches!(path.flow, Flow::Break | Flow::Continue)) {
+    if fallthrough
+        .iter()
+        .any(|path| matches!(path.flow, Flow::Break | Flow::Continue | Flow::Jump { .. }))
+    {
         ctx.errors.push("break/continue outside a loop".to_owned());
     }
     if function.return_type != Type::Void
@@ -888,6 +899,20 @@ fn verify_function_inner(
             && let Err(error) = add_ensures_obligations(path, &mut ctx)
         {
             ctx.errors.push(error);
+        }
+    }
+    if !function.signals.is_empty() {
+        for path in &fallthrough {
+            if matches!(path.flow, Flow::Throw(_)) {
+                if let Some(Expr::Num(payload)) = &path.thrown_value {
+                    if let Err(error) = check_signals(&mut ctx, payload, &path.cond, function.span)
+                    {
+                        ctx.errors.push(error);
+                    }
+                } else {
+                    ctx.errors.push("@signals requires numeric thrown values".to_owned());
+                }
+            }
         }
     }
     if function.no_throw {
@@ -1422,6 +1447,7 @@ fn is_declared(function: &Function) -> bool {
             || !function.ensures.is_empty()
             || function.total
             || function.never_panics
+            || !function.signals.is_empty()
             || function.no_throw)
 }
 
@@ -1501,8 +1527,8 @@ pub fn validate_contracts(function: &Function) -> Result<(), String> {
     if let Some(decreases) = &function.decreases {
         let mut vars = Vec::new();
         collect_contract_num_vars(decreases, &mut vars)?;
-        for (name, is_bool) in vars {
-            if is_bool {
+        for (name, ty) in vars {
+            if ty == Type::Boolean {
                 return Err(format!(
                     "boolean variable in @decreases of function {}",
                     function.name
@@ -1526,6 +1552,27 @@ pub fn validate_contracts(function: &Function) -> Result<(), String> {
         })?;
     }
     let assigned = assigned_vars(&function.body);
+    for (signal, _) in &function.signals {
+        let mut variables = Vec::new();
+        collect_contract_vars(signal, &mut variables)?;
+        if function.params.iter().any(|param| param.name == "exception")
+            || variables.iter().any(|(name, ty)| {
+                name == "result"
+                    || *ty == Type::String
+                    || (name == "exception" && *ty != Type::Number)
+            })
+        {
+            return Err(
+                "@signals reserves exception for the numeric payload and cannot use result"
+                    .to_owned(),
+            );
+        }
+        let checked = signal.subst(
+            &BTreeMap::from([("exception".to_owned(), NumExpr::Const(0))]),
+            &BTreeMap::new(),
+        );
+        validate_contract_formula(function, &checked, true, &assigned)?;
+    }
     for requires in &function.requires {
         validate_contract_formula(function, requires, false, &assigned)?;
     }
@@ -1543,8 +1590,7 @@ fn validate_contract_formula(
 ) -> Result<(), String> {
     let mut vars = Vec::new();
     collect_contract_vars(formula, &mut vars)?;
-    for (name, is_bool) in vars {
-        let expected = if is_bool { Type::Boolean } else { Type::Number };
+    for (name, expected) in vars {
         if name == "result" {
             if !is_ensures {
                 return Err(format!("result is only allowed in @ensures of {}", function.name));
@@ -1596,13 +1642,13 @@ fn validate_contract_formula(
 
 fn collect_contract_vars(
     expression: &BoolExpr,
-    out: &mut Vec<(String, bool)>,
+    out: &mut Vec<(String, Type)>,
 ) -> Result<(), String> {
     match expression {
         BoolExpr::Await(value) | BoolExpr::Not(value) => collect_contract_vars(value, out),
         BoolExpr::True | BoolExpr::False => Ok(()),
         BoolExpr::Var(name) => {
-            out.push((name.clone(), true));
+            out.push((name.clone(), Type::Boolean));
             Ok(())
         }
         BoolExpr::And(left, right)
@@ -1616,10 +1662,19 @@ fn collect_contract_vars(
             collect_contract_num_vars(left, out)?;
             collect_contract_num_vars(right, out)
         }
-        BoolExpr::StringEq { .. }
-        | BoolExpr::StringMethod { .. }
-        | BoolExpr::Call { .. }
-        | BoolExpr::DynamicIndex { .. } => Err("unsupported expression in contract".to_owned()),
+        BoolExpr::StringEq { left, right } => {
+            for operand in [left, right] {
+                match operand {
+                    StringExpr::Const(_) => {}
+                    StringExpr::Var(name) => out.push((name.clone(), Type::String)),
+                    _ => return Err("unsupported string contract operand".to_owned()),
+                }
+            }
+            Ok(())
+        }
+        BoolExpr::StringMethod { .. } | BoolExpr::Call { .. } | BoolExpr::DynamicIndex { .. } => {
+            Err("unsupported expression in contract".to_owned())
+        }
         BoolExpr::Ite { .. } => {
             Err("conditional expressions are not allowed in contracts".to_owned())
         }
@@ -1629,13 +1684,13 @@ fn collect_contract_vars(
 
 fn collect_contract_num_vars(
     expression: &NumExpr,
-    out: &mut Vec<(String, bool)>,
+    out: &mut Vec<(String, Type)>,
 ) -> Result<(), String> {
     match expression {
         NumExpr::Await(value) | NumExpr::Neg(value) => collect_contract_num_vars(value, out),
         NumExpr::Const(_) => Ok(()),
         NumExpr::Var(name) => {
-            out.push((name.clone(), false));
+            out.push((name.clone(), Type::Number));
             Ok(())
         }
         NumExpr::Add(left, right)
@@ -1649,9 +1704,16 @@ fn collect_contract_num_vars(
         | NumExpr::Index { .. }
         | NumExpr::DynamicIndex { .. }
         | NumExpr::Length { .. }
-        | NumExpr::StringLength(_)
         | NumExpr::StringMethod { .. }
         | NumExpr::Ite { .. } => Err("unsupported expression in contract".to_owned()),
+        NumExpr::StringLength(text) => match text.as_ref() {
+            StringExpr::Const(_) => Ok(()),
+            StringExpr::Var(name) => {
+                out.push((name.clone(), Type::String));
+                Ok(())
+            }
+            _ => Err("unsupported string length in contract".to_owned()),
+        },
     }
 }
 
@@ -1840,6 +1902,16 @@ fn process_loop_body_paths(
             throw_paths.push(body_path);
             continue;
         }
+        if let Flow::Jump { depth, breaking } = body_path.flow {
+            body_path.flow = match depth {
+                0 => return Err("invalid jump depth".to_owned()),
+                1 if breaking => Flow::Break,
+                1 => Flow::Continue,
+                _ => Flow::Jump { depth: depth - 1, breaking },
+            };
+            return_paths.push(body_path);
+            continue;
+        }
         if body_path.flow == Flow::Return {
             return_paths.push(body_path);
             continue;
@@ -1924,6 +1996,35 @@ fn run_loop_iteration(
     )
 }
 
+fn check_signals(
+    ctx: &mut VcContext<'_>,
+    payload: &NumExpr,
+    cond: &[Formula],
+    span: SourceSpan,
+) -> Result<(), String> {
+    let mut nums = ctx.old_nums.clone();
+    let mut bools = ctx.old_bools.clone();
+    for (name, value) in &ctx.old_nums {
+        nums.insert(format!("old({name})"), value.clone());
+    }
+    for (name, value) in &ctx.old_bools {
+        bools.insert(format!("old({name})"), value.clone());
+    }
+    nums.insert("exception".to_owned(), payload.clone());
+    for (signal, clause) in &ctx.function.signals {
+        let goal = signal.subst(&nums, &bools).to_formula()?;
+        ctx.add_obligation_with_clause(
+            "signals",
+            cond,
+            goal,
+            span,
+            Some(*clause),
+            ctx.function.module_path.clone(),
+        );
+    }
+    Ok(())
+}
+
 fn add_ensures_obligations(path: &Path, ctx: &mut VcContext<'_>) -> Result<(), String> {
     for (index, ensures) in ctx.function.ensures.iter().enumerate() {
         let mut nums = path.state.nums.clone();
@@ -1984,7 +2085,22 @@ fn add_ensures_obligations(path: &Path, ctx: &mut VcContext<'_>) -> Result<(), S
                 }
             }
         }
-        let formula = ensures.subst(&nums, &bools).to_formula()?;
+        let mut strings = BTreeMap::new();
+        for param in &ctx.function.params {
+            if param.ty == Type::String {
+                strings.insert(format!("old({})", param.name), StringExpr::Var(param.name.clone()));
+            }
+        }
+        match &path.return_value {
+            Some(Expr::String(value)) => {
+                strings.insert("result".to_owned(), StringExpr::Const(value.clone()));
+            }
+            Some(Expr::Var(name)) => {
+                strings.insert("result".to_owned(), StringExpr::Var(name.clone()));
+            }
+            _ => {}
+        }
+        let formula = ensures.bind_strings(&strings).subst(&nums, &bools).to_formula()?;
         let clause_span = ctx.function.ensures_spans.get(index).copied();
         let clause_module_path = clause_span.and_then(|_| ctx.function.module_path.clone());
         ctx.add_obligation_with_clause(
@@ -2016,7 +2132,10 @@ fn process_stmts(
                 finished.push(path);
                 continue;
             }
+            // Nested statements drain only their own exceptional continuations.
+            let mark = ctx.exceptional_exits.len();
             process_stmt(stmt, path, ctx, &mut next)?;
+            next.extend(ctx.exceptional_exits.drain(mark..));
         }
         if next.len() > 256 {
             return Err("too many symbolic paths".to_owned());
@@ -2117,8 +2236,8 @@ fn process_stmt(
                 }
                 Expr::Await(_) => return Err("unresolved await in let binding".to_owned()),
                 Expr::Call { .. } => return Err("unresolved call in let binding".to_owned()),
-                Expr::Var(_) if actual == Type::String => {
-                    next_state.insert_symbolic_string(name.clone());
+                Expr::Var(origin) if actual == Type::String => {
+                    next_state.insert_symbolic_string(name.clone(), origin);
                 }
                 Expr::Var(_) => return Err("unresolved variable in let binding".to_owned()),
                 Expr::Error(_) | Expr::DynamicError(_) => {
@@ -2218,8 +2337,8 @@ fn process_stmt(
                 }
                 Expr::Await(_) => return Err("unresolved await in assignment".to_owned()),
                 Expr::Call { .. } => return Err("unresolved call in assignment".to_owned()),
-                Expr::Var(_) if existing == Type::String => {
-                    next_state.insert_symbolic_string(name.clone());
+                Expr::Var(origin) if existing == Type::String => {
+                    next_state.insert_symbolic_string(name.clone(), origin);
                 }
                 Expr::Var(_) => return Err("unresolved variable in assignment".to_owned()),
                 Expr::Error(_) | Expr::DynamicError(_) => {
@@ -2636,8 +2755,8 @@ fn process_stmt(
                             StringExpr::Const(string) => {
                                 next_state.insert_string(destination.clone(), string);
                             }
-                            StringExpr::Var(_) => {
-                                next_state.insert_symbolic_string(destination.clone());
+                            StringExpr::Var(origin) => {
+                                next_state.insert_symbolic_string(destination.clone(), origin);
                             }
                             _ => {
                                 return Err(
@@ -2971,7 +3090,7 @@ fn process_stmt(
                                 body_path.flow = Flow::Normal;
                                 continuing.push(body_path);
                             }
-                            Flow::Normal | Flow::Throw(_) | Flow::Return => {
+                            Flow::Jump { .. } | Flow::Normal | Flow::Throw(_) | Flow::Return => {
                                 continuing.push(body_path);
                             }
                         }
@@ -3059,7 +3178,11 @@ fn process_stmt(
             let (value, ty) = eval_expr(expression, &state, &mut path.cond, ctx)?;
             path.flow = Flow::Throw(ty);
             path.thrown_value =
-                if matches!(ty, Type::Number | Type::Boolean) { Some(value) } else { None };
+                if matches!(ty, Type::Number | Type::Boolean | Type::Record | Type::String) {
+                    Some(value)
+                } else {
+                    None
+                };
             out.push(path);
         }
         Stmt::Try { try_block, catch_param, catch_block, finally_block } => {
@@ -3097,12 +3220,39 @@ fn process_stmt(
                                         };
                                         try_path.state.insert_bool(name.clone(), value);
                                     }
+                                    Type::Record => {
+                                        let Some(Expr::Record(fields)) = thrown_value else {
+                                            return Err("missing thrown object".to_owned());
+                                        };
+                                        let mut record = BTreeMap::new();
+                                        for (key, value) in fields {
+                                            let ty = match value {
+                                                Expr::Num(_) => Type::Number,
+                                                Expr::Bool(_) => Type::Boolean,
+                                                Expr::String(_) | Expr::Var(_) => Type::String,
+                                                _ => {
+                                                    return Err(
+                                                        "unsupported thrown field".to_owned()
+                                                    );
+                                                }
+                                            };
+                                            record.insert(key, (value, ty));
+                                        }
+                                        try_path.state.insert_record(name.clone(), record);
+                                    }
+                                    Type::String => match thrown_value {
+                                        Some(Expr::String(value)) => {
+                                            try_path.state.insert_string(name.clone(), value);
+                                        }
+                                        Some(Expr::Var(origin)) => try_path
+                                            .state
+                                            .insert_symbolic_string(name.clone(), origin),
+                                        _ => return Err("missing thrown string".to_owned()),
+                                    },
                                     Type::Void
                                     | Type::NumberArray
                                     | Type::StringArray
-                                    | Type::BooleanArray
-                                    | Type::Record
-                                    | Type::String => {}
+                                    | Type::BooleanArray => {}
                                 }
                             }
                             ctx.try_depth += 1;
@@ -3114,7 +3264,11 @@ fn process_stmt(
                             after_try.push(try_path);
                         }
                     }
-                    Flow::Normal | Flow::Break | Flow::Continue | Flow::Return => {
+                    Flow::Jump { .. }
+                    | Flow::Normal
+                    | Flow::Break
+                    | Flow::Continue
+                    | Flow::Return => {
                         after_try.push(try_path);
                     }
                 }
@@ -3165,6 +3319,10 @@ fn process_stmt(
             let _ = eval_expr(expression, &state, &mut path.cond, ctx)?;
             out.push(path);
         }
+        Stmt::Jump { depth, breaking } => {
+            path.flow = Flow::Jump { depth: *depth, breaking: *breaking };
+            out.push(path);
+        }
         Stmt::Break => {
             path.flow = Flow::Break;
             out.push(path);
@@ -3193,7 +3351,7 @@ fn restore_scope(paths: Vec<Path>, outer_names: &BTreeSet<String>) -> Vec<Path> 
             path.state.string_arrays.retain(|name, _| outer_names.contains(name));
             path.state.records.retain(|name, _| outer_names.contains(name));
             path.state.strings.retain(|name, _| outer_names.contains(name));
-            path.state.symbolic_strings.retain(|name| outer_names.contains(name));
+            path.state.symbolic_strings.retain(|name, _| outer_names.contains(name));
             path.state.types.retain(|name, _| outer_names.contains(name));
             path
         })
@@ -3241,8 +3399,8 @@ fn eval_expr_inner(
                 Type::StringArray => Err(format!("string array variable {name} used as a value")),
                 Type::BooleanArray => Err(format!("boolean array variable {name} used as a value")),
                 Type::Record => Err(format!("record variable {name} used as a value")),
-                Type::String if state.symbolic_strings.contains(name) => {
-                    Ok((Expr::Var(name.clone()), Type::String))
+                Type::String if state.symbolic_strings.contains_key(name) => {
+                    Ok((Expr::Var(state.symbolic_strings[name].clone()), Type::String))
                 }
                 Type::String => state
                     .strings
@@ -3663,14 +3821,17 @@ fn eval_num_inner(
                     .map_err(|_| "boolean array length overflow".to_owned())?;
                 return Ok(NumExpr::Const(length));
             }
-            if state.symbolic_strings.contains(name) {
-                return Err(format!(
-                    "string parameter {name} is symbolic; inspecting its value is not supported"
-                ));
+            if let Some(origin) = state.symbolic_strings.get(name) {
+                return Ok(NumExpr::StringLength(Box::new(StringExpr::Var(origin.clone()))));
             }
             Err(format!("unbound array or string variable {name}"))
         }
         NumExpr::StringLength(expression) => {
+            if let StringExpr::Var(name) = expression.as_ref()
+                && let Some(origin) = state.symbolic_strings.get(name)
+            {
+                return Ok(NumExpr::StringLength(Box::new(StringExpr::Var(origin.clone()))));
+            }
             let value = eval_string_expr(expression, state, cond, ctx)?;
             let length = i128::try_from(crate::js_string::utf16_length(&value))
                 .map_err(|_| "string length overflow".to_owned())?;
@@ -3831,9 +3992,20 @@ fn eval_bool_inner(
             Ok(BoolExpr::compare(*op, left, right))
         }
         BoolExpr::StringEq { left, right } => {
-            let left = eval_string_expr(left, state, cond, ctx)?;
-            let right = eval_string_expr(right, state, cond, ctx)?;
-            Ok(if crate::js_string::strings_equal(&left, &right) {
+            let mut operand = |value: &StringExpr| -> Result<StringExpr, String> {
+                if let StringExpr::Var(name) = value
+                    && let Some(origin) = state.symbolic_strings.get(name)
+                {
+                    return Ok(StringExpr::Var(origin.clone()));
+                }
+                eval_string_expr(value, state, cond, ctx).map(StringExpr::Const)
+            };
+            let a = operand(left)?;
+            let b = operand(right)?;
+            let (StringExpr::Const(left), StringExpr::Const(right)) = (&a, &b) else {
+                return Ok(BoolExpr::StringEq { left: a, right: b });
+            };
+            Ok(if crate::js_string::strings_equal(left, right) {
                 BoolExpr::True
             } else {
                 BoolExpr::False
@@ -3902,7 +4074,7 @@ fn eval_bool_inner(
 }
 
 fn concrete_string_of(state: &State, name: &str) -> Result<String, String> {
-    if state.symbolic_strings.contains(name) {
+    if state.symbolic_strings.contains_key(name) {
         return Err(format!(
             "string parameter {name} is symbolic; inspecting its value is not supported"
         ));
@@ -4583,7 +4755,7 @@ fn eval_call(
         .find(|function| function.name == name)
         .cloned()
         .ok_or_else(|| format!("call to unknown function {name}"))?;
-    if ctx.try_depth > 0 {
+    if ctx.try_depth > 0 && !callee.no_throw && callee.signals.is_empty() {
         return Err(format!(
             "call to {name} inside a try statement may throw and is not supported; inline the call or move it outside try"
         ));
@@ -4614,6 +4786,7 @@ fn eval_call(
     }
     let mut nums = BTreeMap::new();
     let mut bools = BTreeMap::new();
+    let mut strings = BTreeMap::new();
     for (param, (value, ty)) in callee.params.iter().zip(values.iter()) {
         if *ty != param.ty {
             return Err(format!(
@@ -4650,9 +4823,13 @@ fn eval_call(
                 return Err(format!("record parameter in {name} is not supported"));
             }
             Type::String => {
-                if !matches!(value, Expr::String(_) | Expr::Var(_)) {
-                    return Err(format!("expected a string argument for {name}"));
-                }
+                let text = match value {
+                    Expr::String(value) => StringExpr::Const(value.clone()),
+                    Expr::Var(name) => StringExpr::Var(name.clone()),
+                    _ => return Err(format!("expected a string argument for {name}")),
+                };
+                strings.insert(param.name.clone(), text.clone());
+                strings.insert(format!("old({})", param.name), text);
             }
         }
     }
@@ -4675,11 +4852,35 @@ fn eval_call(
             return Err(format!("never_panics function calls function {name} that may panic"));
         }
     }
+    if (!ctx.function.signals.is_empty() || ctx.try_depth > 0 || ctx.no_throw)
+        && !callee.no_throw
+        && (!ctx.no_throw || !callee.signals.is_empty())
+    {
+        if callee_unverified || callee.signals.is_empty() {
+            return Err(format!("@signals requires a @signals or @no_throw contract on {name}"));
+        }
+        // Overapproximate exceptional exits independently of normal postconditions.
+        let payload = NumExpr::Var(ctx.fresh("exception"));
+        let mut exceptional = cond.clone();
+        let mut bindings = nums.clone();
+        bindings.insert("exception".to_owned(), payload.clone());
+        for (signal, _) in &callee.signals {
+            exceptional.push(signal.subst(&bindings, &bools).to_formula()?);
+        }
+        ctx.exceptional_exits.push(Path {
+            state: state.clone(),
+            cond: exceptional,
+            flow: Flow::Throw(Type::Number),
+            thrown_value: Some(Expr::Num(payload)),
+            return_value: None,
+            return_span: None,
+        });
+    }
     if ctx.no_throw {
         if callee_unverified {
             return Err(format!("no_throw function calls unverified function {name}"));
         }
-        if !callee.no_throw {
+        if !callee.no_throw && callee.signals.is_empty() {
             return Err(format!("no_throw function calls function {name} that may throw"));
         }
     }
@@ -4693,7 +4894,7 @@ fn eval_call(
         ctx.add_warning(format!("call to unverified function {name}; no contract is assumed"));
     }
     for (index, requires) in callee.requires.iter().enumerate() {
-        let formula = requires.subst(&nums, &bools).to_formula()?;
+        let formula = requires.bind_strings(&strings).subst(&nums, &bools).to_formula()?;
         let clause_span = callee.requires_spans.get(index).copied();
         let clause_module_path = clause_span.and_then(|_| callee.module_path.clone());
         ctx.add_obligation_with_clause(
@@ -4764,9 +4965,10 @@ fn eval_call(
         Type::Boolean => {
             ens_bools.insert("result".to_owned(), BoolExpr::Var(fresh.clone()));
         }
-        // Contracts cannot name string results (formulas have no string
-        // variables), so there is no result substitution to install.
-        Type::Void | Type::String => {}
+        Type::String => {
+            strings.insert("result".to_owned(), StringExpr::Var(fresh.clone()));
+        }
+        Type::Void => {}
         Type::NumberArray => {
             return Err(format!("array return type in {name} is not supported"));
         }
@@ -4781,7 +4983,7 @@ fn eval_call(
         }
     }
     for ensures in &callee.ensures {
-        let formula = ensures.subst(&ens_nums, &ens_bools).to_formula()?;
+        let formula = ensures.bind_strings(&strings).subst(&ens_nums, &ens_bools).to_formula()?;
         cond.push(formula);
     }
     match callee.return_type {
@@ -5075,6 +5277,7 @@ fn assigned_vars(stmts: &[Stmt]) -> BTreeSet<String> {
             | Stmt::Assert(..)
             | Stmt::Assume(..)
             | Stmt::Expr(_)
+            | Stmt::Jump { .. }
             | Stmt::Break
             | Stmt::Continue => {}
         }
@@ -5134,6 +5337,7 @@ pub(crate) fn collect_calls(stmts: &[Stmt]) -> BTreeSet<String> {
             }
             Stmt::ArrayCopy { .. }
             | Stmt::ArrayPop { .. }
+            | Stmt::Jump { .. }
             | Stmt::Break
             | Stmt::Continue
             | Stmt::Return(None, _) => {}

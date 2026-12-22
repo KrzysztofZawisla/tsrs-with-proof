@@ -25,6 +25,7 @@ use crate::ir::{
 use crate::names::NameAllocator;
 
 struct Signature {
+    has_exception_contract: bool,
     is_async: bool,
     return_type: Type,
 }
@@ -47,6 +48,10 @@ struct Types<'a> {
     map_entries: std::cell::RefCell<Vec<BTreeMap<String, BTreeMap<String, (String, Type)>>>>,
     set_entries: std::cell::RefCell<Vec<BTreeMap<String, BTreeSet<String>>>>,
     tuple_elements: std::cell::RefCell<Vec<BTreeMap<String, Vec<(String, Type)>>>>,
+    aliased: std::cell::RefCell<BTreeSet<String>>,
+    rebound: std::cell::RefCell<BTreeSet<String>>,
+    catches: std::cell::RefCell<Vec<String>>,
+    targets: std::cell::RefCell<Vec<(Vec<String>, Kind)>>,
     fresh: std::cell::RefCell<NameAllocator>,
 }
 
@@ -75,6 +80,10 @@ impl<'a> Types<'a> {
             map_entries: std::cell::RefCell::new(vec![BTreeMap::new()]),
             set_entries: std::cell::RefCell::new(vec![BTreeMap::new()]),
             tuple_elements: std::cell::RefCell::new(vec![BTreeMap::new()]),
+            aliased: std::cell::RefCell::default(),
+            rebound: std::cell::RefCell::default(),
+            targets: std::cell::RefCell::default(),
+            catches: std::cell::RefCell::default(),
             fresh: std::cell::RefCell::new(NameAllocator::new(used)),
         }
     }
@@ -196,6 +205,12 @@ impl<'a> Types<'a> {
     fn record_keys(&self, name: &str) -> Option<Vec<String>> {
         let index = self.record_scope_index(name)?;
         self.record_order.borrow().get(index)?.get(name).cloned()
+    }
+
+    // Each allocation has at least one field with a globally fresh binding.
+    fn allocation(&self, name: &str) -> Option<String> {
+        let index = self.record_scope_index(name)?;
+        Some(self.record_fields.borrow().get(index)?.get(name)?.first_key_value()?.1.0.clone())
     }
 
     fn declare_map(&self, name: &str, entries: BTreeMap<String, (String, Type)>) {
@@ -349,10 +364,16 @@ pub fn lower_source_file(file: P<SourceFile>) -> Result<Program, String> {
     let mut default_function: Option<String> = None;
     let file_hash = source_hash(file.text());
     for statement in file.statements.nodes() {
+        if is_literal_generator(*statement, file)? {
+            continue;
+        }
         if statement.kind() == Kind::FunctionDeclaration {
             let function = lower_header(*statement, file, &file_hash)?;
-            let signature =
-                Signature { is_async: function.is_async, return_type: function.return_type };
+            let signature = Signature {
+                has_exception_contract: function.no_throw || !function.signals.is_empty(),
+                is_async: function.is_async,
+                return_type: function.return_type,
+            };
             if signatures.insert(function.name.clone(), signature).is_some() {
                 return Err(format!("duplicate function {}", function.name));
             }
@@ -380,8 +401,13 @@ pub fn lower_source_file(file: P<SourceFile>) -> Result<Program, String> {
         )?;
     }
     for statement in file.statements.nodes() {
-        if statement.kind() != Kind::FunctionDeclaration && statement.kind() != Kind::EmptyStatement
-        {
+        if is_data_declaration(*statement)? {
+            continue;
+        }
+        if !matches!(
+            statement.kind(),
+            Kind::FunctionDeclaration | Kind::EmptyStatement | Kind::InterfaceDeclaration
+        ) {
             return Err(format!(
                 "unsupported top-level statement {:?}; only function declarations are supported",
                 statement.kind()
@@ -732,6 +758,9 @@ pub fn lower_module_project(
         let mut local_exports = Vec::new();
         let mut star_exports = Vec::new();
         for statement in file.statements.nodes() {
+            if is_data_declaration(*statement)? || is_literal_generator(*statement, *file)? {
+                continue;
+            }
             match statement.kind() {
                 Kind::FunctionDeclaration => {
                     let mut header = lower_header(*statement, *file, &file_hash)?;
@@ -774,7 +803,7 @@ pub fn lower_module_project(
                         &mut star_exports,
                     )?;
                 }
-                Kind::EmptyStatement => {}
+                Kind::EmptyStatement | Kind::InterfaceDeclaration => {}
                 _ => {
                     return Err(format!(
                         "unsupported top-level statement {:?} in {path}; only functions, imports and exports are supported",
@@ -939,6 +968,8 @@ pub fn lower_module_project(
             signatures.insert(
                 function.function.name.clone(),
                 Signature {
+                    has_exception_contract: function.function.no_throw
+                        || !function.function.signals.is_empty(),
                     is_async: function.function.is_async,
                     return_type: function.function.return_type,
                 },
@@ -1121,6 +1152,16 @@ where
 {
     match formula {
         BoolExpr::Compare(op @ (CmpOp::Eq | CmpOp::Ne), left, right) => {
+            if let (NumExpr::Var(left_name), NumExpr::Var(right_name)) = (&*left, &*right)
+                && resolve(left_name) == Some(Type::String)
+                && resolve(right_name) == Some(Type::String)
+            {
+                let eq = BoolExpr::StringEq {
+                    left: StringExpr::Var(left_name.clone()),
+                    right: StringExpr::Var(right_name.clone()),
+                };
+                return if op == CmpOp::Eq { eq } else { BoolExpr::not(eq) };
+            }
             if let (NumExpr::Var(left_name), NumExpr::Var(right_name)) = (&*left, &*right)
                 && resolve(left_name) == Some(Type::Boolean)
                 && resolve(right_name) == Some(Type::Boolean)
@@ -1570,6 +1611,7 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
     let mut total = false;
     let mut never_panics = false;
     let mut no_throw = false;
+    let mut signals = Vec::new();
     let mut decreases = None;
     let mut decreases_span = None;
     for annotation in &anns {
@@ -1594,6 +1636,10 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
             AnnotationKind::Verified => verified = true,
             AnnotationKind::Total => total = true,
             AnnotationKind::NeverPanics => never_panics = true,
+            AnnotationKind::Signals => signals.push((
+                attach_bool_formula(parse_formula(&annotation.text)?, file, annotation),
+                annotation.span,
+            )),
             AnnotationKind::NoThrow => no_throw = true,
             AnnotationKind::Decreases => {
                 if decreases.is_some() {
@@ -1606,6 +1652,30 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
             AnnotationKind::Invariant | AnnotationKind::Assert | AnnotationKind::Assume => {}
         }
     }
+    let mut bounds = BTreeMap::new();
+    if let Some(parameters) = declaration.type_parameters() {
+        for parameter in parameters.nodes() {
+            let parameter = parameter.as_type_parameter_declaration();
+            let ty = lower_type(
+                parameter.constraint.ok_or("generic parameters require a scalar constraint")?,
+            )?;
+            if !matches!(ty, Type::Number | Type::Boolean | Type::String) {
+                return Err("generic constraint must be scalar".to_owned());
+            }
+            bounds.insert(parameter.name().as_identifier().text().to_owned(), ty);
+        }
+    }
+    let signature_type = |node: P<Node>| {
+        if node.kind() == Kind::TypeReference {
+            let name = node.as_type_reference_node().type_name();
+            if name.kind() == Kind::Identifier
+                && let Some(ty) = bounds.get(name.as_identifier().text())
+            {
+                return Ok(*ty);
+            }
+        }
+        scalar_or_named_type(node, file)
+    };
     let Some(parameters) = declaration.parameters() else {
         return Err(format!("function {name} has no parameter list"));
     };
@@ -1631,7 +1701,7 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
         let Some(type_node) = parameter.type_() else {
             return Err(format!("parameter {parameter_name} needs a type annotation"));
         };
-        let ty = lower_type(type_node)?;
+        let ty = signature_type(type_node)?;
         let default = if let Some(initializer) = parameter.initializer() {
             seen_default = true;
             Some(lower_scalar_literal(initializer, ty)?)
@@ -1657,12 +1727,12 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
         let Some([argument]) = arguments.map(|list| list.nodes()) else {
             return Err("Promise requires exactly one type argument".to_owned());
         };
-        lower_type(*argument)?
+        signature_type(*argument)?
     } else {
         if is_async {
             return Err(format!("async function {name} must return Promise<T>"));
         }
-        lower_type(type_node)?
+        signature_type(type_node)?
     };
     if params
         .iter()
@@ -1692,6 +1762,10 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
         .into_iter()
         .map(|formula| normalize_boolean_equalities(formula, &resolve))
         .collect();
+    let signals = signals
+        .into_iter()
+        .map(|(formula, span)| (normalize_boolean_equalities(formula, &resolve), span))
+        .collect();
     Ok(Function {
         source_name: Some(name.clone()),
         name,
@@ -1712,6 +1786,7 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
         total,
         never_panics,
         no_throw,
+        signals,
         line,
         span: source_span(file, node),
         module_path: None,
@@ -1782,6 +1857,22 @@ fn lower_scalar_literal(node: P<Node>, ty: Type) -> Result<ScalarLiteral, String
 
 fn lower_type(node: P<Node>) -> Result<Type, String> {
     match node.kind() {
+        Kind::UnionType => {
+            let mut members = node.as_union_type_node().types().nodes().iter().copied();
+            let ty = lower_type(members.next().ok_or("empty union")?)?;
+            if !matches!(ty, Type::Number | Type::Boolean | Type::String)
+                || members.any(|member| lower_type(member) != Ok(ty))
+            {
+                return Err("union members must share a scalar representation".to_owned());
+            }
+            Ok(ty)
+        }
+        Kind::LiteralType => match node.as_literal_type_node().literal().kind() {
+            Kind::NumericLiteral => Ok(Type::Number),
+            Kind::StringLiteral => Ok(Type::String),
+            Kind::TrueKeyword | Kind::FalseKeyword => Ok(Type::Boolean),
+            _ => Err("unsupported literal type".to_owned()),
+        },
         Kind::NumberKeyword => Ok(Type::Number),
         Kind::BooleanKeyword => Ok(Type::Boolean),
         Kind::StringKeyword => Ok(Type::String),
@@ -1807,13 +1898,91 @@ fn lower_type(node: P<Node>) -> Result<Type, String> {
     }
 }
 
-fn record_type_shape(node: P<Node>) -> Result<BTreeMap<String, Type>, String> {
+fn scalar_or_named_type(node: P<Node>, file: P<SourceFile>) -> Result<Type, String> {
     let node = skip_type_parentheses(node);
-    if node.kind() != Kind::TypeLiteral {
-        return Err("record type annotation must be an object type literal".to_owned());
+    if node.kind() == Kind::TypeReference {
+        let reference = node.as_type_reference_node();
+        let name = reference.type_name();
+        if name.kind() == Kind::Identifier && reference.type_arguments().is_none() {
+            for stmt in file.statements.nodes() {
+                if stmt.kind() == Kind::TypeAliasDeclaration {
+                    let alias = stmt.as_type_alias_declaration();
+                    if alias.type_parameters().is_none()
+                        && alias.name().as_identifier().text() == name.as_identifier().text()
+                    {
+                        return lower_type(alias.type_().ok_or("missing type alias declaration")?);
+                    }
+                }
+                if stmt.kind() == Kind::EnumDeclaration
+                    && stmt.as_enum_declaration().name().as_identifier().text()
+                        == name.as_identifier().text()
+                {
+                    let mut ty = None;
+                    for member in stmt.as_enum_declaration().members().nodes() {
+                        let current = if member
+                            .as_enum_member()
+                            .initializer()
+                            .is_some_and(|v| v.kind() == Kind::StringLiteral)
+                        {
+                            Type::String
+                        } else {
+                            Type::Number
+                        };
+                        if ty.replace(current).is_some_and(|old| old != current) {
+                            return Err("mixed enum representations are unsupported".to_owned());
+                        }
+                    }
+                    return ty.ok_or_else(|| "empty enum".to_owned());
+                }
+            }
+        }
     }
+    lower_type(node)
+}
+
+fn local_interface(node: P<Node>, types: &Types<'_>) -> Option<P<Node>> {
+    let node = skip_type_parentheses(node);
+    if node.kind() != Kind::TypeReference {
+        return None;
+    }
+    let reference = node.as_type_reference_node();
+    let name = reference.type_name();
+    if name.kind() != Kind::Identifier {
+        return None;
+    }
+    types.file.statements.nodes().iter().copied().find(|stmt| {
+        if stmt.kind() != Kind::InterfaceDeclaration {
+            return false;
+        }
+        let interface = stmt.as_interface_declaration();
+        interface.heritage_clauses().is_none()
+            && interface.name().as_identifier().text() == name.as_identifier().text()
+    })
+}
+
+fn record_type_shape(node: P<Node>, types: &Types<'_>) -> Result<BTreeMap<String, Type>, String> {
+    let node = skip_type_parentheses(node);
+    let mut arguments = BTreeMap::new();
+    let members = if let Some(interface) = local_interface(node, types) {
+        let interface = interface.as_interface_declaration();
+        let params = interface.type_parameters().map_or(&[][..], |list| list.nodes());
+        let args =
+            node.as_type_reference_node().type_arguments().map_or(&[][..], |list| list.nodes());
+        if params.len() != args.len() {
+            return Err("interface type argument count mismatch".to_owned());
+        }
+        for (param, arg) in params.iter().zip(args) {
+            arguments.insert(
+                param.as_type_parameter_declaration().name().as_identifier().text(),
+                scalar_or_named_type(*arg, types.file)?,
+            );
+        }
+        interface.members()
+    } else {
+        node.as_type_literal_node().members()
+    };
     let mut shape = BTreeMap::new();
-    for member in node.as_type_literal_node().members().nodes() {
+    for member in members.nodes() {
         if member.kind() != Kind::PropertySignature {
             return Err("record type annotations only support plain scalar properties".to_owned());
         }
@@ -1821,7 +1990,9 @@ fn record_type_shape(node: P<Node>) -> Result<BTreeMap<String, Type>, String> {
         if property.postfix_token().is_some() {
             return Err("optional record properties are not supported".to_owned());
         }
-        if property.modifiers().is_some() || property.initializer().is_some() {
+        if (property.modifiers().is_some() && member.modifier_flags() != ModifierFlags::Readonly)
+            || property.initializer().is_some()
+        {
             return Err("record type annotations only support plain scalar properties".to_owned());
         }
         let name_node = property.name();
@@ -1835,7 +2006,20 @@ fn record_type_shape(node: P<Node>) -> Result<BTreeMap<String, Type>, String> {
         let Some(type_node) = property.type_() else {
             return Err(format!("record property {name} needs a type annotation"));
         };
-        let ty = lower_type(type_node)?;
+        let argument = if type_node.kind() == Kind::TypeReference {
+            let name = type_node.as_type_reference_node().type_name();
+            if name.kind() == Kind::Identifier {
+                arguments.get(name.as_identifier().text()).copied()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let ty = match argument {
+            Some(ty) => ty,
+            None => scalar_or_named_type(type_node, types.file)?,
+        };
         if !matches!(ty, Type::Number | Type::Boolean | Type::String) {
             return Err("record properties must be number, boolean or string".to_owned());
         }
@@ -1845,6 +2029,228 @@ fn record_type_shape(node: P<Node>) -> Result<BTreeMap<String, Type>, String> {
         return Err("empty record types are not supported".to_owned());
     }
     Ok(shape)
+}
+
+fn scalar_constant(node: P<Node>) -> bool {
+    matches!(
+        node.kind(),
+        Kind::NumericLiteral | Kind::TrueKeyword | Kind::FalseKeyword | Kind::StringLiteral
+    )
+}
+
+// Only erase declarations whose evaluation cannot execute user code.
+fn is_data_declaration(node: P<Node>) -> Result<bool, String> {
+    if node.kind() == Kind::TypeAliasDeclaration {
+        return Ok(true);
+    }
+    if !matches!(node.kind(), Kind::ClassDeclaration | Kind::EnumDeclaration) {
+        return Ok(false);
+    }
+    if node.modifiers().is_some() {
+        return Err("data declarations must be private and unmodified".to_owned());
+    }
+    if node.kind() == Kind::ClassDeclaration {
+        let class = node.as_class_declaration();
+        if class.heritage_clauses().is_some()
+            || class.type_parameters().is_some()
+            || class.members().nodes().is_empty()
+        {
+            return Err("only standalone classes with scalar fields are supported".to_owned());
+        }
+        for member in class.members().nodes() {
+            if member.kind() == Kind::Constructor && class.members().nodes().len() == 1 {
+                let constructor = member.as_constructor_declaration();
+                if member.modifiers().is_some()
+                    || member.parameters().is_empty()
+                    || constructor
+                        .body()
+                        .is_none_or(|body| !body.as_block().statements().nodes().is_empty())
+                {
+                    return Err(
+                        "constructor requires parameter properties and an empty body".to_owned()
+                    );
+                }
+                for parameter in member.parameters() {
+                    let field = parameter.as_parameter_declaration();
+                    if !parameter
+                        .modifier_flags()
+                        .intersects(ModifierFlags::ParameterPropertyModifier)
+                        || parameter.modifier_flags().contains(ModifierFlags::Decorator)
+                        || field.name().kind() != Kind::Identifier
+                        || field.name().as_identifier().text() == "__proto__"
+                        || field.initializer().is_some()
+                        || parameter.question_token().is_some()
+                        || !matches!(
+                            lower_type(field.type_().ok_or("missing parameter property type")?)?,
+                            Type::Number | Type::Boolean | Type::String
+                        )
+                    {
+                        return Err("constructor requires scalar parameter properties".to_owned());
+                    }
+                }
+                continue;
+            }
+            if member.kind() != Kind::PropertyDeclaration || member.modifiers().is_some() {
+                return Err("class members must be plain fields".to_owned());
+            }
+            let field = member.as_property_declaration();
+            if field.name().kind() != Kind::Identifier
+                || field.name().as_identifier().text() == "__proto__"
+                || !field.initializer().is_some_and(scalar_constant)
+            {
+                return Err("class fields require literal scalar initializers".to_owned());
+            }
+        }
+    } else {
+        for member in node.as_enum_declaration().members().nodes() {
+            let item = member.as_enum_member();
+            if item.name().kind() != Kind::Identifier
+                || item.initializer().is_some_and(|v| {
+                    !matches!(v.kind(), Kind::NumericLiteral | Kind::StringLiteral)
+                })
+            {
+                return Err("enum values must be numeric or string literals".to_owned());
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn enum_member(name: &str, key: &str, types: &Types<'_>) -> Result<Option<Expr>, String> {
+    if types.is_bound(name) {
+        return Ok(None);
+    }
+    for node in types.file.statements.nodes() {
+        if node.kind() != Kind::EnumDeclaration {
+            continue;
+        }
+        let declaration = node.as_enum_declaration();
+        if declaration.name().as_identifier().text() != name {
+            continue;
+        }
+        let mut next = Some(0_i128);
+        for member in declaration.members().nodes() {
+            let item = member.as_enum_member();
+            let value = match item.initializer() {
+                Some(node) => lower_expr(node, types)?,
+                None => Expr::Num(NumExpr::Const(next.ok_or("invalid implicit enum value")?)),
+            };
+            if item.name().as_identifier().text() == key {
+                return Ok(Some(value));
+            }
+            next = match value {
+                Expr::Num(NumExpr::Const(n)) => n.checked_add(1),
+                _ => None,
+            };
+        }
+    }
+    Ok(None)
+}
+
+fn class_fields(node: P<Node>, types: &Types<'_>) -> Result<Vec<(String, Expr)>, String> {
+    let constructor = node.as_new_expression();
+    let name = constructor.expression();
+    if name.kind() != Kind::Identifier || types.is_bound(name.as_identifier().text()) {
+        return Err("expected a local class constructor".to_owned());
+    }
+    let class = types
+        .file
+        .statements
+        .nodes()
+        .iter()
+        .find(|stmt| {
+            stmt.kind() == Kind::ClassDeclaration
+                && stmt
+                    .as_class_declaration()
+                    .name()
+                    .is_some_and(|id| id.as_identifier().text() == name.as_identifier().text())
+        })
+        .ok_or("unsupported class constructor")?
+        .as_class_declaration();
+    let args = constructor.arguments().map_or(&[][..], |list| list.nodes());
+    if let [member] = class.members().nodes()
+        && member.kind() == Kind::Constructor
+    {
+        if member.parameters().len() != args.len() {
+            return Err("constructor arity mismatch".to_owned());
+        }
+        return member
+            .parameters()
+            .iter()
+            .zip(args)
+            .map(|(parameter, arg)| {
+                let field = parameter.as_parameter_declaration();
+                let ty = lower_type(field.type_().ok_or("missing parameter property type")?)?;
+                let value = lower_expr(*arg, types)?;
+                if expr_type(&value, types) != Some(ty) {
+                    return Err("constructor argument type mismatch".to_owned());
+                }
+                Ok((field.name().as_identifier().text().to_owned(), value))
+            })
+            .collect();
+    }
+    if !args.is_empty() {
+        return Err("implicit constructor takes no arguments".to_owned());
+    }
+    class
+        .members()
+        .nodes()
+        .iter()
+        .map(|member| {
+            let field = member.as_property_declaration();
+            Ok((
+                field.name().as_identifier().text().to_owned(),
+                lower_expr(field.initializer().ok_or("missing field initializer")?, types)?,
+            ))
+        })
+        .collect()
+}
+
+fn is_literal_generator(node: P<Node>, file: P<SourceFile>) -> Result<bool, String> {
+    if node.kind() != Kind::FunctionDeclaration {
+        return Ok(false);
+    }
+    let decl = node.as_function_declaration();
+    if decl.asterisk_token().is_none() {
+        return Ok(false);
+    }
+    if node.modifier_flags().contains(ModifierFlags::Export)
+        || !annotations_for_node(file, node).is_empty()
+        || decl.parameters().is_some_and(|params| !params.nodes().is_empty())
+        || decl.body().is_none()
+    {
+        return Err("only private parameterless literal generators are supported".to_owned());
+    }
+    generator_values(node, file)?;
+    Ok(true)
+}
+
+fn generator_values(node: P<Node>, file: P<SourceFile>) -> Result<Vec<P<Node>>, String> {
+    let body = node.as_function_declaration().body().ok_or("missing generator body")?;
+    let mut values = Vec::new();
+    for statement in body.as_block().statements().nodes() {
+        if statement.kind() != Kind::ExpressionStatement
+            || !annotations_for_node(file, *statement).is_empty()
+        {
+            return Err("generator must contain only literal yields".to_owned());
+        }
+        let expr = statement.as_expression_statement().expression();
+        if expr.kind() != Kind::YieldExpression
+            || expr.as_yield_expression().asterisk_token().is_some()
+        {
+            return Err("expected a generator yield".to_owned());
+        }
+        values.push(
+            expr.as_yield_expression()
+                .expression()
+                .filter(|v| scalar_constant(*v))
+                .ok_or("generator yield requires a scalar literal")?,
+        );
+    }
+    if values.is_empty() {
+        return Err("empty generators are unsupported".to_owned());
+    }
+    Ok(values)
 }
 
 fn lower_object_literal_fields(
@@ -1886,8 +2292,8 @@ fn lower_object_literal_fields(
             }
             _ => return Err("object literal methods and spreads are not supported".to_owned()),
         };
-        if shape.contains_key(&name) {
-            return Err(format!("duplicate record property {name}"));
+        if name == "__proto__" || shape.contains_key(&name) {
+            return Err(format!("duplicate record property {name} or prototype setter"));
         }
         let value = lower_expr(name_value, types)?;
         let value_type = expr_type(&value, types)
@@ -2369,9 +2775,44 @@ fn lower_branch(node: P<Node>, types: &Types<'_>) -> Result<Vec<Stmt>, String> {
 }
 
 fn lower_stmt(node: P<Node>, types: &Types<'_>) -> Result<Vec<Stmt>, String> {
-    let anns = types.annotations(node);
+    let mut node = node;
+    let mut anns = types.annotations(node);
+    let mut labels = Vec::new();
+    while node.kind() == Kind::LabeledStatement {
+        let labeled = node.as_labeled_statement();
+        labels.push(labeled.label().as_identifier().text().to_owned());
+        node = labeled.statement();
+        anns.extend(types.annotations(node));
+    }
+    let is_loop = matches!(
+        node.kind(),
+        Kind::WhileStatement
+            | Kind::DoStatement
+            | Kind::ForStatement
+            | Kind::ForOfStatement
+            | Kind::ForInStatement
+    );
+    let target = is_loop || node.kind() == Kind::SwitchStatement;
+    if !target && !labels.is_empty() {
+        return Err("labels require a loop or switch".to_owned());
+    }
+    if target {
+        types.targets.borrow_mut().push((labels, node.kind()));
+    }
+    let result = lower_stmt_inner(node, types, &anns);
+    if target {
+        types.targets.borrow_mut().pop();
+    }
+    result
+}
+
+fn lower_stmt_inner(
+    node: P<Node>,
+    types: &Types<'_>,
+    anns: &[Annotation],
+) -> Result<Vec<Stmt>, String> {
     let mut prefix = Vec::new();
-    for annotation in &anns {
+    for annotation in anns {
         match annotation.kind {
             AnnotationKind::Assert => {
                 let formula =
@@ -2411,7 +2852,7 @@ fn lower_stmt(node: P<Node>, types: &Types<'_>) -> Result<Vec<Stmt>, String> {
             let statement = node.as_while_statement();
             let cond = lower_bool_expr(statement.expression(), types)?;
             let body = lower_branch(statement.statement(), types)?;
-            let annotations = lower_loop_annotations(&anns, types)?;
+            let annotations = lower_loop_annotations(anns, types)?;
             vec![Stmt::While {
                 cond,
                 decreases: annotations.decreases.map(Box::new),
@@ -2423,8 +2864,8 @@ fn lower_stmt(node: P<Node>, types: &Types<'_>) -> Result<Vec<Stmt>, String> {
                 body,
             }]
         }
-        Kind::ForStatement => lower_for_statement(node, &anns, types)?,
-        Kind::DoStatement => lower_do_statement(node, &anns, types)?,
+        Kind::ForStatement => lower_for_statement(node, anns, types)?,
+        Kind::DoStatement => lower_do_statement(node, anns, types)?,
         Kind::SwitchStatement => lower_switch_statement(node, types)?,
         Kind::ReturnStatement => vec![match node.as_return_statement().expression() {
             Some(expression) => lower_value_statement(expression, types, |value| {
@@ -2434,7 +2875,12 @@ fn lower_stmt(node: P<Node>, types: &Types<'_>) -> Result<Vec<Stmt>, String> {
         }],
         Kind::ThrowStatement => {
             let statement = node.as_throw_statement();
-            let expression = lower_expr(statement.expression(), types)?;
+            let value = statement.expression();
+            let expression = if value.kind() == Kind::ObjectLiteralExpression {
+                Expr::Record(lower_object_literal_fields(value, types)?.0)
+            } else {
+                lower_expr(value, types)?
+            };
             vec![Stmt::Throw(expression)]
         }
         Kind::TryStatement => {
@@ -2478,7 +2924,13 @@ fn lower_stmt(node: P<Node>, types: &Types<'_>) -> Result<Vec<Stmt>, String> {
                     {
                         types.declare(name, ty);
                     }
+                    if let Some(name) = &catch_param {
+                        types.catches.borrow_mut().push(name.clone());
+                    }
                     let catch_block = lower_branch(catch_clause.block(), types);
+                    if catch_param.is_some() {
+                        types.catches.borrow_mut().pop();
+                    }
                     types.pop_scope();
                     let catch_block = catch_block?;
                     (catch_param, Some(catch_block))
@@ -2509,10 +2961,50 @@ fn lower_stmt(node: P<Node>, types: &Types<'_>) -> Result<Vec<Stmt>, String> {
         | Kind::ExportDeclaration
         | Kind::ExportAssignment
         | Kind::NamespaceExportDeclaration => Vec::new(),
-        Kind::ForInStatement => lower_for_in_statement(node, &anns, types)?,
-        Kind::ForOfStatement => lower_for_of_statement(node, &anns, types)?,
-        Kind::BreakStatement => vec![Stmt::Break],
-        Kind::ContinueStatement => vec![Stmt::Continue],
+        Kind::ForInStatement => lower_for_in_statement(node, anns, types)?,
+        Kind::ForOfStatement => lower_for_of_statement(node, anns, types)?,
+        Kind::BreakStatement | Kind::ContinueStatement => {
+            let breaking = node.kind() == Kind::BreakStatement;
+            let label = if breaking {
+                node.as_break_statement().label()
+            } else {
+                node.as_continue_statement().label()
+            };
+            let mut depth = 0;
+            if let Some(label) = label {
+                let targets = types.targets.borrow();
+                let index = targets
+                    .iter()
+                    .rposition(|(names, _)| {
+                        names.iter().any(|name| name == label.as_identifier().text())
+                    })
+                    .ok_or("unknown jump target")?;
+                let kind = targets[index].1;
+                if !breaking && kind == Kind::SwitchStatement {
+                    return Err("continue requires a loop".to_owned());
+                }
+                let crossed = &targets[index + 1..];
+                depth = crossed.iter().filter(|(_, kind)| *kind != Kind::SwitchStatement).count();
+                if (breaking && crossed.iter().any(|(_, kind)| *kind == Kind::SwitchStatement))
+                    || (depth > 0
+                        && targets[index..].iter().any(|(_, kind)| {
+                            !matches!(
+                                kind,
+                                Kind::WhileStatement | Kind::DoStatement | Kind::ForStatement
+                            )
+                        }))
+                {
+                    return Err("nested jumps require while, do or classic for loops".to_owned());
+                }
+            }
+            vec![if depth > 0 {
+                Stmt::Jump { depth, breaking }
+            } else if breaking {
+                Stmt::Break
+            } else {
+                Stmt::Continue
+            }]
+        }
         Kind::WithStatement | Kind::LabeledStatement => {
             return Err(format!("unsupported statement {:?}", node.kind()));
         }
@@ -2635,8 +3127,11 @@ fn lower_object_destructuring(
         return Err("conditional object destructuring initializers are not supported".to_owned());
     }
     let annotation = match declaration.type_() {
-        Some(type_node) if skip_type_parentheses(type_node).kind() == Kind::TypeLiteral => {
-            Some(record_type_shape(type_node)?)
+        Some(type_node)
+            if skip_type_parentheses(type_node).kind() == Kind::TypeLiteral
+                || local_interface(type_node, types).is_some() =>
+        {
+            Some(record_type_shape(type_node, types)?)
         }
         Some(_) => {
             return Err(
@@ -2716,6 +3211,25 @@ fn lower_object_destructuring(
     Ok(statements)
 }
 
+fn promise_argument(node: P<Node>, method: &str, types: &Types<'_>) -> Option<P<Node>> {
+    if node.kind() != Kind::CallExpression {
+        return None;
+    }
+    let call = node.as_call_expression();
+    let callee = call.expression();
+    if callee.kind() != Kind::PropertyAccessExpression || call.arguments().nodes().len() != 1 {
+        return None;
+    }
+    let access = callee.as_property_access_expression();
+    (access.question_dot_token().is_none()
+        && access.expression().kind() == Kind::Identifier
+        && access.expression().as_identifier().text() == "Promise"
+        && access.name().kind() == Kind::Identifier
+        && access.name().as_identifier().text() == method
+        && builtin("Promise", types))
+    .then(|| call.arguments().nodes()[0])
+}
+
 fn lower_array_destructuring(
     declaration: &tsrs_ast::VariableDeclaration,
     name_node: P<Node>,
@@ -2726,9 +3240,12 @@ fn lower_array_destructuring(
         return Err("array destructuring declaration needs an initializer".to_owned());
     };
     let (inner, awaits) = skip_awaits(initializer);
-    if awaits > 0 {
-        return Err("awaited array destructuring initializers are not supported".to_owned());
-    }
+    let inner = if awaits > 0 {
+        promise_argument(inner,"all",types).filter(|array|array.kind()==Kind::ArrayLiteralExpression)
+            .ok_or("awaited array destructuring initializers are not supported except Promise.all literals")?
+    } else {
+        inner
+    };
     if inner.kind() == Kind::ConditionalExpression {
         return Err("conditional array destructuring initializers are not supported".to_owned());
     }
@@ -2781,7 +3298,15 @@ fn lower_array_destructuring(
         let mut statements = Vec::new();
         let mut temps = Vec::new();
         for element in elements {
-            let value = lower_expr(*element, types)?;
+            let value = if awaits > 0 {
+                let item = promise_argument(*element, "resolve", types).unwrap_or(*element);
+                if !scalar_constant(item) {
+                    return Err("Promise.all requires closed scalar values".to_owned());
+                }
+                Expr::Await(Box::new(lower_expr(item, types)?))
+            } else {
+                lower_expr(*element, types)?
+            };
             let ty = expr_type(&value, types).ok_or_else(|| {
                 "destructured array elements must have a known scalar type".to_owned()
             })?;
@@ -2931,15 +3456,18 @@ fn lower_variable_declaration_list(node: P<Node>, types: &Types<'_>) -> Result<V
         };
         let ty = match declaration.type_() {
             Some(_) if tuple_annotation.is_some() => Some(Type::Record),
-            Some(type_node) if skip_type_parentheses(type_node).kind() == Kind::TypeLiteral => {
-                record_annotation = Some(record_type_shape(type_node)?);
+            Some(type_node)
+                if skip_type_parentheses(type_node).kind() == Kind::TypeLiteral
+                    || local_interface(type_node, types).is_some() =>
+            {
+                record_annotation = Some(record_type_shape(type_node, types)?);
                 Some(Type::Record)
             }
             Some(type_node) if collection_type_name(type_node).is_some() => {
                 collection_annotation = collection_type_name(type_node);
                 Some(Type::Record)
             }
-            Some(type_node) => Some(lower_type(type_node)?),
+            Some(type_node) => Some(scalar_or_named_type(type_node, types.file)?),
             None => None,
         };
         let initializer_kind = skip_awaits(initializer).0.kind();
@@ -3041,8 +3569,43 @@ fn lower_variable_declaration_list(node: P<Node>, types: &Types<'_>) -> Result<V
             statements.append(&mut init_statements);
             continue;
         }
-        if initializer_kind == Kind::ObjectLiteralExpression || ty == Some(Type::Record) {
-            let (fields, shape) = lower_object_literal_fields(initializer, types)?;
+        if initializer.kind() == Kind::Identifier {
+            let source = initializer.as_identifier().text();
+            if let Some(id) = types.allocation(source) {
+                if types.rebound.borrow().contains(&id) {
+                    return Err("cannot alias a reassigned record".to_owned());
+                }
+                let shape = types.record_shape(source).ok_or("missing record layout")?;
+                if ty.is_some_and(|ty| ty != Type::Record)
+                    || collection_annotation.is_some()
+                    || record_annotation.is_some_and(|annotation| annotation != shape)
+                {
+                    return Err("record alias has incompatible type".to_owned());
+                }
+                let index = types.record_scope_index(source).ok_or("missing record scope")?;
+                let fields = types.record_fields.borrow()[index][source].clone();
+                let order = types.record_keys(source).ok_or("missing record order")?;
+                types.aliased.borrow_mut().insert(id);
+                types.declare_record(&name, shape, fields, order);
+                continue;
+            }
+        }
+        if initializer_kind == Kind::ObjectLiteralExpression
+            || (initializer_kind == Kind::NewExpression && ty.is_none())
+            || ty == Some(Type::Record)
+        {
+            let (fields, shape) = if initializer.kind() == Kind::NewExpression {
+                let fields = class_fields(initializer, types)?;
+                let shape = fields
+                    .iter()
+                    .map(|(key, value)| {
+                        Ok((key.clone(), expr_type(value, types).ok_or("invalid field type")?))
+                    })
+                    .collect::<Result<BTreeMap<_, _>, String>>()?;
+                (fields, shape)
+            } else {
+                lower_object_literal_fields(initializer, types)?
+            };
             if let Some(annotation) = record_annotation
                 && annotation != shape
             {
@@ -3123,6 +3686,11 @@ fn lower_value_statement(
     statement: impl Fn(Expr) -> Stmt,
 ) -> Result<Stmt, String> {
     let (inner, awaits) = skip_awaits(node);
+    if awaits > 0
+        && let Some(payload) = promise_argument(inner, "reject", types)
+    {
+        return Ok(Stmt::Throw(lower_expr(payload, types)?));
+    }
     if inner.kind() != Kind::ConditionalExpression {
         return Ok(statement(lower_expr(node, types)?));
     }
@@ -3143,6 +3711,12 @@ fn lower_value_statement(
 
 fn lower_expression_statement(node: P<Node>, types: &Types<'_>) -> Result<Vec<Stmt>, String> {
     let expression = node.as_expression_statement().expression();
+    let (inner, awaits) = skip_awaits(expression);
+    if awaits > 0
+        && let Some(payload) = promise_argument(inner, "reject", types)
+    {
+        return Ok(vec![Stmt::Throw(lower_expr(payload, types)?)]);
+    }
     lower_expression_node(expression, types)
 }
 
@@ -3167,6 +3741,12 @@ fn lower_expression_node(expression: P<Node>, types: &Types<'_>) -> Result<Vec<S
                     let shape = types
                         .record_shape(&name)
                         .ok_or_else(|| format!("record {name} has no field layout"))?;
+                    if let Some(id) = types.allocation(&name) {
+                        if types.aliased.borrow().contains(&id) {
+                            return Err("cannot reassign an aliased record".to_owned());
+                        }
+                        types.rebound.borrow_mut().insert(id);
+                    }
                     let (fields, rhs_shape) = lower_object_literal_fields(binary.right(), types)?;
                     if rhs_shape != shape {
                         return Err(format!(
@@ -3206,6 +3786,20 @@ fn lower_expression_node(expression: P<Node>, types: &Types<'_>) -> Result<Vec<S
                 return Ok(vec![lower_value_statement(binary.right(), types, |value| {
                     Stmt::Assign { name: name.clone(), value }
                 })?]);
+            }
+            if left.kind() == Kind::PropertyAccessExpression {
+                let access = left.as_property_access_expression();
+                if access.expression().kind() == Kind::Identifier
+                    && access.name().kind() == Kind::Identifier
+                    && let Some((name, _)) = types.record_field_binding(
+                        access.expression().as_identifier().text(),
+                        access.name().as_identifier().text(),
+                    )
+                {
+                    return Ok(vec![lower_value_statement(binary.right(), types, |value| {
+                        Stmt::Assign { name: name.clone(), value }
+                    })?]);
+                }
             }
             if left.kind() == Kind::ElementAccessExpression {
                 let access = left.as_element_access_expression();
@@ -3417,9 +4011,30 @@ fn lower_for_of_statement(
     let mut elements = Vec::new();
     let mut element_type: Option<Type> = None;
     let mut variable_iterable: Option<String> = None;
-    if iterable.kind() == Kind::ArrayLiteralExpression {
-        let literal = iterable.as_array_literal_expression();
-        for element in literal.elements().nodes() {
+    if matches!(iterable.kind(), Kind::ArrayLiteralExpression | Kind::CallExpression) {
+        let yielded;
+        let items = if iterable.kind() == Kind::CallExpression {
+            let call = iterable.as_call_expression();
+            let name = call.expression();
+            if name.kind() != Kind::Identifier
+                || types.is_bound(name.as_identifier().text())
+                || !call.arguments().nodes().is_empty()
+            {
+                return Err("expected a local generator call".to_owned());
+            }
+            let generator = types.file.statements.nodes().iter().copied().find(|stmt| stmt.kind()==Kind::FunctionDeclaration &&
+                stmt.as_function_declaration().asterisk_token().is_some() &&
+                stmt.as_function_declaration().name().is_some_and(|id| id.as_identifier().text()==name.as_identifier().text()))
+                .ok_or("for-of iterable must be an array literal, array variable or string variable or generator")?;
+            if !is_await && is_async_function(generator) {
+                return Err("async generator requires for await".to_owned());
+            }
+            yielded = generator_values(generator, types.file)?;
+            yielded.as_slice()
+        } else {
+            iterable.as_array_literal_expression().elements().nodes()
+        };
+        for element in items {
             let element = lower_expr(*element, types)?;
             let ty = match expr_type(&element, types) {
                 Some(ty) => ty,
@@ -3743,7 +4358,8 @@ fn contains_for_of_control(stmt: &Stmt, loop_depth: usize) -> bool {
         }
         // Transfer through `try`/`finally` is modeled with native `break` and
         // `continue`; only direct loop transfers use the generated flags.
-        Stmt::Try { .. }
+        Stmt::Jump { .. }
+        | Stmt::Try { .. }
         | Stmt::ArrayCopy { .. }
         | Stmt::ArrayPush { .. }
         | Stmt::ArrayPop { .. }
@@ -4050,6 +4666,7 @@ fn contains_continue_in_try(stmts: &[Stmt], loop_depth: usize) -> bool {
 
 fn contains_continue_at_depth(stmts: &[Stmt], loop_depth: usize) -> bool {
     stmts.iter().any(|stmt| match stmt {
+        Stmt::Jump { depth, breaking: false } => *depth == loop_depth,
         Stmt::Continue => loop_depth == 0,
         Stmt::If { then_branch, else_branch, .. } => {
             contains_continue_at_depth(then_branch, loop_depth)
@@ -4260,7 +4877,10 @@ fn validate_restricted_call_expr(
         Expr::Num(value) => validate_restricted_call_num(value, signatures, in_try),
         Expr::Bool(value) => validate_restricted_call_bool(value, signatures, in_try),
         Expr::Call { name, args, .. } => {
-            if in_try && is_user_call(name, signatures) {
+            if in_try
+                && is_user_call(name, signatures)
+                && !signatures.get(name).is_some_and(|sig| sig.has_exception_contract)
+            {
                 return Err(format!(
                     "call to {name} inside a try statement may throw and is not supported; inline the call or move it outside try"
                 ));
@@ -4332,7 +4952,10 @@ fn validate_restricted_call_num(
             validate_restricted_call_num(right, signatures, in_try)
         }
         NumExpr::Call { name, args, .. } => {
-            if in_try && is_user_call(name, signatures) {
+            if in_try
+                && is_user_call(name, signatures)
+                && !signatures.get(name).is_some_and(|sig| sig.has_exception_contract)
+            {
                 return Err(format!(
                     "call to {name} inside a try statement may throw and is not supported; inline the call or move it outside try"
                 ));
@@ -4394,7 +5017,10 @@ fn validate_restricted_call_bool(
             Ok(())
         }
         BoolExpr::Call { name, args, .. } => {
-            if in_try && is_user_call(name, signatures) {
+            if in_try
+                && is_user_call(name, signatures)
+                && !signatures.get(name).is_some_and(|sig| sig.has_exception_contract)
+            {
                 return Err(format!(
                     "call to {name} inside a try statement may throw and is not supported; inline the call or move it outside try"
                 ));
@@ -4484,6 +5110,7 @@ fn validate_restricted_calls_stmt(
         Stmt::ArrayCopy { .. }
         | Stmt::ArrayPop { .. }
         | Stmt::Return(None, _)
+        | Stmt::Jump { .. }
         | Stmt::Break
         | Stmt::Continue => Ok(()),
     }
@@ -4544,6 +5171,11 @@ fn lower_loop_annotations(
 fn rewrite_continue(stmts: &mut [Stmt], incrementor: &[Stmt], loop_depth: usize) {
     for stmt in stmts {
         match stmt {
+            Stmt::Jump { depth, breaking: false } if *depth == loop_depth => {
+                let mut replacement = incrementor.to_vec();
+                replacement.push(stmt.clone());
+                *stmt = Stmt::Block(replacement);
+            }
             Stmt::Continue if loop_depth == 0 => {
                 let mut replacement = incrementor.to_vec();
                 replacement.push(Stmt::Continue);
@@ -4566,6 +5198,7 @@ fn rewrite_continue(stmts: &mut [Stmt], incrementor: &[Stmt], loop_depth: usize)
 
 fn contains_continue_in(stmts: &[Stmt], loop_depth: usize) -> bool {
     stmts.iter().any(|statement| match statement {
+        Stmt::Jump { depth, breaking: false } => *depth == loop_depth,
         Stmt::Continue => loop_depth == 0,
         Stmt::While { body, .. } => contains_continue_in(body, loop_depth + 1),
         Stmt::If { then_branch, else_branch, .. } => {
@@ -4635,6 +5268,7 @@ fn collect_stmt_targets(stmts: &[Stmt], targets: &mut BTreeSet<String>) {
             | Stmt::Assert(..)
             | Stmt::Assume(..)
             | Stmt::Expr(_)
+            | Stmt::Jump { .. }
             | Stmt::Break
             | Stmt::Continue => {}
         }
@@ -4705,6 +5339,138 @@ fn lower_conditional_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, Stri
     }
 }
 
+// Closed floating-point computations are folded only at an explicit conversion
+// or a predicate boundary. NaN, infinities and -0 never enter the integer IR.
+fn builtin(name: &str, types: &Types<'_>) -> bool {
+    !types.is_bound(name)
+        && !types.functions.contains_key(name)
+        && !types.call_aliases.contains_key(name)
+        && !types.namespaces.contains_key(name)
+        && !types.file.statements.nodes().iter().any(|stmt| {
+            matches!(
+                stmt.kind(),
+                Kind::ClassDeclaration | Kind::EnumDeclaration | Kind::FunctionDeclaration
+            ) && stmt.name().is_some_and(|id| {
+                id.kind() == Kind::Identifier && id.as_identifier().text() == name
+            })
+        })
+}
+
+fn closed_number(node: P<Node>, types: &Types<'_>, coerce: bool) -> Option<f64> {
+    match node.kind() {
+        Kind::ParenthesizedExpression => {
+            closed_number(node.as_parenthesized_expression().expression(), types, coerce)
+        }
+        Kind::NumericLiteral => node.as_numeric_literal().text().parse().ok(),
+        Kind::Identifier => {
+            let name = node.as_identifier().text();
+            if !builtin(name, types) {
+                return None;
+            }
+            match name {
+                "NaN" => Some(f64::NAN),
+                "Infinity" => Some(f64::INFINITY),
+                _ => None,
+            }
+        }
+        Kind::PrefixUnaryExpression => {
+            let unary = node.as_prefix_unary_expression();
+            match unary.operator() {
+                Kind::MinusToken => Some(-closed_number(unary.operand(), types, true)?),
+                Kind::PlusToken => closed_number(unary.operand(), types, true),
+                _ => None,
+            }
+        }
+        Kind::BinaryExpression => {
+            let binary = node.as_binary_expression();
+            let a = closed_number(binary.left(), types, false)?;
+            let b = closed_number(binary.right(), types, false)?;
+            match binary.operator_token().kind() {
+                Kind::PlusToken => Some(a + b),
+                Kind::MinusToken => Some(a - b),
+                Kind::AsteriskToken => Some(a * b),
+                Kind::SlashToken => Some(a / b),
+                Kind::PercentToken => Some(a % b),
+                _ => None,
+            }
+        }
+        Kind::CallExpression => {
+            let call = node.as_call_expression();
+            let callee = call.expression();
+            if callee.kind() != Kind::Identifier
+                || callee.as_identifier().text() != "Number"
+                || !builtin("Number", types)
+            {
+                return None;
+            }
+            match call.arguments().nodes() {
+                [] => Some(0.0),
+                [arg] => closed_number(*arg, types, true),
+                _ => None,
+            }
+        }
+        Kind::StringLiteral if coerce => {
+            let value = string_literal_value(node)?;
+            let text = value.trim_matches([' ', '\t', '\n', '\r']);
+            match text {
+                "" => Some(0.0),
+                "Infinity" | "+Infinity" => Some(f64::INFINITY),
+                "-Infinity" => Some(f64::NEG_INFINITY),
+                "NaN" => Some(f64::NAN),
+                _ if text.bytes().all(|c| c.is_ascii_digit() || b"+-.Ee".contains(&c)) => {
+                    Some(text.parse().unwrap_or(f64::NAN))
+                }
+                _ => None,
+            }
+        }
+        Kind::TrueKeyword if coerce => Some(1.0),
+        Kind::FalseKeyword | Kind::NullKeyword if coerce => Some(0.0),
+        _ => None,
+    }
+}
+
+fn numeric_builtin(node: P<Node>, types: &Types<'_>) -> Option<Expr> {
+    let call = node.as_call_expression();
+    let callee = call.expression();
+    if callee.kind() == Kind::Identifier {
+        let n = closed_number(node, types, false)?;
+        if !n.is_finite()
+            || n.fract() != 0.0
+            || n.abs() > 9_007_199_254_740_991.0
+            || n.to_bits() == (-0.0_f64).to_bits()
+        {
+            return None;
+        }
+        return Some(Expr::Num(NumExpr::Const(format!("{n:.0}").parse().ok()?)));
+    }
+    if callee.kind() != Kind::PropertyAccessExpression {
+        return None;
+    }
+    let access = callee.as_property_access_expression();
+    if access.expression().kind() != Kind::Identifier
+        || access.name().kind() != Kind::Identifier
+        || access.question_dot_token().is_some()
+    {
+        return None;
+    }
+    let name = access.expression().as_identifier().text();
+    if !matches!(name, "Object" | "Number") || !builtin(name, types) {
+        return None;
+    }
+    let value = match (name, access.name().as_identifier().text(), call.arguments().nodes()) {
+        ("Number", "isNaN", [arg]) => closed_number(*arg, types, false)?.is_nan(),
+        ("Number", "isFinite", [arg]) => closed_number(*arg, types, false)?.is_finite(),
+        ("Number", "isInteger", [arg]) => closed_number(*arg, types, false)?.fract() == 0.0,
+        ("Object", "is", [a, b]) => {
+            let a = closed_number(*a, types, false)?;
+            let b = closed_number(*b, types, false)?;
+            a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+        }
+        _ => return None,
+    };
+    Some(Expr::Bool(if value { BoolExpr::True } else { BoolExpr::False }))
+}
+
 fn lower_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
     match node.kind() {
         Kind::AwaitExpression => {
@@ -4758,6 +5524,9 @@ fn lower_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
         }
         Kind::BinaryExpression => lower_binary(node, types),
         Kind::CallExpression => {
+            if let Some(value) = numeric_builtin(node, types) {
+                return Ok(value);
+            }
             let call = node.as_call_expression();
             let callee = call.expression();
             if callee.kind() == Kind::PropertyAccessExpression {
@@ -4771,6 +5540,17 @@ fn lower_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
                     let object_name = object.as_identifier().text();
                     let method = property.as_identifier().text();
                     let args = call.arguments().nodes();
+                    if object_name == "Promise"
+                        && method == "resolve"
+                        && builtin(object_name, types)
+                        && args.len() == 1
+                    {
+                        if node.parent().is_none_or(|parent| parent.kind() != Kind::AwaitExpression)
+                        {
+                            return Err("Promise.resolve requires direct await".to_owned());
+                        }
+                        return lower_expr(args[0], types);
+                    }
                     if types.is_map(object_name) && matches!(method, "get" | "has") {
                         if args.len() != 1 {
                             return Err(format!(
@@ -5015,6 +5795,17 @@ fn lower_expr(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
             if object.kind() == Kind::Identifier && property.kind() == Kind::Identifier {
                 let object_name = object.as_identifier().text();
                 let property_name = property.as_identifier().text();
+                if !types.is_bound(object_name)
+                    && types.catches.borrow().iter().any(|name| name == object_name)
+                {
+                    return Ok(Expr::Field {
+                        name: object_name.to_owned(),
+                        field: property_name.to_owned(),
+                    });
+                }
+                if let Some(value) = enum_member(object_name, property_name, types)? {
+                    return Ok(value);
+                }
                 if let Some((temp, field_type)) =
                     types.record_field_binding(object_name, property_name)
                 {
@@ -5385,6 +6176,15 @@ fn lower_equality(
     equal: bool,
     types: &Types<'_>,
 ) -> Result<Expr, String> {
+    if left.kind() == Kind::Identifier
+        && right.kind() == Kind::Identifier
+        && let (Some(a), Some(b)) = (
+            types.allocation(left.as_identifier().text()),
+            types.allocation(right.as_identifier().text()),
+        )
+    {
+        return Ok(Expr::Bool(if (a == b) == equal { BoolExpr::True } else { BoolExpr::False }));
+    }
     let left_type = node_type(left, types);
     let right_type = node_type(right, types);
     if (left_type == Some(Type::String) || right_type == Some(Type::String))

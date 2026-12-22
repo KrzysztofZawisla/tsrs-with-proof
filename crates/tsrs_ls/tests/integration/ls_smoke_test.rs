@@ -627,3 +627,17 @@ fn proof_diagnostics_surface_in_language_service() {
     assert!(text.contains("ensures obligation failed"), "{text}");
     assert!(text.contains("\"code\":\"proof\""), "{text}");
 }
+
+#[test]
+fn exceptional_contract_alone_enables_proof_diagnostics() {
+    let source = "// @signals exception == 2\nfunction f(): number { throw 1; }\n";
+    let files = [
+        ("/tsconfig.json", r#"{"compilerOptions":{"strict":true},"files":["index.ts"]}"#),
+        ("/index.ts", source),
+    ];
+    let (ls, ctx) = setup(&files);
+    let uri = lsconv::file_name_to_document_uri("/index.ts");
+    let response = ls.provide_diagnostics(&ctx, &uri).expect("diagnostics");
+    let text = json(&response);
+    assert!(text.contains("signals obligation failed"), "{text}");
+}

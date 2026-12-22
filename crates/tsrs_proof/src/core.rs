@@ -898,7 +898,9 @@ pub fn translation_validation(program: &CoreProgram) -> Result<TranslationReport
             return Err("bytecode path does not match a source path".to_owned());
         };
         let goal = match (source_value, bytecode_value) {
-            (SymVal::Int(left), SymVal::Int(right)) => Formula::eq(left.to_lin()?, right.to_lin()?),
+            (SymVal::Int(left), SymVal::Int(right)) => {
+                BoolExpr::compare(CmpOp::Eq, left.clone(), right.clone()).to_formula()?
+            }
             (SymVal::Bool(left), SymVal::Bool(right)) => {
                 Formula::iff(left.to_formula()?, right.to_formula()?)
             }
@@ -1100,6 +1102,7 @@ fn lower_stmts_to_core(
         | Stmt::Assert(..)
         | Stmt::Assume(..)
         | Stmt::Expr(_)
+        | Stmt::Jump { .. }
         | Stmt::Break
         | Stmt::Continue => {
             Err(CoreError::Unsupported("statement is not in the core subset".to_owned()))

@@ -40,6 +40,8 @@ fn has_proof_annotations(text: &str) -> bool {
         "@trusted",
         "@total",
         "@never_panics",
+        "@signals",
+        "@no_throw",
         "@assert",
         "@assume",
         "@invariant",

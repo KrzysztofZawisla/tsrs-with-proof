@@ -1049,21 +1049,14 @@ fn for_await_of_array_literal_verifies() {
 }
 
 #[test]
-fn string_parameter_operations_are_rejected_but_pass_through_verifies() {
-    let source = "// @verified\nfunction f(s: string): number { return s.length; }\n";
+fn string_parameter_length_equality_and_pass_through_verify() {
+    let source =
+        "// @ensures result == old(s).length\nfunction f(s: string): number { return s.length; }\n";
     let report = verify_source("string.ts", source, Mode::Gradual).expect("program should lower");
-    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
-    assert!(
-        report.functions[0]
-            .errors
-            .iter()
-            .any(|error| error.contains("string parameter s is symbolic")),
-        "{:?}",
-        report.functions[0].errors
-    );
-    let equality = "// @verified\nfunction f(s: string): boolean { return s == \"a\"; }\n";
+    assert_eq!(report.verified_count(), 1, "{:?}", report.functions);
+    let equality = "// @requires s == \"a\"\n// @ensures result\nfunction f(s: string): boolean { return s == \"a\"; }\n";
     let report = verify_source("string.ts", equality, Mode::Gradual).expect("program should lower");
-    assert_eq!(report.failed_count(), 1, "{:?}", report.functions);
+    assert_eq!(report.verified_count(), 1, "{:?}", report.functions);
     let pass_through = "// @verified\nfunction id(s: string): string { return s; }\n// @verified\nfunction caller(): number { let s = id(\"a\"); let t = id(s); return 1; }\n";
     let report = verify_source("string.ts", pass_through, Mode::Gradual)
         .expect("pass-through source should lower");
@@ -1081,12 +1074,10 @@ fn string_returns_and_async_string_promises_verify() {
 }
 
 #[test]
-fn string_parameters_cannot_be_used_in_contracts() {
+fn string_identity_contracts_preserve_parameters() {
     let source =
         "// @verified\n// @ensures result == old(s)\nfunction f(s: string): string { return s; }\n";
-    let error = verify_source("string.ts", source, Mode::Gradual)
-        .expect_err("string contracts should be rejected");
-    assert!(error.contains("wrong type"), "{error}");
+    assert!(!verify_source("string.ts", source, Mode::Gradual).unwrap().has_failures());
 }
 
 #[test]
@@ -7952,7 +7943,7 @@ fn local_array_destructuring_binds_scalars_and_checks_bounds() {
 }
 
 #[test]
-fn local_immutable_records_verify_fields_and_reject_mutation_and_aliases() {
+fn local_records_verify_fields_mutation_and_aliases() {
     let inferred = "// @verified\n// @requires x == 1\n// @ensures result == 3\nfunction f(x: number): number { const p = { a: x, b: 2 }; return p.a + p.b; }\n";
     let report =
         verify_source("records.ts", inferred, Mode::Gradual).expect("record literal should lower");
@@ -7975,15 +7966,11 @@ fn local_immutable_records_verify_fields_and_reject_mutation_and_aliases() {
 
     let mutation =
         "// @verified\nfunction f(): number { let p = { a: 1 }; p.a = 2; return p.a; }\n";
-    let error = verify_source("records-mutate.ts", mutation, Mode::Gradual)
-        .expect_err("record field assignment should be rejected");
-    assert!(error.contains("assignment target"), "{error}");
+    assert!(!verify_source("records-mutate.ts", mutation, Mode::Gradual).unwrap().has_failures());
 
     let alias =
         "// @verified\nfunction f(): number { const p = { a: 1 }; const q = p; return q.a; }\n";
-    let error = verify_source("records-alias.ts", alias, Mode::Gradual)
-        .expect_err("record alias should be rejected");
-    assert!(error.contains("record variable p cannot be used as a value"), "{error}");
+    assert!(!verify_source("records-alias.ts", alias, Mode::Gradual).unwrap().has_failures());
 
     let param = "// @verified\nfunction f(p: { a: number }): number { return p.a; }\n";
     let error = verify_source("records-param.ts", param, Mode::Gradual)
@@ -8373,4 +8360,57 @@ fn no_throw_contract_checks_escaping_throws_and_calls() {
     let report = verify_source("no-throw-call-safe.ts", call_safe, Mode::Gradual)
         .expect("no_throw call to no_throw callee should verify");
     assert!(!report.has_failures(), "{:?}", report.functions);
+}
+
+#[test]
+fn extended_contracts_and_local_records() {
+    let source = include_str!("../fixtures/extensions.ts");
+    let report =
+        verify_source("extensions.ts", source, Mode::Strict).expect("lower extended fixture");
+    assert!(!report.has_failures(), "{:?}", report.functions);
+    for (before, after) in [
+        ("result == 5", "result == 3"),
+        ("exception == old(n)", "exception == old(n) + 1"),
+        ("exception == old(x)", "exception == old(x) + 1"),
+        ("2 * old(x) + 1", "2 * old(x) + 2"),
+        ("echo(\"ready\")", "echo(\"wrong\")"),
+    ] {
+        let wrong = source.replace(before, after);
+        let report =
+            verify_source("extensions.ts", &wrong, Mode::Strict).expect("lower negative case");
+        assert!(report.has_failures(), "accepted {after}");
+    }
+}
+
+#[test]
+fn extensions_reject_unmodeled_effects() {
+    for source in [
+        "function f(): number { let p = { x: 1 }; const q = p; p = { x: 2 }; return q.x; }",
+        "function f(): number { let p = { x: 1 }; p = { x: 2 }; const q = p; return q.x; }",
+        "class C { static { throw 1; } }",
+        "enum E { X = Math.random() }",
+        "function f<T>(x: T): T { return x; }",
+        "function f(x: string | number): number { return 1; }",
+        "function* values() { yield Math.random(); }",
+        "async function f(): Promise<number> { const [x] = await Promise.all([Promise.reject(1)]); return x; }",
+        "function f(): number { outer: while (true) { for (const x of [1]) break outer; } return 0; }",
+    ] {
+        assert!(lower_source("unsupported.ts", source).is_err(), "accepted {source}");
+    }
+}
+
+#[test]
+fn extended_contracts_do_not_prove_false_claims() {
+    for source in [
+        "// @signals exception == 1\nfunction f(): number { try { throw 1; } finally { throw 2; } }",
+        "// @signals exception == 1\nfunction f(): number { throw { code: 1 }; }",
+        "// @ensures result >= 0\nfunction f(x: number, y: number): number { return x*y; }",
+        "// @ensures result.length == 1\nfunction f(): string { return \"🌍\"; }",
+        "// @ensures result == old(s)\nfunction f(s: string): string { s = \"changed\"; return s; }",
+        "// @signals exception == x\nfunction fail(x: number): number { throw x; }\n// @no_throw\nfunction caller(): number { return fail(3); }",
+    ] {
+        let report =
+            verify_source("negative.ts", source, Mode::Strict).expect("lower negative fixture");
+        assert!(report.has_failures(), "accepted {source}");
+    }
 }

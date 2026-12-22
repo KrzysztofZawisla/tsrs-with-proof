@@ -92,6 +92,8 @@ pub fn trusted_base_report(program: &Program, report: &ProgramReport) -> Trusted
         notes: vec![
             "the normal tsrs checker and emitter are trusted".to_owned(),
             "the JavaScript engine and runtime are trusted".to_owned(),
+            "record allocation identities, scalar type erasure, finite generator expansion, polynomial normalization and closed IEEE-754 evaluation are trusted front-end steps".to_owned(),
+            "async proofs cover resolved values and modeled rejections only. They exclude scheduling, I/O and general thenables".to_owned(),
             "core translation validation covers the scalar expression subset; arrays, strings, loops, calls, async and runtime instrumentation rely on the normal checker/emitter or runtime checks".to_owned(),
         ],
         functions,

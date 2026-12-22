@@ -127,13 +127,13 @@ fn translation_validation_for_shadowing_let() {
 }
 
 #[test]
-fn nonlinear_multiplication_is_rejected() {
+fn nonlinear_multiplication_validates_matching_bytecode() {
     let body = mul(var("x"), var("y"));
     let program = CoreProgram {
         params: vec![("x".to_owned(), CoreType::Int), ("y".to_owned(), CoreType::Int)],
         body,
     };
-    assert!(translation_validation(&program).is_err());
+    assert!(translation_validation(&program).is_ok());
 }
 
 #[test]

@@ -1482,3 +1482,37 @@ fn arithmetic_grouping_is_preserved_by_ast_emission() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn extended_proof_runtime() {
+    let source = include_str!("../fixtures/extensions.ts");
+    let program = lower_source("extensions.ts", source).expect("lower extended fixture");
+    let js = emit_js(&program).expect("emit extended fixture");
+    if std::process::Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let checks = r#"
+import assert from "node:assert/strict";
+assert.equal(shared(), 5);
+assert.equal(box(), 6);
+assert.equal(pair(2, 4), 6);
+assert.equal(unicode().length, 2);
+assert.equal(floating(), 43);
+assert.equal(square(5), 36);
+assert.equal(ready(), "ready");
+assert.equal(await iterate(), 10);
+assert.equal(caught(), 1);
+assert.equal(payload(), 7);
+assert.equal(await promises(), 5);
+assert.equal(nested(7), 3);
+assert.equal(nested(1), 1);
+assert.equal(recover(-7), -7);
+assert.equal(forward(2), 2);
+assert.throws(() => forward(-3), e => e === -3);
+"#;
+    let output = std::process::Command::new("node")
+        .args(["--input-type=module", "-e", &format!("{js}\n{checks}")])
+        .output()
+        .expect("execute extended proof checks");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}

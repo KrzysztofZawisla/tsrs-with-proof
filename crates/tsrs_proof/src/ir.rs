@@ -145,6 +145,28 @@ impl NumExpr {
         }
     }
 
+    fn bind_strings(&self, bindings: &BTreeMap<String, StringExpr>) -> Self {
+        match self {
+            Self::StringLength(text) => {
+                if let StringExpr::Var(name) = text.as_ref()
+                    && let Some(bound) = bindings.get(name)
+                {
+                    return Self::StringLength(Box::new(bound.clone()));
+                }
+                self.clone()
+            }
+            Self::Add(a, b) => Self::add(a.bind_strings(bindings), b.bind_strings(bindings)),
+            Self::Sub(a, b) => Self::sub(a.bind_strings(bindings), b.bind_strings(bindings)),
+            Self::Mul(a, b) => Self::mul(a.bind_strings(bindings), b.bind_strings(bindings)),
+            Self::Div { left, right, span } => {
+                Self::div_at(left.bind_strings(bindings), right.bind_strings(bindings), *span)
+            }
+            Self::Neg(a) => Self::neg(a.bind_strings(bindings)),
+            Self::Await(a) => a.bind_strings(bindings),
+            _ => self.clone(),
+        }
+    }
+
     /// Convert to a linear expression, rejecting non-linear arithmetic.
     pub fn to_lin(&self) -> Result<Lin, String> {
         match self {
@@ -194,9 +216,13 @@ impl NumExpr {
             NumExpr::Index { .. } | NumExpr::DynamicIndex { .. } | NumExpr::Length { .. } => {
                 Err("array expression must be resolved before linear arithmetic".to_owned())
             }
-            NumExpr::StringLength(_) => {
-                Err("string length must be resolved before linear arithmetic".to_owned())
-            }
+            NumExpr::StringLength(value) => match value.as_ref() {
+                StringExpr::Const(text) => {
+                    Ok(Lin::constant(Rat::from_i128(crate::js_string::utf16_length(text) as i128)))
+                }
+                StringExpr::Var(name) => Ok(Lin::var(&format!("#length:{name}"))),
+                _ => Err("expected a resolved string length".to_owned()),
+            },
             NumExpr::StringMethod { .. } => {
                 Err("string method calls must be resolved before linear arithmetic".to_owned())
             }
@@ -248,6 +274,110 @@ pub enum BoolExpr {
     ArrayIndex { name: StaticOperand<String>, index: StaticOperand<usize> },
     DynamicIndex { name: StaticOperand<String>, index: Box<NumExpr>, span: SourceSpan },
     Ite { cond: Box<BoolExpr>, then_value: Box<BoolExpr>, else_value: Box<BoolExpr> },
+}
+
+// Reduce polynomial comparisons before entering the linear proof kernel. Never
+// introduce independent kernel variables for monomials or assume a product sign.
+type Polynomial = BTreeMap<Vec<String>, i128>;
+
+fn insert_term(poly: &mut Polynomial, term: Vec<String>, coefficient: i128) -> Option<()> {
+    let sum = poly.get(&term).copied().unwrap_or_default().checked_add(coefficient)?;
+    if sum == 0 {
+        poly.remove(&term);
+    } else {
+        poly.insert(term, sum);
+    }
+    (poly.len() <= 256).then_some(())
+}
+
+fn polynomial(expr: &NumExpr, fuel: &mut usize) -> Option<Polynomial> {
+    *fuel = fuel.checked_sub(1)?;
+    match expr {
+        NumExpr::Const(value) => Some(BTreeMap::from([(vec![], *value)])),
+        NumExpr::Var(name) => Some(BTreeMap::from([(vec![name.clone()], 1)])),
+        NumExpr::Await(value) => polynomial(value, fuel),
+        NumExpr::Neg(value) => {
+            let mut poly = polynomial(value, fuel)?;
+            for coefficient in poly.values_mut() {
+                *coefficient = coefficient.checked_neg()?;
+            }
+            Some(poly)
+        }
+        NumExpr::Add(a, b) | NumExpr::Sub(a, b) => {
+            let mut poly = polynomial(a, fuel)?;
+            for (term, coefficient) in polynomial(b, fuel)? {
+                insert_term(
+                    &mut poly,
+                    term,
+                    if matches!(expr, NumExpr::Sub(..)) {
+                        coefficient.checked_neg()?
+                    } else {
+                        coefficient
+                    },
+                )?;
+            }
+            Some(poly)
+        }
+        NumExpr::Mul(a, b) => {
+            let left = polynomial(a, fuel)?;
+            let right = polynomial(b, fuel)?;
+            let mut poly = BTreeMap::new();
+            for (x, a) in left {
+                for (y, b) in &right {
+                    *fuel = fuel.checked_sub(1)?;
+                    if x.len() + y.len() > 16 {
+                        return None;
+                    }
+                    let mut term = x.clone();
+                    term.extend_from_slice(y);
+                    term.sort_unstable();
+                    insert_term(&mut poly, term, a.checked_mul(*b)?)?;
+                }
+            }
+            Some(poly)
+        }
+        _ => None,
+    }
+}
+
+fn comparison_terms(op: CmpOp, left: &NumExpr, right: &NumExpr) -> Result<(Lin, Lin), String> {
+    match (left.to_lin(), right.to_lin()) {
+        (Ok(a), Ok(b)) => Ok((a, b)),
+        (Err(error), _) | (_, Err(error)) => {
+            let mut fuel = 4096;
+            let mut poly = polynomial(left, &mut fuel).ok_or_else(|| error.clone())?;
+            for (term, coefficient) in polynomial(right, &mut fuel).ok_or_else(|| error.clone())? {
+                insert_term(
+                    &mut poly,
+                    term,
+                    coefficient.checked_neg().ok_or("arithmetic overflow")?,
+                )
+                .ok_or("polynomial limit exceeded")?;
+            }
+            // A sum of nonnegative even monomials is always nonnegative.
+            // Replace only universally true comparisons, including in assumptions.
+            if matches!(op, CmpOp::Ge | CmpOp::Le)
+                && poly.iter().all(|(term, c)| {
+                    let sign = if op == CmpOp::Ge { *c >= 0 } else { *c <= 0 };
+                    sign && term.len().is_multiple_of(2)
+                        && term.as_chunks::<2>().0.iter().all(|pair| pair[0] == pair[1])
+                })
+            {
+                return Ok((Lin::zero(), Lin::zero()));
+            }
+            let mut result = Lin::zero();
+            for (term, coefficient) in poly {
+                let c = Rat::from_i128(coefficient);
+                let value = match term.as_slice() {
+                    [] => Lin::constant(c),
+                    [name] => Lin::var(name).scale(c).ok_or("arithmetic overflow")?,
+                    _ => return Err(error),
+                };
+                result = result.add(&value).ok_or("arithmetic overflow")?;
+            }
+            Ok((result, Lin::zero()))
+        }
+    }
 }
 
 impl BoolExpr {
@@ -345,6 +475,32 @@ impl BoolExpr {
         }
     }
 
+    // String equalities become propositional atoms after capture-free binding.
+    // Unknown relations stay unconstrained; equality of constants uses JS UTF-16.
+    pub(crate) fn bind_strings(&self, bindings: &BTreeMap<String, StringExpr>) -> BoolExpr {
+        let bind = |value: &StringExpr| match value {
+            StringExpr::Var(name) => bindings.get(name).cloned().unwrap_or_else(|| value.clone()),
+            _ => value.clone(),
+        };
+        match self {
+            Self::Compare(op, a, b) => {
+                Self::compare(*op, a.bind_strings(bindings), b.bind_strings(bindings))
+            }
+            Self::StringEq { left, right } => {
+                Self::StringEq { left: bind(left), right: bind(right) }
+            }
+            Self::Not(a) => Self::not(a.bind_strings(bindings)),
+            Self::And(a, b) => Self::and(a.bind_strings(bindings), b.bind_strings(bindings)),
+            Self::Or(a, b) => Self::or(a.bind_strings(bindings), b.bind_strings(bindings)),
+            Self::Iff(a, b) => Self::iff(a.bind_strings(bindings), b.bind_strings(bindings)),
+            Self::Implies(a, b) => {
+                Self::implies(a.bind_strings(bindings), b.bind_strings(bindings))
+            }
+            Self::Await(a) => a.bind_strings(bindings),
+            _ => self.clone(),
+        }
+    }
+
     /// Convert to a kernel formula, normalising negated comparisons.
     pub fn to_formula(&self) -> Result<Formula, String> {
         match self {
@@ -353,28 +509,16 @@ impl BoolExpr {
             BoolExpr::False => Ok(Formula::False),
             BoolExpr::Var(name) => Ok(Formula::bool_var(name)),
             BoolExpr::Not(value) => match value.as_ref() {
-                BoolExpr::Compare(CmpOp::Eq, left, right) => {
-                    let left = left.to_lin()?;
-                    let right = right.to_lin()?;
-                    Ok(Formula::or(
-                        Formula::lt(left.clone(), right.clone()),
-                        Formula::lt(right, left),
-                    ))
-                }
-                BoolExpr::Compare(CmpOp::Ne, left, right) => {
-                    Ok(Formula::eq(left.to_lin()?, right.to_lin()?))
-                }
-                BoolExpr::Compare(CmpOp::Lt, left, right) => {
-                    Ok(Formula::le(right.to_lin()?, left.to_lin()?))
-                }
-                BoolExpr::Compare(CmpOp::Le, left, right) => {
-                    Ok(Formula::lt(right.to_lin()?, left.to_lin()?))
-                }
-                BoolExpr::Compare(CmpOp::Gt, left, right) => {
-                    Ok(Formula::le(left.to_lin()?, right.to_lin()?))
-                }
-                BoolExpr::Compare(CmpOp::Ge, left, right) => {
-                    Ok(Formula::lt(left.to_lin()?, right.to_lin()?))
+                BoolExpr::Compare(op, left, right) => {
+                    let inverted = match op {
+                        CmpOp::Eq => CmpOp::Ne,
+                        CmpOp::Ne => CmpOp::Eq,
+                        CmpOp::Le => CmpOp::Gt,
+                        CmpOp::Lt => CmpOp::Ge,
+                        CmpOp::Ge => CmpOp::Lt,
+                        CmpOp::Gt => CmpOp::Le,
+                    };
+                    BoolExpr::Compare(inverted, left.clone(), right.clone()).to_formula()
                 }
                 other => Ok(Formula::not(other.to_formula()?)),
             },
@@ -396,8 +540,7 @@ impl BoolExpr {
                     };
                     return Ok(if value { Formula::True } else { Formula::False });
                 }
-                let left = left.to_lin()?;
-                let right = right.to_lin()?;
+                let (left, right) = comparison_terms(*op, left, right)?;
                 match op {
                     CmpOp::Eq => Ok(Formula::eq(left, right)),
                     CmpOp::Ne => Ok(Formula::or(
@@ -411,8 +554,20 @@ impl BoolExpr {
                 }
             }
             BoolExpr::Call { .. } => Err("calls are not allowed in contracts".to_owned()),
-            BoolExpr::StringEq { .. } => {
-                Err("string comparisons must be resolved before formula conversion".to_owned())
+            BoolExpr::StringEq { left, right } => {
+                if let (StringExpr::Const(a), StringExpr::Const(b)) = (left, right) {
+                    return Ok(if crate::js_string::strings_equal(a, b) {
+                        Formula::True
+                    } else {
+                        Formula::False
+                    });
+                }
+                if left == right {
+                    return Ok(Formula::True);
+                }
+                let mut operands = [format!("{left:?}"), format!("{right:?}")];
+                operands.sort();
+                Ok(Formula::bool_var(&format!("#string-eq:{operands:?}")))
             }
             BoolExpr::StringMethod { .. } => {
                 Err("string method calls must be resolved before formula conversion".to_owned())
@@ -590,6 +745,10 @@ pub enum Stmt {
     Expr(Expr),
     Break,
     Continue,
+    Jump {
+        depth: usize,
+        breaking: bool,
+    },
     Block(Vec<Stmt>),
 }
 
@@ -633,6 +792,8 @@ pub struct Function {
     pub never_panics: bool,
     #[serde(default)]
     pub no_throw: bool,
+    #[serde(default)]
+    pub signals: Vec<(BoolExpr, SourceSpan)>,
     pub line: u32,
     pub span: SourceSpan,
     #[serde(default)]
