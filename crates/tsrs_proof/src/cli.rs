@@ -179,6 +179,7 @@ fn print_cache_stats(cache: Option<&CertificateCache>, json: bool) {
 
 const USAGE: &str = "\
 usage: tsrs --proof [--proof-mode gradual|strict|off] [--proof-emit-js <out.js>]
+                   [--proof-model-ast <file.ts>]
                    [--proof-strict|--proof-no-strict] [--proof-target <target>]
                    [--proof-module <module>] [--proof-lib <lib,...>]
                    [--proof-file-path <relative.ts>]
@@ -235,6 +236,33 @@ ones whose canonical name, source name or module path contains <text>;
 
 /// Run the proof command and return a process exit code.
 pub fn run(args: &[String]) -> i32 {
+    if args.first().is_some_and(|s| s == "--proof-model-ast") {
+        let [_, path] = args else {
+            eprintln!("usage: tsrs --proof --proof-model-ast <file.ts>");
+            return 1;
+        };
+        let options = crate::compiler::ProofCompilerOptions {
+            lib: vec!["esnext".into(), "dom".into()],
+            ..Default::default()
+        };
+        match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|source| {
+            crate::compiler::with_checked_source_options(
+                path,
+                &source,
+                &options,
+                crate::lower::model_tree,
+            )
+        }) {
+            Ok(tree) => {
+                println!("{tree}");
+                return 0;
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                return 1;
+            }
+        }
+    }
     let mut refactor = false;
     let mut base = None;
     let mut head = None;

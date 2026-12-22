@@ -60,6 +60,10 @@ target/debug/tsrs --proof --proof-mode strict crates/tsrs_proof/tests/fixtures/p
 
 On POSIX use `export TSRS_PROOF_Z3="$PWD/target/proof-tools/node_modules/z3-solver"`.
 
+## Extract a model from checked source
+
+Run `node tools/proof-model.mjs input.ts --entry run --args '[true]'` for one input. Use `--all-booleans` to enumerate required Boolean parameters. For a closed module Worker launcher omit arguments. Inspect `kind`, the identity references, FIFO events and promise outcomes, or the worker graph and `completion` verdict. An extracted trace is evidence for one execution. A successful extraction can still report a blocked worker or a rejected promise. For model limits and data reconstruction see “Derive models from TypeScript” in `docs/PROOF.md`.
+
 ## Check projects, CI policy and API changes
 
 Adjust the source directory and entry module. Consult `docs/proof/quality.md` when interpreting results. Replace the illustrative 80% threshold with the project's requirement.

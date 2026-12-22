@@ -1,5 +1,8 @@
 # Repository scripts
 
+For [source-derived proof models](../docs/PROOF.md#derive-models-from-typescript)
+run `node tools/proof-model.mjs file.ts --entry functionName` after building the fork.
+
 Run tooling from the repository root with Vite+ (`vp`), which manages Node.js 24 and the pinned pnpm version in `package.json`. All Python tooling has been migrated to native JavaScript; shell orchestration and the existing TypeScript generators remain. The JavaScript tools use Node's standard library.
 
 `vp run` opens the task selector. Use `vp run <name>` to run a command; arguments follow its name directly. For example:

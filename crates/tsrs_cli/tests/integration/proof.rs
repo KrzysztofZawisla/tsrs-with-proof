@@ -1,6 +1,29 @@
 use std::process::Command;
 
 #[test]
+fn proof_model_tree_preserves_operations_and_rejects_type_errors() {
+    let c = ProductCheck::new("model-tree");
+    let file = c.0.join("model.ts");
+    std::fs::write(&file, "export function demo() {\n const a = {x: 0};\n queueMicrotask(() => { a.x++; });\n return a;\n}").unwrap();
+    let run = || c.invoke(&["--proof-model-ast", "model.ts"]);
+    let output = run();
+    assert!(output.status.success(), "{output:?}");
+    let tree = String::from_utf8(output.stdout).unwrap();
+    for field in [
+        r#""schema":1"#,
+        r#""text":"const""#,
+        r#""text":"queueMicrotask""#,
+        r#""line":3"#,
+        r#""op":"PlusPlusToken""#,
+    ] {
+        assert!(tree.contains(field), "{tree}");
+    }
+    std::fs::write(file, "const invalid: number = 'text';").unwrap();
+    let invalid = run();
+    assert!(!invalid.status.success() && invalid.stdout.is_empty(), "{invalid:?}");
+}
+
+#[test]
 fn proof_cli_verifies_basic_fixture() {
     let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../tsrs_proof/tests/fixtures/basic.ts");
     let output = Command::new(env!("CARGO_BIN_EXE_tsrs"))

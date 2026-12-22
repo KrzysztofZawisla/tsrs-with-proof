@@ -2001,6 +2001,70 @@ fn header_impl(
     })
 }
 
+// A checked, versioned tree for the Node model extractor. Retain all child
+// kinds, including unsupported syntax, so no effect disappears on export.
+pub(crate) fn model_tree(file: P<SourceFile>) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    fn visit(
+        file: P<SourceFile>,
+        node: P<Node>,
+        depth: usize,
+    ) -> Result<serde_json::Value, String> {
+        if depth > 192 {
+            return Err("model tree depth budget exceeded".into());
+        }
+        let span = source_span(file, node);
+        let mut children = Vec::new();
+        let mut result = Ok(());
+        node.for_each_child(&mut |child| {
+            match visit(file, child, depth + 1) {
+                Ok(value) => children.push(value),
+                Err(e) => result = Err(e),
+            }
+            result.is_err()
+        });
+        result?;
+        let mut value =
+            json!({"kind":format!("{:?}",node.kind()),"line":span.line,"column":span.column});
+        value["children"] = serde_json::Value::Array(children);
+        if tsrs_ast::is_type_node(node) {
+            value["typeOnly"] = json!(true);
+        }
+        match node.kind() {
+            Kind::Identifier => value["text"] = json!(node.as_identifier().text()),
+            Kind::StringLiteral => value["text"] = json!(node.as_string_literal().text()),
+            Kind::NumericLiteral => value["text"] = json!(node.as_numeric_literal().text()),
+            Kind::PrefixUnaryExpression => {
+                value["op"] = json!(format!("{:?}", node.as_prefix_unary_expression().operator()));
+            }
+            Kind::PostfixUnaryExpression => {
+                value["op"] = json!(format!("{:?}", node.as_postfix_unary_expression().operator()));
+            }
+            Kind::VariableDeclarationList => {
+                let flags = node.flags() & tsrs_ast::NodeFlags::BlockScoped;
+                value["text"] = json!(if flags == tsrs_ast::NodeFlags::Let {
+                    "let"
+                } else if flags == tsrs_ast::NodeFlags::Const {
+                    "const"
+                } else {
+                    "unsupported"
+                });
+            }
+            _ => {}
+        }
+        Ok(value)
+    }
+    let body = file
+        .statements
+        .nodes()
+        .iter()
+        .map(|&n| visit(file, n, 0))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut tree = json!({"schema":1});
+    tree["body"] = serde_json::Value::Array(body);
+    Ok(tree)
+}
+
 fn source_span(file: P<SourceFile>, node: P<Node>) -> SourceSpan {
     let start = tsrs_scanner::get_token_pos_of_node(node, file, false);
     let end = node.end().source_offset().unwrap_or(start).max(start);

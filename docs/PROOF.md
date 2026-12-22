@@ -881,6 +881,143 @@ Supply an async `checkpoint` alongside `finish` to drain host work between
 jobs. The helper does not control timers, I/O or the native event loop.
 Neither helper issues a static proof verdict.
 
+#### Derive models from TypeScript
+
+Run `cargo build --profile dev -p tsrs_cli -p tsrs_testrunner` first. The Node
+front end uses `target/debug/tsrs --proof --proof-model-ast file.ts` to obtain
+a checked syntax tree with source coordinates. Pass `--bin` for another local
+build of this fork. The checker uses strict ESNext and DOM libraries in a
+virtual filesystem. The model interpreter reads syntax. It never imports
+or evaluates the input module as a Node program.
+
+```sh
+node tools/proof-model.mjs crates/tsrs_proof/tests/fixtures/thenables.ts --entry deferred
+```
+
+The JSON distinguishes successful extraction (`modeled`) from an unsupported
+operation, compiler error or exhausted budget (`inconclusive`, nonzero exit).
+Check the result kind and any property verdict separately. For example, an
+accurately modeled worker deadlock has a complete graph and a failing
+`completion` verdict. An execution trace can finish with a pending promise.
+The command does not issue proof certificates or increase proof coverage.
+
+Save this example as `target/reservation.ts`.
+
+```ts
+export async function reserve(available: boolean) {
+  const box: any = { stock: 1 };
+  const alias = box;
+  alias.self = box;
+  const request = {
+    then(ok: any, fail: any) {
+      queueMicrotask(() => {
+        if (available) ok(alias);
+        else fail(box);
+        fail(0);
+      });
+    }
+  };
+  try {
+    const item = await (request as any);
+    item.stock--;
+  } catch (reason) {
+    box.failed = reason === box;
+  }
+  return alias;
+}
+```
+
+```sh
+node tools/proof-model.mjs target/reservation.ts --entry reserve --args '[true]'
+node tools/proof-model.mjs target/reservation.ts --entry reserve --all-booleans
+```
+
+The first invocation follows one input. The second enumerates the Cartesian
+product of all required Boolean parameters in a fresh environment per case.
+This covers both parameter choices for this example. The modeled environment
+has one FIFO microtask queue and standard builtins. The job log includes
+registration, dispatch, adoption, ignored late settlers and heap writes.
+Object IDs are local to one execution. The final heap is captured after
+the queue drains, including mutations after the entry function returned.
+
+```js
+import { deriveModels, modelHeap } from "./tools/proof-runtime.mjs";
+const report = deriveModels("target/reservation.ts", { entry: "reserve", allBooleans: true });
+if (report.kind !== "boolean-domain") throw Error(JSON.stringify(report));
+for (const run of report.cases) {
+  const p = run.promises.find(p => p.id === run.result.ref);
+  if (p.state !== "fulfilled") throw Error(p.state);
+  const [box] = modelHeap(run, [p.value]);
+  console.log(run.inputs[0], box === box.self, box.stock);
+}
+```
+
+Use the programmatic `args` option for aliased or cyclic inputs. CLI JSON
+cannot express those directly. The interpreter copies ordinary input data
+with one identity map. Use `modelHeap(run, [run.result, ...run.inputs])` to
+reconstruct synchronous data roots together for `equivalentHeaps` or
+`disjointHeaps`. References, arrays, Map keys, Set entries, signed zero,
+undefined and NaN survive the JSON round trip. Reconstruction refuses
+reachable functions, accessors and promise objects. Select the fulfillment
+or rejection value explicitly. Use `--entry '<module>'` for initialization
+alone and inspect `bindings`. With one function declaration the default
+entry calls it after initialization.
+
+The interpreter handles lexical bindings, closures, ordinary object literals,
+method calls, simple getters, array elements, selected Map and Set operations,
+branches, while and counted let loops, live for-of iteration over standard
+arrays, Maps and Sets with a single lexical binding, try/catch/finally, async functions,
+await, queueMicrotask, new Promise, resolve, reject, then, catch and array
+inputs to all, race, any and allSettled. An AggregateError from a failed
+any is unsupported. Unsupported syntax reached on a path stops extraction.
+Examples include arbitrary imports, classes, Proxy traps, host I/O, timers,
+prototype modification and dynamic code. Type assertions are erased.
+Assume strict module semantics and valid runtime inputs for the selected
+signature. The default `--limit 10000` bounds interpreter steps across cases
+or states in a worker product. An incomplete graph cannot certify completion.
+
+For closed queue-only functions, extraction also produces a finite grammar
+of unconditional registrations. For example,
+`export function grow() { queueMicrotask(grow); queueMicrotask(grow); }`
+has a reachable production cycle. The result has `kind: "fifo"` and
+`fifo.drains: false`, even though no finite trace drains this queue.
+Each rule appends finitely many jobs and FIFO eventually dispatches every
+job at a finite position. This argument applies to the recognized named
+functions and closed arrow callbacks. General state-dependent recursion
+uses the bounded interpreter.
+
+**Workers.** Save the launcher as `target/start.ts` and the handler as
+`target/increment.ts`. Use a directory with no conflicting files.
+
+```ts
+export function start() {
+  const data = new SharedArrayBuffer(4);
+  const a = new Worker(new URL("./increment.ts", import.meta.url), { type: "module" });
+  const b = new Worker(new URL("./increment.ts", import.meta.url), { type: "module" });
+  a.postMessage(data);
+  b.postMessage(data);
+}
+```
+
+```ts
+self.onmessage = (event: MessageEvent<SharedArrayBuffer>) => {
+  const view = new Int32Array(event.data);
+  Atomics.add(view, 0, 1);
+};
+```
+
+Run `node tools/proof-model.mjs target/start.ts --entry start`. The two
+agents each increment the same cell. The extractor reads local TypeScript
+worker modules below the launcher directory, recognizes one posted shared
+buffer per worker and translates straight-line Atomics operations into the
+[worker model](#worker-memory-operations). It assumes successful module
+loading, delivery, and a shared zero-initialized buffer of whole Int32 words.
+It explores instruction interleavings. Browser startup, transfer lists,
+arbitrary message protocols and non-atomic races are outside this model.
+For a file of standalone worker functions with one integer view argument
+use `--workers writer,reader --shared '[0,0]'` instead. Repeated names create
+distinct agents. Registers are local to each agent.
+
 #### Concrete graph and temporal checks
 
 The static `@collections` predicate `separated(a,b,...)` requires two or more object roots

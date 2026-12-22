@@ -4,6 +4,7 @@
 import { isDeepStrictEqual, types } from "node:util";
 
 export { checkLtl } from "./proof-ltl.mjs";
+export { deriveModels, modelHeap } from "./proof-model.mjs";
 export { equivalentHeaps, disjointHeaps } from "./proof-graphs.mjs";
 export { equivalentRegularHeaps, separateRegularHeap } from "./proof-regions.mjs";
 export { checkUnboundedQueue, checkThenable } from "./proof-fifo.mjs";

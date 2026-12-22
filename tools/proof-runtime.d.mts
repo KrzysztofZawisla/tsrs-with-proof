@@ -1,3 +1,6 @@
+export { deriveModels, modelHeap } from "./proof-model.mjs";
+export type { ModelOptions, ModelValue, ExecutionModel, DerivedModel } from "./proof-model.mjs";
+
 /** Identity numbers are scoped to one heapSession. */
 export interface HeapRef { readonly ref: number }
 export interface HeapSymbol { readonly symbol: number; readonly description: string | undefined }
