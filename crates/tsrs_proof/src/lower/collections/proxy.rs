@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 
 #[derive(Clone)]
 pub(super) struct Proxy {
+    file: P<super::SourceFile>,
     pub(super) target: Term,
     pub(super) handler: Option<Term>,
     captures: BTreeMap<String, Term>,
@@ -54,6 +55,9 @@ impl Builder {
                 p.captures.entry(name.into()).or_insert_with(|| v.clone());
             }
             for m in &mut self.methods {
+                if m.node.kind() == Kind::FunctionDeclaration {
+                    continue;
+                }
                 m.captures.entry(name.into()).or_insert_with(|| v.clone());
             }
         }
@@ -167,7 +171,17 @@ impl Builder {
             return Err("expected Proxy(target, handler)".into());
         };
         let live = if handler.kind() == Kind::ObjectLiteralExpression {
-            if live_handler(*handler) { Some(self.dynamic_literal(st, *handler)?) } else { None }
+            if live_handler(*handler)
+                || handler.as_object_literal_expression().properties().nodes().iter().any(|p| {
+                    p.kind() == Kind::ShorthandPropertyAssignment
+                        || (p.kind() == Kind::PropertyAssignment
+                            && p.as_property_assignment().initializer().kind() == Kind::Identifier)
+                })
+            {
+                Some(self.dynamic_literal(st, *handler)?)
+            } else {
+                None
+            }
         } else {
             let h = self.expr(st, *handler)?;
             if !matches!(h.0, Ty::Dynamic | Ty::Opaque) {
@@ -235,7 +249,10 @@ impl Builder {
             .filter(|(name, v)| self.capturable(name, v))
             .map(|(name, v)| (name.clone(), v.clone()))
             .collect();
-        self.proxies.insert(proxy.1.clone(), Proxy { target, handler: live, captures, traps });
+        self.proxies.insert(
+            proxy.1.clone(),
+            Proxy { file: self.file, target, handler: live, captures, traps },
+        );
         Ok(proxy)
     }
     fn execute_trap(
@@ -248,13 +265,10 @@ impl Builder {
     ) -> Result<Term> {
         // Expand a complete re-entry. A further cycle is a proof
         // obligation, never an assumed successful return.
-        if self
-            .active_traps
-            .iter()
-            .filter(|(id, t)| id == &receiver.1 && t.pos() == trap.pos())
-            .count()
-            >= 2
-            && annotations_for_node(self.file, trap).is_empty()
+        if self.active_traps.iter().filter(|(id, t)| id == &receiver.1 && *t == trap).count() >= 2
+            && !annotations_for_node(self.file, trap)
+                .iter()
+                .any(|a| a.kind == AnnotationKind::Decreases)
         {
             self.check(st, "false");
             st.path = "false".into();
@@ -290,7 +304,10 @@ impl Builder {
             return Err("cannot assign a captured proxy binding".into());
         }
         let anns = annotations_for_node(self.file, trap);
-        if !anns.is_empty() {
+        if anns.iter().any(|a| a.kind == AnnotationKind::Decreases) {
+            if trap.kind() == Kind::FunctionDeclaration {
+                return Err("use a measured method for trap induction".into());
+            }
             let measures =
                 anns.iter().filter(|a| a.kind == AnnotationKind::Decreases).collect::<Vec<_>>();
             let [measure] = measures.as_slice() else {
@@ -340,14 +357,14 @@ impl Builder {
             if self.trap_layouts.is_empty() {
                 self.method_bound = self.methods.len();
             }
-            let template = self.fresh_sites(&local, trap, &anns)?;
+            let template = self.fresh_sites(&local, trap)?;
             self.fresh.push(template);
             if !self.stable_layout(&local) {
                 return Err("recursive dispatch needs a finite set of stable methods".into());
             }
             if !self.trap_layouts.iter().any(|(id, t, layout)| {
                 id == &receiver.1
-                    && t.pos() == trap.pos()
+                    && *t == trap
                     && self.same_layout(layout, &local.shapes, self.method_bound)
             }) {
                 // Quantify over fresh arguments of the internal method, keeping
@@ -421,23 +438,7 @@ impl Builder {
             self.fresh.pop();
             return result;
         }
-        let mark = self.errors.len();
-        self.active_traps.push((receiver.1.clone(), trap));
-        let post = std::mem::take(&mut self.post);
-        self.exits.push(Vec::new());
-        if body.kind() == Kind::Block {
-            for exit in self.block(local, body)? {
-                self.finish(exit, missing())?;
-            }
-        } else {
-            let value = self.effect(&mut local, body)?;
-            self.finish(local, value)?;
-        }
-        let exits = self.exits.pop().ok_or("missing trap frame")?;
-        self.post = post;
-        self.active_traps.pop();
-        self.unwind(mark, st);
-        self.join(st, exits)
+        self.run_callback(st, local, receiver, trap, &anns)
     }
     pub(super) fn data_key(value: &str) -> String {
         let mut out = format!("(or (symbolKey {value}) (and ((_ is txt) {value})");
@@ -680,7 +681,10 @@ impl Builder {
             None
         };
         args.insert(0, proxy.target.clone());
+        let file = method.map_or(proxy.file, |id| self.methods[id].file);
+        let outer_file = std::mem::replace(&mut self.file, file);
         let result = self.execute_trap(st, r, trap, &args, method)?;
+        self.file = outer_file;
         let value = result.js()?;
         // Invariants inspect the target *after* the handler has run.
         let fixed = Self::fixed_accessors(st, &proxy.target)?;

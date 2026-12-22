@@ -318,7 +318,7 @@ They apply to every invocation of that operation through the specified
 input and its direct aliases, across keys and receivers. Include all
 effects of lookup, forwarding, callbacks and reentry. A contract on a
 getter that retrieves a trap does not constrain the subsequent trap
-call. The checker does not verify external implementations or termination.
+call. The checker cannot establish these premises from opaque code or prove its termination.
 
 ```ts
 // @requires isExternalAccessor(read)
@@ -339,6 +339,49 @@ operation. Omitting either leaves that aspect unrestricted.
 | `externalNoThrow(h, "set")` | Normal completion with an unspecified valid result. |
 | `externalReturns(h, "get", v)` | Normal completion with the entry value of `v` for get or apply. |
 | `externalThrows(h, "get", e)` | Exceptional completion with the entry value of `e`. |
+
+#### Checking callback implementations
+
+When source is available, pass a named synchronous `@collections` function
+as a handler method or as a getter or setter in a descriptor. In project
+mode, a named import can refer to an implementation in another input
+file, including through an alias or re-export. The checker uses the
+resolved declaration and its own module for annotations. A parameter
+with the same spelling remains an input. An imported callback must be
+available to the project checker. Nested imports from within the
+callback and cross-module recursive helper summaries are unsupported.
+
+```ts
+// @collections
+// @ensures externalStores(t, "x", t)
+// @ensures result === t
+export function read(t: { x: unknown, y: unknown }): object {
+  t.x = t;
+  return t;
+}
+
+// @collections
+// @ensures result && sameValue(t.y, old(t.y))
+export function run(t: { x: unknown, y: unknown }): boolean {
+  const p = new Proxy(t, { get: read });
+  const value = p.x;
+  return value === t && t.x === t;
+}
+```
+
+In `@ensures` and `@signals`, `externalReadsOnly()`,
+`externalWrites(t, "x", other, "y")` and `externalStores(t, "x", v)`
+are obligations on the implementation. They compare the final heap
+with the entry heap, allowing only the declared record fields to differ.
+`externalStores` also requires the specified entry value in the final
+field. Aliases see the same slot. Sizes, insertion order, prototype
+links, descriptor layouts and pre-existing captured cells must match.
+This checks net effects at each exit. Temporary writes restored before
+exit can pass, and even private allocations can prevent a proof.
+Use ordinary predicates on `result` or `exception` for the completion
+value. At a call the checker executes the body symbolically on the actual
+arguments, checks its contract and propagates throws to the caller.
+The same exit checks apply to annotated local accessors and traps.
 
 #### Recursive traps and exceptional exits
 
@@ -380,8 +423,31 @@ location with the declaring scope. A write remains visible across
 normal returns, exceptions and subsequent reassignments. Measured calls
 generalize cell values, so specify any required final value in the
 postcondition. Summarized closures can capture the target, handler and
-outer bindings, including shared cells. Arbitrary frame-local captures,
-changing accessor layouts during induction and merging incompatible
+outer bindings, including shared cells.
+
+[Escaping frames](../crates/tsrs_proof/tests/fixtures/frame-effects.ts)
+allow a fresh trap to retain an initialized local `let`, `const` or a
+parameter from a recursive invocation. The location remains live after
+the call returns or throws. The induction hypothesis abstracts the
+contents of escaped cells. Use a postcondition such as
+`trapCapture(this, "get", "cell") === t` to establish a value. A chain
+of new functions can retain its predecessors, as in `history`, without
+an allocation count or recursion depth in the proof.
+
+By default, closures installed on the same exit share a location for
+each captured local name. To distinguish different frames or blocks,
+use the optional fourth argument. For example,
+`freshTrap(this, "get", 1, 1)` and `freshTrap(this, "set", 1, 2)`
+require independent locations for locals with the same name. The
+numbers label sharing groups, not stack depths. The checker validates
+the pattern in both directions. Outer variables keep their original
+locations. Direct assignments to `this.get` and `this["get"]` are
+recognized, even for temporary replacements during recursion.
+
+The static set of function bodies and tracked handler slots must still
+be finite. Proofs do not enumerate arbitrary chains of saved functions,
+execute dynamically generated source or infer unknown captured values.
+Changing accessor layouts during induction and merging incompatible
 layouts at a call join remain unsupported.
 
 Use stable parameter bindings and the original receiver for measured

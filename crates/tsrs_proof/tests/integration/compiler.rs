@@ -950,3 +950,53 @@ fn restricted_for_in_verifies_and_emits_publicly() {
         emit_js("forin.ts", &typescript).expect("for-in source should emit JavaScript");
     assert!(javascript.contains("function keys"), "{javascript}");
 }
+
+#[test]
+fn imported_handler_uses_defining_module_and_checks_writes() {
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    let lib = r#"
+        // @collections
+        // @ensures externalStores(t, "x", t)
+        // @ensures result === t
+        export function read(t: {x: unknown, y: unknown}): object {
+            t.x = t;
+            return t;
+        }
+    "#;
+    let entry = r#"
+        import {lookup as load} from "./api";
+        // @collections
+        // @ensures result === false
+        function read(): boolean { return false; }
+        // @collections
+        // @ensures result && sameValue(t.y, old(t.y))
+        export function run(t: {x: unknown, y: unknown}): boolean {
+            const p = new Proxy(t, {get: load});
+            const v = p.x;
+            return v === t && t.x === t;
+        }
+    "#;
+    let check = |body: &str| {
+        verify_project(
+            &[
+                project_file("ops.ts", body),
+                project_file("api.ts", "export {read as lookup} from './ops';"),
+                project_file("entry.ts", entry),
+            ],
+            "entry.ts",
+            Mode::Strict,
+            &ProofCompilerOptions::default(),
+        )
+        .unwrap()
+    };
+    let report = check(lib);
+    assert!(!report.has_failures(), "{report:?}");
+    let bad = check(&lib.replace("t.x = t;", "t.x = t; t.y = t;"));
+    assert!(bad.has_failures());
+    assert!(
+        bad.functions.iter().any(|f| f.name == "run" && f.status == FunctionStatus::Failed),
+        "{bad:?}"
+    );
+}

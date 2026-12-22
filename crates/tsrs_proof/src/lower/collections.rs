@@ -190,7 +190,10 @@ struct Iteration {
     breaks: Vec<State>,
     continues: Vec<State>,
 }
+pub(super) type Sources = BTreeMap<String, (P<SourceFile>, P<Node>)>;
 struct Builder {
+    imports: Sources,
+    root_file: P<SourceFile>,
     effects: BTreeMap<(String, String), external::Effect>,
     proxies: BTreeMap<String, proxy::Proxy>,
     active_traps: Vec<(String, P<Node>)>,
@@ -710,6 +713,16 @@ impl Builder {
                 ("prototypeOf", [arg]) => {
                     let r = self.expr(st, *arg)?;
                     return self.parent_of(st, &r);
+                }
+                ("externalReadsOnly" | "externalWrites" | "externalStores", args) => {
+                    return self.verify_frame(st, &name, args);
+                }
+                ("trapCapture", [h, key, name]) => {
+                    let handler = self.expr(st, *h)?;
+                    let key = self.property_key(st, *key)?.1;
+                    let name =
+                        string_literal_value(*name).ok_or("expected literal capture name")?;
+                    return self.trap_capture(st, &handler, &key, &name);
                 }
                 ("freshTrap", args) => return self.fresh_trap(st, args),
                 ("trapIs", args) => return self.trap_is(st, args),
@@ -1650,6 +1663,9 @@ impl Builder {
             local.env.insert(id, self.expr(caller, arg)?);
         }
         if let Some(a) = anns.iter().find(|a| a.kind == AnnotationKind::Decreases) {
+            if self.file != self.root_file {
+                return Err("cross-module recursive helper requires a local proof".into());
+            }
             if self.trap_rank.is_some() {
                 return Err("measured trap cannot use a separate recursive function summary".into());
             }
@@ -2202,10 +2218,11 @@ fn single(file: P<SourceFile>, n: P<Node>) -> Result<P<Node>> {
     single(file, *stmt)
 }
 
+fn mentions(n: P<Node>, name: &str) -> bool {
+    (n.kind() == Kind::Identifier && n.as_identifier().text() == name)
+        || n.for_each_child(&mut |c| mentions(c, name))
+}
 fn captured(n: P<Node>, name: &str) -> bool {
-    fn mentions(n: P<Node>, name: &str) -> bool {
-        ident(n).as_deref() == Ok(name) || n.for_each_child(&mut |c| mentions(c, name))
-    }
     if matches!(
         n.kind(),
         Kind::ArrowFunction
@@ -2233,6 +2250,7 @@ pub(super) fn lower(
     node: P<Node>,
     file: P<SourceFile>,
     anns: &[Annotation],
+    imports: &Sources,
 ) -> Result<Vec<String>> {
     // Prove the reachable induction hypotheses separately. This work list
     // handles mutually recursive functions without unfolding a call stack.
@@ -2246,7 +2264,7 @@ pub(super) fn lower(
         }
         let annotations =
             if current == node { anns.to_vec() } else { annotations_for_node(file, current) };
-        queries.push(obligations(current, file, &annotations, &mut pending)?);
+        queries.push(obligations(current, file, &annotations, &mut pending, imports)?);
     }
     Ok(queries)
 }
@@ -2255,12 +2273,15 @@ fn obligations(
     file: P<SourceFile>,
     anns: &[Annotation],
     pending: &mut Vec<P<Node>>,
+    imports: &Sources,
 ) -> Result<String> {
     if is_async_function(node) || node.as_function_declaration().asterisk_token().is_some() {
         return Err("symbolic collections require synchronous functions".into());
     }
     let f = node.as_function_declaration();
     let mut b = Builder {
+        imports: imports.clone(),
+        root_file: file,
         effects: BTreeMap::new(),
         proxies: BTreeMap::new(),
         active_traps: Vec::new(),

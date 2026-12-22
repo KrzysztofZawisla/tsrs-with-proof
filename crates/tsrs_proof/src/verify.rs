@@ -108,7 +108,7 @@ pub fn trusted_base_report(program: &Program, report: &ProgramReport) -> Trusted
             }
         }
         if function.arithmetic == crate::ir::Arithmetic::Collections {
-            assumptions.push("ordinary mutable collections, input records with writable configurable data properties and Object.prototype unless an ordinary extensible prototype graph is declared, standard builtins, synchronous external calls preserve modeled object kinds and input representation and satisfy declared write and completion premises, no resource exhaustion".to_owned());
+            assumptions.push("ordinary mutable collections, input records with writable configurable data properties and Object.prototype unless an ordinary extensible prototype graph is declared, standard builtins, opaque synchronous calls preserve modeled object kinds and input representation and satisfy external @requires premises, no resource exhaustion".to_owned());
         }
         if function.finite {
             assumptions.push(

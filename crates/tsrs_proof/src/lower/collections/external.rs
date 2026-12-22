@@ -42,6 +42,112 @@ enum Outcome {
 }
 
 impl Builder {
+    // In a postcondition the footprint is a proof obligation. Reconstruct
+    // the allowed final heap from the entry snapshot, accounting for
+    // aliases by address. No new assumptions are added to the path.
+    pub(super) fn verify_frame(
+        &mut self,
+        st: &State,
+        name: &str,
+        args: &[super::P<super::Node>],
+    ) -> Result<Term> {
+        let width = match (name, args) {
+            ("externalReadsOnly", []) => 2,
+            ("externalWrites", [_, _, ..]) if args.len().is_multiple_of(2) => 2,
+            ("externalStores", [_, _, _]) => 3,
+            _ => return Err("expected a frame postcondition on ordinary records".into()),
+        };
+        let entry = self.entry.clone();
+        let mut heap = entry.heap.clone();
+        for pair in args.chunks(width) {
+            let t = entry.binding(&ident(pair[0])?).ok_or("missing frame target")?;
+            if t.0 != Ty::Record || pair[1].kind() != Kind::StringLiteral {
+                return Err("expected an ordinary record and literal field".into());
+            }
+            let key = self.property_key(&entry, pair[1])?.1;
+            let value = if width == 3 {
+                self.expr(&entry, pair[2])?.js()?
+            } else {
+                format!("(select {} {key})", st.cells(t))
+            };
+            let addr = t.address();
+            heap = self.define(
+                "Heap",
+                &format!("(store {heap} {addr} (store (select {heap} {addr}) {key} {value}))"),
+            );
+        }
+        let mut equal = vec![
+            format!("(= {heap} {})", st.heap),
+            format!("(= {} {})", entry.links, st.links),
+            format!("(= {} {})", entry.sizes, st.sizes),
+            format!("(= {} {})", entry.order, st.order),
+            format!("(= {} {})", entry.base_order, st.base_order),
+            (entry.shapes == st.shapes).to_string(),
+        ];
+        for (id, v) in &entry.lexical {
+            let after = st.lexical.get(id).ok_or("lost lexical cell")?;
+            equal.push(format!("(= {} {})", v.js()?, after.js()?));
+        }
+        Ok(Term(Ty::Bool, format!("(and {})", equal.join(" "))))
+    }
+    // A concrete callback is checked on the actual receiver and arguments.
+    // Preserve exceptions for the enclosing catch after checking @signals.
+    pub(super) fn run_callback(
+        &mut self,
+        caller: &mut State,
+        mut local: State,
+        receiver: &Term,
+        node: super::P<super::Node>,
+        anns: &[Annotation],
+    ) -> Result<Term> {
+        let body = node.body().ok_or("missing callback body")?;
+        let mark = self.errors.len();
+        let post = std::mem::take(&mut self.post);
+        let outer = if anns.is_empty() {
+            None
+        } else {
+            let outer = std::mem::replace(&mut self.entry, local.clone());
+            self.spec = true;
+            for a in anns {
+                match a.kind {
+                    AnnotationKind::Requires => {
+                        let ok = self.cond(&local, formula(&a.text)?)?;
+                        self.check(&local, &ok);
+                        local.path = self.define("Bool", &format!("(and {} {ok})", local.path));
+                    }
+                    AnnotationKind::Ensures => self.post.push(formula(&a.text)?),
+                    AnnotationKind::Collections | AnnotationKind::Signals => {}
+                    _ => return Err("expected synchronous callback contract".into()),
+                }
+            }
+            if self.post.is_empty() {
+                return Err("callback contract needs @ensures".into());
+            }
+            self.spec = false;
+            Some(outer)
+        };
+        self.active_traps.push((receiver.1.clone(), node));
+        self.exits.push(Vec::new());
+        if body.kind() == Kind::Block {
+            for exit in self.block(local, body)? {
+                self.finish(exit, Term(Ty::Js, "undef".into()))?;
+            }
+        } else {
+            let result = self.effect(&mut local, body)?;
+            self.finish(local, result)?;
+        }
+        let exits = self.exits.pop().ok_or("missing callback frame")?;
+        self.active_traps.pop();
+        self.post = post;
+        if let Some(outer) = outer {
+            let errors = self.errors[mark..].to_vec();
+            self.check_signals(mark, anns)?;
+            self.errors.extend(errors);
+            self.entry = outer;
+        }
+        self.unwind(mark, caller);
+        self.join(caller, exits)
+    }
     // Only standalone entry premises can authorize stronger summaries.
     // They describe the complete synchronous operation, including reentry.
     pub(super) fn effect_clause(&mut self, st: &State, n: super::P<super::Node>) -> Result<bool> {

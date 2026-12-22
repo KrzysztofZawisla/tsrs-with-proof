@@ -1007,3 +1007,57 @@ fn shared_closures_and_external_footprints() {
         "counterexample",
     );
 }
+
+#[test]
+fn escaping_frames_and_checked_effects() {
+    let src = include_str!("../fixtures/frame-effects.ts");
+    let js = tsrs_proof::compiler::emit_js("frame-effects.ts", src).unwrap();
+    run_effects_js(
+        &js,
+        r"
+        const token={};
+        for(const n of [0,1,3,200]){
+            const bag=()=>({items:Array(n)});
+            if(!escapeFrame(bag(),token))throw Error('shared frame');
+            if(!escapedThrow(bag()))throw Error('exception');
+            if(!separateFrames(bag(),token))throw Error('separate locations');
+            if(!history(bag()))throw Error('closure chain');
+        }
+        const t={x: 0,y: token};
+        if(!verifyCallbacks(t)||t.x!==t||t.y!==token)throw Error('source effects');
+    ",
+    );
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    verified(src, 8);
+    let case = |name: &str| src.split("// @collections").find(|s| s.contains(name)).unwrap();
+    let shared = case("function escapeFrame(");
+    let separate = case("function separateFrames(");
+    for bad in [
+        shared.replace("second === token", "second !== token"),
+        shared.replace("cell = v;", "cell = false;"),
+        shared.replace("cell: unknown = t;", "cell: unknown = false;"),
+        separate.replace("\"set\", 1, 2", "\"set\", 1, 1"),
+        case("function history(").replace("older !== current", "older === current"),
+    ] {
+        rejected(
+            &format!("interface Bag {{items: unknown[]}}\n// @collections{bad}"),
+            "counterexample",
+        );
+    }
+    let get = case("function checkedGet(");
+    let fail = case("function checkedFailure(");
+    for bad in [
+        get.replace("target.x = target;", "target.y = target; target.x = target;"),
+        get.replace("target.x = target;", "target.x = false;"),
+        fail.replace("target.x = target;", "target.y = target;"),
+        fail.replace("throw target;", "throw false;"),
+        get.replace("externalStores(target, \"x\", target)", "externalReadsOnly()"),
+    ] {
+        rejected(
+            &format!("interface Pair {{ x:unknown; y:unknown }}\n// @collections{bad}"),
+            "counterexample",
+        );
+    }
+}

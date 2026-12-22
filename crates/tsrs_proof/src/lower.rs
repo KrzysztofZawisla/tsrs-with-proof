@@ -789,7 +789,7 @@ pub fn lower_module_project(
             }
             match statement.kind() {
                 Kind::FunctionDeclaration => {
-                    let mut header = lower_header(*statement, *file, &file_hash, false)?;
+                    let mut header = header_impl(*statement, *file, &file_hash, false, true)?;
                     let source_name = header.name.clone();
                     if !function_sources.insert(source_name.clone()) {
                         return Err(format!("duplicate function {source_name} in {path}"));
@@ -1049,11 +1049,29 @@ pub fn lower_module_project(
     }
     let mut used_identifiers = all_identifiers;
     used_identifiers.extend(canonical_names);
+    // Collection callbacks need the resolved declaration (including the
+    // defining file for annotations), not just the imported spelling.
+    let sources: BTreeMap<_, _> = analyses
+        .iter()
+        .flat_map(|m| m.functions.iter().map(move |d| (d.function.name.clone(), (m.file, d.node))))
+        .collect();
     let mut functions = Vec::new();
     for analysis in analyses {
         let aliases = &call_aliases_by_module[&analysis.path];
         let namespaces = &namespaces_by_module[&analysis.path];
+        let callbacks: collections::Sources = aliases
+            .iter()
+            .filter_map(|(name, canonical)| {
+                let &(file, node) = sources.get(canonical)?;
+                (file != analysis.file).then(|| (name.clone(), (file, node)))
+            })
+            .collect();
         for mut declaration in analysis.functions {
+            let anns = annotations_for_node(analysis.file, declaration.node);
+            if anns.iter().any(|a| a.kind == AnnotationKind::Collections) {
+                declaration.function.collection_query =
+                    Some(collections::lower(declaration.node, analysis.file, &anns, &callbacks)?);
+            }
             let Some(body) = declaration.node.as_function_declaration().body() else {
                 return Err(format!("function {} has no body", declaration.function.name));
             };
@@ -1615,6 +1633,15 @@ pub(super) fn lower_header(
     file_hash: &str,
     runtime: bool,
 ) -> Result<Function, String> {
+    header_impl(node, file, file_hash, runtime, false)
+}
+fn header_impl(
+    node: P<Node>,
+    file: P<SourceFile>,
+    file_hash: &str,
+    runtime: bool,
+    defer_collections: bool,
+) -> Result<Function, String> {
     let source = file.text();
     let declaration = node.as_function_declaration();
     if declaration.asterisk_token().is_some() {
@@ -1857,8 +1884,8 @@ pub(super) fn lower_header(
         .collect();
     Ok(Function {
         heap,
-        collection_query: if symbolic {
-            Some(collections::lower(node, file, &anns)?)
+        collection_query: if symbolic && !defer_collections {
+            Some(collections::lower(node, file, &anns, &BTreeMap::new())?)
         } else {
             None
         },
