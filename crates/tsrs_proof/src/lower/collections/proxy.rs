@@ -7,12 +7,13 @@ use std::fmt::Write as _;
 
 #[derive(Clone)]
 pub(super) struct Proxy {
-    target: Term,
+    pub(super) target: Term,
+    pub(super) handler: Option<Term>,
     captures: BTreeMap<String, Term>,
     traps: BTreeMap<String, P<Node>>,
 }
 
-fn text_key(s: &str) -> String {
+pub(super) fn text_key(s: &str) -> String {
     let mut encoded = String::new();
     for u in s.encode_utf16() {
         let _ = write!(encoded, "{u:04x}");
@@ -20,6 +21,12 @@ fn text_key(s: &str) -> String {
     format!("(txt \"{encoded}\")")
 }
 
+impl Proxy {
+    pub(super) fn ordinary_receiver(&self) -> bool {
+        !self.traps.contains_key("defineProperty")
+            && !self.traps.contains_key("getOwnPropertyDescriptor")
+    }
+}
 fn missing() -> Term {
     Term(Ty::Js, "undef".into())
 }
@@ -40,6 +47,16 @@ impl Builder {
             Ty::Revoker => &self.revokers[&v.1],
             _ => return,
         };
+        // Later const declarations in the same function scope become
+        // visible only after their initializers have run.
+        if self.scope.len() == 1 {
+            for p in self.proxies.values_mut() {
+                p.captures.entry(name.into()).or_insert_with(|| v.clone());
+            }
+            for m in &mut self.methods {
+                m.captures.entry(name.into()).or_insert_with(|| v.clone());
+            }
+        }
         if let Some(p) = self.proxies.get_mut(&proxy.1) {
             p.captures.insert(name.into(), v.clone());
         }
@@ -95,7 +112,8 @@ impl Builder {
             }
             return None;
         }
-        st.env.get(&ident(n).ok()?).filter(|v| v.0 == Ty::Proxy).cloned()
+        let id = if n.kind() == Kind::ThisKeyword { "this".to_owned() } else { ident(n).ok()? };
+        st.env.get(&id).filter(|v| v.0 == Ty::Proxy).cloned()
     }
     pub(super) fn symbol_new(
         &mut self,
@@ -141,12 +159,22 @@ impl Builder {
         Ok(missing())
     }
     fn proxy_new(&mut self, st: &mut State, args: &[P<Node>]) -> Result<Term> {
+        fn live_handler(n: P<Node>) -> bool {
+            matches!(n.kind(), Kind::ThisKeyword | Kind::GetAccessor | Kind::SetAccessor)
+                || n.for_each_child(&mut live_handler)
+        }
         let [source, handler] = args else {
             return Err("expected Proxy(target, handler)".into());
         };
-        if handler.kind() != Kind::ObjectLiteralExpression {
-            return Err("expected an inline Proxy handler".into());
-        }
+        let live = if handler.kind() == Kind::ObjectLiteralExpression {
+            if live_handler(*handler) { Some(self.dynamic_literal(st, *handler)?) } else { None }
+        } else {
+            let h = self.expr(st, *handler)?;
+            if h.0 != Ty::Dynamic {
+                return Err("expected an inline handler or local ProxyHandler".into());
+            }
+            Some(h)
+        };
         let target = match source.kind() {
             Kind::FunctionExpression
                 if source.modifiers().is_none()
@@ -157,44 +185,46 @@ impl Builder {
             Kind::ObjectLiteralExpression => self.record_literal(st, *source)?,
             _ => self.receiver(st, *source, "field")?,
         };
-        if !matches!(target.0, Ty::Record | Ty::Callable) {
+        if !matches!(target.0, Ty::Record | Ty::Dynamic | Ty::Callable) {
             return Err("unsupported proxy target".into());
         }
         let mut traps = BTreeMap::new();
-        for &member in handler.as_object_literal_expression().properties().nodes() {
-            let trap = match member.kind() {
-                Kind::MethodDeclaration
-                    if member.as_method_declaration().asterisk_token().is_none() =>
+        if live.is_none() {
+            for &member in handler.as_object_literal_expression().properties().nodes() {
+                let trap = match member.kind() {
+                    Kind::MethodDeclaration
+                        if member.as_method_declaration().asterisk_token().is_none() =>
+                    {
+                        member
+                    }
+                    Kind::PropertyAssignment => member.as_property_assignment().initializer(),
+                    _ => return Err("expected synchronous proxy methods".into()),
+                };
+                let name = ident(member.name().ok_or("missing trap name")?)?;
+                let callable = matches!(name.as_str(), "apply" | "construct");
+                if callable != (target.0 == Ty::Callable)
+                    || !matches!(
+                        name.as_str(),
+                        "get"
+                            | "set"
+                            | "has"
+                            | "deleteProperty"
+                            | "getPrototypeOf"
+                            | "setPrototypeOf"
+                            | "isExtensible"
+                            | "preventExtensions"
+                            | "ownKeys"
+                            | "defineProperty"
+                            | "getOwnPropertyDescriptor"
+                            | "apply"
+                            | "construct"
+                    )
+                    || !matches!(trap.kind(), Kind::ArrowFunction | Kind::MethodDeclaration)
+                    || trap.modifiers().is_some()
+                    || traps.insert(name, trap).is_some()
                 {
-                    member
+                    return Err("unsupported or duplicate symbolic proxy trap".into());
                 }
-                Kind::PropertyAssignment => member.as_property_assignment().initializer(),
-                _ => return Err("expected synchronous proxy methods".into()),
-            };
-            let name = ident(member.name().ok_or("missing trap name")?)?;
-            let callable = matches!(name.as_str(), "apply" | "construct");
-            if callable != (target.0 == Ty::Callable)
-                || !matches!(
-                    name.as_str(),
-                    "get"
-                        | "set"
-                        | "has"
-                        | "deleteProperty"
-                        | "getPrototypeOf"
-                        | "setPrototypeOf"
-                        | "isExtensible"
-                        | "preventExtensions"
-                        | "ownKeys"
-                        | "defineProperty"
-                        | "getOwnPropertyDescriptor"
-                        | "apply"
-                        | "construct"
-                )
-                || !matches!(trap.kind(), Kind::ArrowFunction | Kind::MethodDeclaration)
-                || trap.modifiers().is_some()
-                || traps.insert(name, trap).is_some()
-            {
-                return Err("unsupported or duplicate symbolic proxy trap".into());
             }
         }
         let proxy = self.allocate(st, Ty::Proxy, "((as const Cells) hole)", "0");
@@ -209,7 +239,7 @@ impl Builder {
             })
             .map(|(name, v)| (name.clone(), v.clone()))
             .collect();
-        self.proxies.insert(proxy.1.clone(), Proxy { target, captures, traps });
+        self.proxies.insert(proxy.1.clone(), Proxy { target, handler: live, captures, traps });
         Ok(proxy)
     }
     fn execute_trap(
@@ -218,16 +248,30 @@ impl Builder {
         receiver: &Term,
         trap: P<Node>,
         args: &[Term],
+        method: Option<usize>,
     ) -> Result<Term> {
         // Expand a complete re-entry. A further cycle is a proof
         // obligation, never an assumed successful return.
-        if self.active_traps.iter().filter(|t| t.pos() == trap.pos()).count() >= 2 {
+        if self
+            .active_traps
+            .iter()
+            .filter(|(id, t)| id == &receiver.1 && t.pos() == trap.pos())
+            .count()
+            >= 2
+        {
             self.check(st, "false");
             st.path = "false".into();
             return Ok(missing());
         }
         let mut local = st.clone();
-        local.env.clone_from(&self.proxies[&receiver.1].captures);
+        if let Some(i) = method {
+            local.env.clone_from(&self.methods[i].captures);
+            if trap.kind() != Kind::ArrowFunction {
+                local.env.insert("this".into(), self.proxies[&receiver.1].handler.clone().unwrap());
+            }
+        } else {
+            local.env.clone_from(&self.proxies[&receiver.1].captures);
+        }
         for p in trap.parameters() {
             local.env.remove(&ident(p.as_parameter_declaration().name())?);
         }
@@ -243,7 +287,9 @@ impl Builder {
             }
         }
         let body = trap.body().ok_or("missing trap body")?;
-        if self.proxies[&receiver.1].captures.keys().any(|name| assigned(body, name)) {
+        let captures =
+            method.map_or(&self.proxies[&receiver.1].captures, |i| &self.methods[i].captures);
+        if captures.keys().any(|name| assigned(body, name)) {
             return Err("cannot assign a captured proxy binding".into());
         }
         let anns = annotations_for_node(self.file, trap);
@@ -291,13 +337,10 @@ impl Builder {
                 local.path = self.define("Bool", &format!("(and {} {ok})", local.path));
             }
             let next = self.measure(&local, &measure.text)?;
-            if let Some((id, previous)) = &self.trap_rank {
-                if id != &receiver.1 {
-                    return Err("recursive trap changed proxy".into());
-                }
+            if let Some(previous) = &self.trap_rank {
                 self.check(&local, &format!("(< {next} {previous})"));
             }
-            if !self.active_traps.iter().any(|t| t.pos() == trap.pos()) {
+            if !self.active_traps.iter().any(|(id, t)| id == &receiver.1 && t.pos() == trap.pos()) {
                 // Quantify over fresh arguments of the internal method, keeping
                 // the proxy, target and immutable captures at their addresses.
                 let mut head = local.clone();
@@ -338,9 +381,9 @@ impl Builder {
                     head.path = self.define("Bool", &format!("(and {} {ok})", head.path));
                 }
                 let rank = self.measure(&head, &measure.text)?;
-                let previous = self.trap_rank.replace((receiver.1.clone(), rank));
+                let previous = self.trap_rank.replace(rank);
                 let mark = self.errors.len();
-                self.active_traps.push(trap);
+                self.active_traps.push((receiver.1.clone(), trap));
                 let old_post = std::mem::replace(&mut self.post, posts);
                 self.exits.push(Vec::new());
                 self.spec = false;
@@ -358,7 +401,7 @@ impl Builder {
             return self.apply_summary(st, local, &anns, outer);
         }
         let mark = self.errors.len();
-        self.active_traps.push(trap);
+        self.active_traps.push((receiver.1.clone(), trap));
         let post = std::mem::take(&mut self.post);
         self.exits.push(Vec::new());
         if body.kind() == Kind::Block {
@@ -396,9 +439,21 @@ impl Builder {
         }
         Ok(v)
     }
-    fn forward(&mut self, st: &mut State, target: &Term, op: &str, args: &[Term]) -> Result<Term> {
+    pub(super) fn forward(
+        &mut self,
+        st: &mut State,
+        target: &Term,
+        op: &str,
+        args: &[Term],
+    ) -> Result<Term> {
+        if target.0 == Ty::Dynamic {
+            return self.object_op(st, target, op, args);
+        }
         if target.0 != Ty::Record {
             return Err("expected a plain record for Reflect forwarding".into());
+        }
+        if op == "getPrototypeOf" {
+            return Ok(Term(Ty::Intrinsic, "(obj objectProto)".into()));
         }
         let Some(k) = args.first().filter(|k| k.0 == Ty::Key) else {
             return Err(format!("unsupported Reflect forwarding for {op}"));
@@ -409,17 +464,8 @@ impl Builder {
             ("get", [_] | [_, _]) => Ok(Term(Ty::Js, format!("(readCell (select {cells} {key}))"))),
             ("has", [_]) => Ok(Term(Ty::Bool, format!("(distinct (select {cells} {key}) hole)"))),
             ("set", [_, _] | [_, _, _]) | ("deleteProperty", [_]) => {
-                if let Some(receiver) = args.get(2)
-                    && receiver.1 != target.1
-                {
-                    let p =
-                        self.proxies.get(&receiver.1).ok_or("unsupported Reflect.set receiver")?;
-                    if p.target.1 != target.1
-                        || p.traps.contains_key("defineProperty")
-                        || p.traps.contains_key("getOwnPropertyDescriptor")
-                    {
-                        return Err("Reflect.set requires ordinary receiver descriptors".into());
-                    }
+                if let Some(receiver) = args.get(2) {
+                    return self.own_write(st, receiver, key, &args[1]);
                 }
                 let v = if op == "set" { args[1].js()? } else { "hole".into() };
                 self.update(st, target, &format!("(store {cells} {key} {v})"), &st.size(target));
@@ -484,7 +530,7 @@ impl Builder {
         self.assume(&format!("(distinct {} {})", out.1, desc.1));
         Ok(out)
     }
-    fn dispatch(
+    pub(super) fn dispatch(
         &mut self,
         st: &mut State,
         r: &Term,
@@ -502,7 +548,17 @@ impl Builder {
         if op == "construct" && args.len() == 1 {
             args.push(r.clone());
         }
-        let Some(&trap) = proxy.traps.get(op) else {
+        let method = if let Some(h) = &proxy.handler {
+            if matches!(op, "apply" | "construct") && proxy.target.0 != Ty::Callable {
+                return Err("non-callable proxy".into());
+            }
+            self.handler_method(st, h, op)?
+        } else {
+            None
+        };
+        let Some(trap) =
+            method.map(|i| self.methods[i].node).or_else(|| proxy.traps.get(op).copied())
+        else {
             return self.forward(st, &proxy.target, op, &args);
         };
         if op == "setPrototypeOf" {
@@ -522,7 +578,7 @@ impl Builder {
             None
         };
         args.insert(0, proxy.target);
-        let result = self.execute_trap(st, r, trap, &args)?;
+        let result = self.execute_trap(st, r, trap, &args, method)?;
         let value = result.js()?;
         match op {
             "get" | "apply" => Ok(result),

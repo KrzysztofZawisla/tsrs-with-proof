@@ -766,3 +766,64 @@ fn proxy_abrupt_completions_preserve_heap_and_identity() {
         "counterexample",
     );
 }
+
+#[test]
+fn dynamic_dispatch_prototypes_and_mutual_traps() {
+    let source = include_str!("../fixtures/proxy-live.ts");
+    let js = tsrs_proof::compiler::emit_js("proxy-live.ts", source).unwrap();
+    run_effects_js(
+        &js,
+        r"
+        const t = { value: {}, items: [] };
+        for(const v of [undefined, null, 0, -0, NaN, Symbol('v'), t, {}]){
+          if(!conditionalSwap(t,true) || conditionalSwap(t,false)) throw Error('branch');
+          if(!symbolicAccessor('value') || symbolicAccessor('other')) throw Error('lookup');
+          if(!sharedHandler(t,v) || !replaceDuringCall(t) || !handlerGetter(t)) throw Error('live handler');
+          if(!Object.is(inheritedSetter(v),v) || !Object.is(viaProxy(v),v)) throw Error('accessor');
+          if(!rewire(t,{ value: v, items: [] }) || !rewire(t,t) || !cycleError()) throw Error('prototype');
+          if(!setterFailure(v)) throw Error('exception');
+        }
+        for(const n of [0,1,2,17,100,257]){
+          t.items=Array(n);
+          if(!pingPong(t) || t.items.length) throw Error('mutual induction');
+          t.items=Array(n);
+          if(!sharedInduction(t) || t.items.length) throw Error('shared induction');
+        }
+    ",
+    );
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    verified(source, 12);
+    let mut chain = String::from(
+        "// @collections\n// @ensures result\nfunction deep():boolean { const p0 = { ok: true };",
+    );
+    for i in 1..=64 {
+        use std::fmt::Write as _;
+        write!(chain, "const p{i}=Object.create(p{});", i - 1).unwrap();
+    }
+    chain.push_str("return p64.ok; }");
+    verified(&chain, 1);
+    let mutual = source.split("// @collections").find(|s| s.contains("function pingPong")).unwrap();
+    let prelude = source.split("// @collections").next().unwrap();
+    for bad in [
+        mutual.replacen("t.items.pop();", "", 1),
+        mutual.replace(
+            "t.items.pop();\n      return Reflect.has(a, k);",
+            "return Reflect.has(a, k);",
+        ),
+        mutual.replace("return Reflect.has(a, k);", "return false;"),
+    ] {
+        rejected(&format!("{prelude}// @collections{bad}"), "counterexample");
+    }
+    for body in [
+        "const h = { get(){ return true; } }; const p = new Proxy({x:false},h); h.get=()=>false; return p.x;",
+        "const a=Object.create(null); const b=Object.create(a); return Reflect.setPrototypeOf(a,b);",
+        "const a=Object.create({get x(){return false;}}); return a.x;",
+    ] {
+        rejected(
+            &format!("// @collections\n// @ensures result\nfunction wrong():boolean{{ {body} }}"),
+            "counterexample",
+        );
+    }
+}

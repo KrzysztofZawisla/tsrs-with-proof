@@ -1,0 +1,618 @@
+//! Local property descriptors and prototype links are indexed by object
+//! identity. Data values themselves always live in the shared SMT heap.
+use super::{
+    Builder, Kind, Node, P, Result, State, Term, Ty, assigned, check_binding, field, ident,
+    proxy::text_key,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Shape {
+    parent: Term,
+    methods: BTreeMap<String, usize>,
+    access: BTreeMap<String, (Option<usize>, Option<usize>)>,
+}
+pub(super) struct Method {
+    pub(super) node: P<Node>,
+    pub(super) captures: BTreeMap<String, Term>,
+    value: Term,
+}
+fn intrinsic() -> Term {
+    Term(Ty::Intrinsic, "(obj objectProto)".into())
+}
+fn yes() -> Term {
+    Term(Ty::Bool, "true".into())
+}
+fn missing() -> Term {
+    Term(Ty::Js, "undef".into())
+}
+fn shape<'a>(st: &'a State, obj: &Term) -> Result<&'a Shape> {
+    st.shapes.get(&obj.1).ok_or_else(|| "unknown object descriptors after heap abstraction".into())
+}
+fn local(st: &State, n: P<Node>) -> Option<Term> {
+    let id = if n.kind() == Kind::ThisKeyword { "this".to_owned() } else { ident(n).ok()? };
+    st.env.get(&id).filter(|v| v.0 == Ty::Dynamic).cloned()
+}
+fn valid_parent(v: &Term) -> bool {
+    matches!(v.0, Ty::Intrinsic | Ty::Record | Ty::Dynamic | Ty::Proxy) || v.1 == "nil"
+}
+impl Builder {
+    fn method(&mut self, st: &mut State, n: P<Node>) -> Result<usize> {
+        if n.modifiers().is_some()
+            || !matches!(
+                n.kind(),
+                Kind::GetAccessor
+                    | Kind::SetAccessor
+                    | Kind::MethodDeclaration
+                    | Kind::ArrowFunction
+                    | Kind::FunctionExpression
+            )
+            || (n.kind() == Kind::MethodDeclaration
+                && n.as_method_declaration().asterisk_token().is_some())
+            || (n.kind() == Kind::FunctionExpression
+                && n.as_function_expression().asterisk_token().is_some())
+        {
+            return Err("expected synchronous local method".into());
+        }
+        let captures = st
+            .env
+            .iter()
+            .filter(|(name, v)| {
+                !matches!(v.0, Ty::Integer | Ty::Bound)
+                    && !self.file.statements.nodes().iter().any(|&stmt| assigned(stmt, name))
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let value = self.allocate(st, Ty::Callable, "((as const Cells) hole)", "0");
+        self.methods.push(Method { node: n, captures, value });
+        Ok(self.methods.len() - 1)
+    }
+    pub(super) fn uses_descriptors(&self, name: &str) -> bool {
+        fn visit(n: P<Node>, name: &str) -> bool {
+            if n.kind() == Kind::NewExpression {
+                let new = n.as_new_expression();
+                if ident(new.expression()).as_deref() == Ok("Proxy")
+                    && new.arguments().is_some_and(|args| {
+                        args.nodes().get(1).is_some_and(|a| ident(*a).as_deref() == Ok(name))
+                    })
+                {
+                    return true;
+                }
+            }
+            if n.kind() == Kind::CallExpression {
+                let c = n.as_call_expression();
+                if c.expression().kind() == Kind::PropertyAccessExpression {
+                    let p = c.expression().as_property_access_expression();
+                    if matches!(ident(p.expression()).as_deref(), Ok("Object" | "Reflect"))
+                        && matches!(
+                            ident(p.name()).as_deref(),
+                            Ok("setPrototypeOf" | "defineProperty")
+                        )
+                        && c.arguments()
+                            .nodes()
+                            .first()
+                            .is_some_and(|a| ident(*a).as_deref() == Ok(name))
+                    {
+                        return true;
+                    }
+                }
+            }
+            n.for_each_child(&mut |c| visit(c, name))
+        }
+        self.scope.last().is_some_and(|&n| visit(n, name))
+    }
+    fn create_local(&mut self, st: &mut State, parent: Term) -> Result<Term> {
+        if !valid_parent(&parent) {
+            return Err("expected a local prototype, plain record or null".into());
+        }
+        let obj = self.allocate(st, Ty::Dynamic, "((as const Cells) hole)", "0");
+        st.shapes.insert(
+            obj.1.clone(),
+            Shape { parent, methods: BTreeMap::new(), access: BTreeMap::new() },
+        );
+        Ok(obj)
+    }
+    fn store_data(&mut self, st: &mut State, r: &Term, key: &str, v: &str) {
+        self.update(st, r, &format!("(store {} {key} {v})", st.cells(r)), &st.size(r));
+    }
+    fn change_shape(&self, st: &State, obj: &Term) -> Result<()> {
+        if self.trap_rank.is_some() {
+            return Err(
+                "descriptor changes during trap induction need a stable dispatch table".into()
+            );
+        }
+        shape(st, obj)?;
+        Ok(())
+    }
+    pub(super) fn dynamic_literal(&mut self, st: &mut State, n: P<Node>) -> Result<Term> {
+        let obj = self.create_local(st, intrinsic())?;
+        for &p in n.as_object_literal_expression().properties().nodes() {
+            let name = p.name().ok_or("expected a named local property")?;
+            if ident(name).as_deref() == Ok("__proto__") && p.kind() == Kind::PropertyAssignment {
+                let parent = self.expr(st, p.as_property_assignment().initializer())?;
+                if !valid_parent(&parent) {
+                    return Err("unsupported literal prototype".into());
+                }
+                st.shapes.get_mut(&obj.1).unwrap().parent = parent;
+                continue;
+            }
+            let key = field(name)?;
+            let prop = match p.kind() {
+                Kind::PropertyAssignment => p.as_property_assignment().initializer(),
+                Kind::ShorthandPropertyAssignment => name,
+                Kind::GetAccessor | Kind::SetAccessor => {
+                    let id = self.method(st, p)?;
+                    let s = st.shapes.get_mut(&obj.1).unwrap();
+                    s.methods.remove(&key);
+                    let entry = s.access.entry(key.clone()).or_default();
+                    if p.kind() == Kind::GetAccessor {
+                        entry.0 = Some(id);
+                    } else {
+                        entry.1 = Some(id);
+                    }
+                    self.store_data(st, &obj, &key, "hole");
+                    continue;
+                }
+                Kind::MethodDeclaration => p,
+                _ => return Err("unsupported dynamic property".into()),
+            };
+            let s = st.shapes.get_mut(&obj.1).unwrap();
+            s.access.remove(&key);
+            s.methods.remove(&key);
+            let value = if matches!(
+                prop.kind(),
+                Kind::MethodDeclaration | Kind::ArrowFunction | Kind::FunctionExpression
+            ) {
+                let id = self.method(st, prop)?;
+                st.shapes.get_mut(&obj.1).unwrap().methods.insert(key.clone(), id);
+                self.methods[id].value.clone()
+            } else {
+                self.expr(st, prop)?
+            };
+            self.store_data(st, &obj, &key, &value.js()?);
+        }
+        Ok(obj)
+    }
+    pub(super) fn handler_method(
+        &mut self,
+        st: &mut State,
+        h: &Term,
+        op: &str,
+    ) -> Result<Option<usize>> {
+        let key = text_key(op);
+        let mut cur = h.clone();
+        while cur.0 == Ty::Dynamic {
+            let s = shape(st, &cur)?.clone();
+            if let Some(&(getter, _)) = s.access.get(&key) {
+                let Some(i) = getter else {
+                    return Ok(None);
+                };
+                let value = self.accessor(st, h, i, None)?;
+                if let Some(id) = self.methods.iter().position(|m| m.value.1 == value.1) {
+                    return Ok(Some(id));
+                }
+                let v = value.js()?;
+                self.check(st, &format!("(or (= {v} undef) (= {v} nil))"));
+                return Ok(None);
+            }
+            if let Some(id) = s.methods.get(&key) {
+                return Ok(Some(*id));
+            }
+            let slot = format!("(select {} {key})", st.cells(&cur));
+            self.check(st, &format!("(not ((_ is obj) {slot}))"));
+            if s.parent.0 == Ty::Dynamic {
+                self.check(st, &format!("(= {slot} hole)"));
+            } else {
+                self.type_guard(
+                    st,
+                    &format!("(or (= {slot} hole) (= {slot} undef) (= {slot} nil))"),
+                );
+            }
+            cur = s.parent;
+        }
+        if cur.0 != Ty::Intrinsic && cur.1 != "nil" {
+            return Err("unknown inherited handler".into());
+        }
+        Ok(None)
+    }
+    fn accessor(
+        &mut self,
+        st: &mut State,
+        receiver: &Term,
+        id: usize,
+        arg: Option<&Term>,
+    ) -> Result<Term> {
+        let method = &self.methods[id];
+        let node = method.node;
+        if self.active_traps.iter().any(|(_, t)| t.pos() == node.pos()) {
+            self.check(st, "false");
+            st.path = "false".into();
+            return Ok(missing());
+        }
+        let mut local = st.clone();
+        local.env.clone_from(&method.captures);
+        if node.kind() != Kind::ArrowFunction {
+            local.env.insert("this".into(), receiver.clone());
+        }
+        for (i, p) in node.parameters().iter().enumerate() {
+            let param = p.as_parameter_declaration();
+            if param.initializer().is_some() || param.dot_dot_dot_token().is_some() || i > 0 {
+                return Err("unsupported accessor parameters".into());
+            }
+            let name = ident(param.name())?;
+            check_binding(&name)?;
+            local.env.insert(name, arg.cloned().unwrap_or_else(missing));
+        }
+        let body = node.body().ok_or("missing accessor body")?;
+        let mark = self.errors.len();
+        self.active_traps.push((receiver.1.clone(), node));
+        let post = std::mem::take(&mut self.post);
+        self.exits.push(Vec::new());
+        if body.kind() == Kind::Block {
+            for exit in self.block(local, body)? {
+                self.finish(exit, missing())?;
+            }
+        } else {
+            let v = self.effect(&mut local, body)?;
+            self.finish(local, v)?;
+        }
+        let exits = self.exits.pop().unwrap();
+        self.post = post;
+        self.active_traps.pop();
+        self.unwind(mark, st);
+        self.join(st, exits)
+    }
+    fn set_parent(&self, st: &mut State, obj: &Term, parent: &Term) -> Result<Term> {
+        self.change_shape(st, obj)?;
+        if !valid_parent(parent) {
+            return Err("unknown prototype identity".into());
+        }
+        let mut cur = parent.clone();
+        let mut seen = BTreeSet::new();
+        while cur.0 == Ty::Dynamic {
+            if cur.1 == obj.1 || !seen.insert(cur.1.clone()) {
+                return Ok(Term(Ty::Bool, "false".into()));
+            }
+            cur = shape(st, &cur)?.parent.clone();
+        }
+        st.shapes.get_mut(&obj.1).unwrap().parent = parent.clone();
+        Ok(yes())
+    }
+    // OrdinarySetWithOwnDescriptor writes to the original receiver, not
+    // necessarily the object that supplied the inherited property.
+    pub(super) fn own_write(
+        &mut self,
+        st: &mut State,
+        receiver: &Term,
+        k: &str,
+        v: &Term,
+    ) -> Result<Term> {
+        let r = if receiver.0 == Ty::Proxy {
+            let proxy = self.proxies.get(&receiver.1).cloned().ok_or("missing receiver")?;
+            if let Some(h) = &proxy.handler {
+                for op in ["defineProperty", "getOwnPropertyDescriptor"] {
+                    if self.handler_method(st, h, op)?.is_some() {
+                        return Err("custom receiver descriptors".into());
+                    }
+                }
+            }
+            if !proxy.ordinary_receiver() {
+                return Err("custom receiver descriptors".into());
+            }
+            let target = proxy.target.clone();
+            let revoked = self.revoked(st, receiver)?;
+            if revoked.1 != "false" {
+                self.type_guard(st, &format!("(not {})", revoked.1));
+            }
+            target
+        } else {
+            receiver.clone()
+        };
+        if r.0 == Ty::Dynamic {
+            let s = shape(st, &r)?;
+            if !k.starts_with("(txt ") {
+                for key in s.methods.keys().chain(s.access.keys()) {
+                    self.check(st, &format!("(distinct {k} {key})"));
+                }
+            }
+            if s.access.contains_key(k) {
+                return Ok(Term(Ty::Bool, "false".into()));
+            }
+            if s.methods.contains_key(k) {
+                self.change_shape(st, &r)?;
+                st.shapes.get_mut(&r.1).unwrap().methods.remove(k);
+            }
+        } else if r.0 != Ty::Record {
+            return Err("unsupported write receiver".into());
+        }
+        self.store_data(st, &r, k, &v.js()?);
+        Ok(yes())
+    }
+    pub(super) fn object_op(
+        &mut self,
+        st: &mut State,
+        target: &Term,
+        op: &str,
+        args: &[Term],
+    ) -> Result<Term> {
+        self.spend()?;
+        if self.walks >= 48 {
+            return Err("cyclic exotic prototype dispatch".into());
+        }
+        self.walks += 1;
+        let result = self.lookup(st, target, op, args);
+        self.walks -= 1;
+        result
+    }
+    fn access_value(
+        &mut self,
+        st: &mut State,
+        receiver: &Term,
+        op: &str,
+        args: &[Term],
+        pair: (Option<usize>, Option<usize>),
+    ) -> Result<Term> {
+        match (op, pair) {
+            ("has", _) => Ok(yes()),
+            ("get", (Some(i), _)) => self.accessor(st, receiver, i, None),
+            ("get", _) => Ok(missing()),
+            ("set", (_, Some(i))) => {
+                self.accessor(st, receiver, i, Some(&args[1]))?;
+                Ok(yes())
+            }
+            _ => Ok(Term(Ty::Bool, "false".into())),
+        }
+    }
+    fn lookup(&mut self, st: &mut State, target: &Term, op: &str, args: &[Term]) -> Result<Term> {
+        match op {
+            "getPrototypeOf" => return Ok(shape(st, target)?.parent.clone()),
+            "setPrototypeOf" => return self.set_parent(st, target, &args[0]),
+            "get" | "set" | "has" | "deleteProperty" => {}
+            _ => return Err(format!("unsupported ordinary operation {op}")),
+        }
+        let k = &args[0].1;
+        let receiver = match op {
+            "get" => args.get(1),
+            "set" => args.get(2),
+            _ => None,
+        }
+        .unwrap_or(target);
+        let mut cur = target.clone();
+        let mut pending = st.clone();
+        let mut exits = Vec::new();
+        loop {
+            if cur.0 == Ty::Proxy {
+                let mut forwarded = args.to_vec();
+                if (op == "get" && args.len() == 1) || (op == "set" && args.len() == 2) {
+                    forwarded.push(receiver.clone());
+                }
+                let value = self.dispatch(&mut pending, &cur, op, forwarded)?;
+                exits.push((pending, value));
+                break;
+            }
+            if cur.1 == "nil" || cur.0 == Ty::Intrinsic {
+                let value = match op {
+                    "set" => self.own_write(&mut pending, receiver, k, &args[1])?,
+                    "has" => Term(Ty::Bool, "false".into()),
+                    _ => missing(),
+                };
+                exits.push((pending, value));
+                break;
+            }
+            let mut next = intrinsic();
+            if cur.0 == Ty::Dynamic {
+                let s = shape(&pending, &cur)?.clone();
+                if !k.starts_with("(txt ") {
+                    // Evaluate a getter or setter only on the matching
+                    // path. Other paths continue up the prototype chain.
+                    for (key, &pair) in &s.access {
+                        if op == "deleteProperty" {
+                            self.check(&pending, &format!("(distinct {k} {key})"));
+                            continue;
+                        }
+                        let mut selected = pending.clone();
+                        selected.path =
+                            self.define("Bool", &format!("(and {} (= {k} {key}))", pending.path));
+                        let value = self.access_value(&mut selected, receiver, op, args, pair)?;
+                        exits.push((selected, value));
+                        pending.path = self.define(
+                            "Bool",
+                            &format!("(and {} (distinct {k} {key}))", pending.path),
+                        );
+                    }
+                    if matches!(op, "set" | "deleteProperty") {
+                        for key in s.methods.keys() {
+                            self.check(&pending, &format!("(distinct {k} {key})"));
+                        }
+                    }
+                }
+                if op == "deleteProperty" {
+                    if s.methods.contains_key(k) || s.access.contains_key(k) {
+                        self.change_shape(st, target)?;
+                        let d = st.shapes.get_mut(&cur.1).unwrap();
+                        d.access.remove(k);
+                        d.methods.remove(k);
+                    }
+                    self.store_data(st, &cur, k, "hole");
+                    return Ok(yes());
+                }
+                if let Some(&pair) = s.access.get(k) {
+                    let v = self.access_value(&mut pending, receiver, op, args, pair)?;
+                    exits.push((pending, v));
+                    break;
+                }
+                next = s.parent;
+            }
+            let cell = format!("(select {} {k})", pending.cells(&cur));
+            let mut found = pending.clone();
+            found.path =
+                self.define("Bool", &format!("(and {} (distinct {cell} hole))", pending.path));
+            let v = match op {
+                "get" => Term(Ty::Js, cell.clone()),
+                "has" => yes(),
+                "set" => self.own_write(&mut found, receiver, k, &args[1])?,
+                _ => return Err("unexpected descriptor operation".into()),
+            };
+            exits.push((found, v));
+            pending.path = self.define("Bool", &format!("(and {} (= {cell} hole))", pending.path));
+            cur = next;
+        }
+        self.join(st, exits)
+    }
+    fn define_access(
+        &mut self,
+        st: &mut State,
+        obj: &Term,
+        key: &Term,
+        desc: P<Node>,
+    ) -> Result<()> {
+        if desc.kind() != Kind::ObjectLiteralExpression || !key.1.starts_with("(txt ") {
+            return Err("expected static accessor descriptor".into());
+        }
+        self.change_shape(st, obj)?;
+        let mut pair = (None, None);
+        let mut configurable = false;
+        for &prop in desc.as_object_literal_expression().properties().nodes() {
+            let name = ident(prop.name().ok_or("missing descriptor key")?)?;
+            let value = match prop.kind() {
+                Kind::MethodDeclaration => prop,
+                Kind::PropertyAssignment => prop.as_property_assignment().initializer(),
+                _ => return Err("unsupported descriptor member".into()),
+            };
+            match name.as_str() {
+                "get" => pair.0 = Some(self.method(st, value)?),
+                "set" => pair.1 = Some(self.method(st, value)?),
+                "configurable" => configurable = value.kind() == Kind::TrueKeyword,
+                "enumerable" if matches!(value.kind(), Kind::TrueKeyword | Kind::FalseKeyword) => {}
+                _ => return Err("expected a configurable accessor".into()),
+            }
+        }
+        if !configurable || pair == (None, None) {
+            return Err("expected a configurable accessor".into());
+        }
+        let s = st.shapes.get_mut(&obj.1).unwrap();
+        if s.access.contains_key(&key.1) {
+            return Err("delete the prior accessor before redefining".into());
+        }
+        s.methods.remove(&key.1);
+        s.access.insert(key.1.clone(), pair);
+        self.store_data(st, obj, &key.1, "hole");
+        Ok(())
+    }
+    pub(super) fn object_effect(&mut self, st: &mut State, n: P<Node>) -> Result<Option<Term>> {
+        if matches!(n.kind(), Kind::ArrowFunction | Kind::FunctionExpression)
+            && self.active_traps.last().is_some_and(|(_, t)| t.kind() == Kind::GetAccessor)
+        {
+            let id = self.method(st, n)?;
+            return Ok(Some(self.methods[id].value.clone()));
+        }
+        if n.kind() == Kind::CallExpression {
+            let c = n.as_call_expression();
+            if c.expression().kind() != Kind::PropertyAccessExpression {
+                return Ok(None);
+            }
+            let p = c.expression().as_property_access_expression();
+            let Ok(base) = ident(p.expression()) else {
+                return Ok(None);
+            };
+            let op = ident(p.name())?;
+            if !matches!(base.as_str(), "Object" | "Reflect") {
+                return Ok(None);
+            }
+            match (op.as_str(), c.arguments().nodes()) {
+                ("create", [parent]) if base == "Object" => {
+                    let value = self.effect(st, *parent)?;
+                    return self.create_local(st, value).map(Some);
+                }
+                ("defineProperty", [r, k, d]) if local(st, *r).is_some() => {
+                    let obj = local(st, *r).unwrap();
+                    let key = self.property_key(st, *k)?;
+                    self.define_access(st, &obj, &key, *d)?;
+                    return Ok(Some(if base == "Object" { obj } else { yes() }));
+                }
+                ("getPrototypeOf", [r]) if base == "Object" => {
+                    let obj = self.expr(st, *r)?;
+                    let v = if obj.0 == Ty::Proxy {
+                        self.dispatch(st, &obj, &op, vec![])?
+                    } else {
+                        self.forward(st, &obj, &op, &[])?
+                    };
+                    return Ok(Some(v));
+                }
+                ("setPrototypeOf", [r, parent]) if base == "Object" => {
+                    let obj = self.expr(st, *r)?;
+                    let proto = self.effect(st, *parent)?;
+                    let ok = if obj.0 == Ty::Proxy {
+                        self.dispatch(st, &obj, &op, vec![proto])?
+                    } else {
+                        self.forward(st, &obj, &op, &[proto])?
+                    };
+                    self.type_guard(st, &ok.1);
+                    return Ok(Some(obj));
+                }
+                _ => return Ok(None),
+            }
+        }
+        let (target, op, rhs) = match n.kind() {
+            Kind::DeleteExpression => {
+                (n.as_delete_expression().expression(), "deleteProperty", None)
+            }
+            Kind::BinaryExpression => {
+                let b = n.as_binary_expression();
+                match b.operator_token().kind() {
+                    Kind::EqualsToken => (b.left(), "set", Some(b.right())),
+                    Kind::InKeyword => {
+                        let Some(r) = local(st, b.right()) else {
+                            return Ok(None);
+                        };
+                        let k = self.property_key(st, b.left())?;
+                        return self.object_op(st, &r, "has", &[k]).map(Some);
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            Kind::PropertyAccessExpression | Kind::ElementAccessExpression => (n, "get", None),
+            _ => return Ok(None),
+        };
+        let (obj, key) = match target.kind() {
+            Kind::PropertyAccessExpression => {
+                let p = target.as_property_access_expression();
+                let Some(r) = local(st, p.expression()) else {
+                    return Ok(None);
+                };
+                (r, Term(Ty::Key, field(p.name())?))
+            }
+            Kind::ElementAccessExpression => {
+                let p = target.as_element_access_expression();
+                let Some(r) = local(st, p.expression()) else {
+                    return Ok(None);
+                };
+                (r, self.property_key(st, p.argument_expression())?)
+            }
+            _ => return Ok(None),
+        };
+        if let Some(rhs) = rhs {
+            if matches!(rhs.kind(), Kind::ArrowFunction | Kind::FunctionExpression) {
+                self.change_shape(st, &obj)?;
+                let s = shape(st, &obj)?;
+                if !key.1.starts_with("(txt ")
+                    || s.access.contains_key(&key.1)
+                    || s.parent.0 != Ty::Intrinsic && s.parent.1 != "nil"
+                {
+                    return Err("expected a named own method".into());
+                }
+                let id = self.method(st, rhs)?;
+                st.shapes.get_mut(&obj.1).unwrap().methods.insert(key.1.clone(), id);
+                let v = self.methods[id].value.clone();
+                self.store_data(st, &obj, &key.1, &v.1);
+                return Ok(Some(v));
+            }
+            let v = self.effect(st, rhs)?;
+            let result = self.object_op(st, &obj, op, &[key, v.clone()])?;
+            let ok = self.boolean(st, &result)?;
+            self.type_guard(st, &ok);
+            return Ok(Some(v));
+        }
+        self.object_op(st, &obj, op, &[key]).map(Some)
+    }
+}

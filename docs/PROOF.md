@@ -86,7 +86,7 @@ independent of the stored value. Numeric arithmetic uses binary64, including
 rounding, infinities and NaN. Pure conditions must produce booleans. JS loose
 equality is limited to nullish checks and the numeric index fragment.
 The model assumes ordinary mutable builtins without proxies, overrides,
-indexed prototype properties, accessors or resource exhaustion.
+indexed prototype properties or resource exhaustion. Input records have ordinary data fields and Object.prototype.
 
 Supported operations include array index access, `in`, delete, length,
 single-item push, pop, includes, some, every and map. Expression callbacks
@@ -125,7 +125,7 @@ justified, for example by `isRecord(root.next)` or equality to a record
 parameter. Reads of missing fields return undefined. Named data properties
 support assignment and delete. Use `@requires isDataKey(name)` for a
 symbol or a computed string key that cannot name an inherited Object property.
-Prototype lookup and automatic reachability reasoning are outside the model.
+Local objects can also use [prototype lookup](#live-handlers-accessors-and-prototypes). Reachability facts still require explicit justification.
 
 A direct call to another `@collections` function in the same file checks its
 preconditions at the call site. The callee receives its own parameter
@@ -184,8 +184,8 @@ invariant.
 [Symbolic Proxy examples](../crates/tsrs_proof/tests/fixtures/proxy-symbolic.ts)
 exercise all 13 trap names. A local `new Proxy(target, handler)` has its
 own identity. Aliases share the handler and the target's live heap.
-Use an inline object of synchronous methods or arrows. Record targets
-must be extensible plain objects with configurable, writable data fields.
+Use synchronous methods or arrows. Plain input targets must be extensible
+objects with configurable, writable data fields.
 Use a function expression target for `apply` and `construct` only.
 Direct property operations, calls, construction and selected `Reflect`
 signatures execute the corresponding traps. Missing get, set, has and
@@ -194,8 +194,7 @@ deleteProperty traps forward to ordinary records.
 The proof checks trap invariants, including unique string or symbol keys
 for `ownKeys`, object results for construction and truthful extensibility
 reports. Use dense argument arrays and complete data
-descriptors. Accessors, mutable handlers, reassigned captures, actual prototype
-changes and non-extensible targets remain outside the model.
+descriptors. Non-extensible targets remain outside the model.
 
 [Revocation, symbols and re-entry](../crates/tsrs_proof/tests/fixtures/reentrant.ts)
 have executable examples and strict proofs.
@@ -213,6 +212,48 @@ have executable examples and strict proofs.
   must prove a further entry unreachable. For data-dependent recursion,
   use the induction rule below.
 
+#### Live handlers, accessors and prototypes
+
+[Examples with shared handlers and prototypes](../crates/tsrs_proof/tests/fixtures/proxy-live.ts)
+run under Node.js and the strict checker. Use a local literal with methods
+or a `ProxyHandler<T>` binding. The handler is a separate object. Assigning
+an arrow or function expression through an alias, or deleting a method,
+affects subsequent operations on every proxy sharing that handler.
+A running trap keeps the method already selected. Methods can update the
+handler through `this`. A getter can supply a trap at dispatch time.
+
+```ts
+// @collections
+// @ensures result === swap
+export function selectHandler(box: { value: unknown }, swap: boolean): boolean {
+  const h: ProxyHandler<typeof box> = { has() { return false; } };
+  const proxy = new Proxy(box, h);
+  if (swap) h.has = () => true;
+  return "value" in proxy;
+}
+```
+
+Use literal getters and setters, or a configurable accessor descriptor
+with `Object.defineProperty` or `Reflect.defineProperty`. Lookup follows
+the current prototype links. An inherited getter or setter runs with
+the original receiver as `this`. A missing setter makes `Reflect.set`
+return false and a strict assignment throw. `in` does not invoke a getter.
+Reads with symbolic data keys split on each possible named accessor.
+
+Local chains can be built with `Object.create` or literal `__proto__`
+and rewired with `Object.setPrototypeOf` or `Reflect.setPrototypeOf`.
+A prototype can be another tracked local object, a plain input record,
+a supported proxy, `Object.prototype` or null. Ordinary cycles are rejected
+with a false Reflect result or a TypeError from Object. The checker walks
+ordinary links iteratively. Nested exotic dispatch is guarded at 48 levels.
+
+The checker needs known identities for links and descriptor keys. It does
+not infer arbitrary external prototype graphs. The model excludes
+nonconfigurable accessors, custom receiver descriptor traps on writes and
+reassigned lexical captures. Incompatible descriptor layouts at a call
+join, unknown layouts after loop abstraction and changes to dispatch
+tables during trap induction cannot be verified.
+
 #### Recursive traps and exceptional exits
 
 [Induction examples](../crates/tsrs_proof/tests/fixtures/proxy-induction.ts)
@@ -222,7 +263,8 @@ checker verifies the body for arbitrary arguments of that internal method
 and a fresh heap in which the proxy is active. The target, proxy and
 captured references keep their identities. The measure must be a
 nonnegative integer and decrease strictly on each measured recursive
-edge, including calls between methods of the same proxy. There is no
+edge, including mutual calls across different proxy instances. Each
+active proof is keyed by both proxy identity and trap declaration. There is no
 unrolling depth for these proofs. Native stack exhaustion is excluded.
 
 Use stable parameter bindings and the original receiver for measured
@@ -230,8 +272,10 @@ get and set traps. An inline method can capture a local proxy, revoker
 or handle declared with `const` and other bindings that the checker can
 show are never reassigned. Updates to the contents of captured objects
 remain visible to all aliases. Measured traps can inline ordinary
-same-file `@collections` helpers. They cannot use another proxy's
-induction hypothesis or a separate recursive function summary.
+same-file `@collections` helpers. For mutual recursion, bind both
+proxies with top-level `const` declarations inside the function before
+the first call. Each method needs its own contract. Separate recursive
+function summaries within measured traps remain unsupported.
 
 [Exception examples](../crates/tsrs_proof/tests/fixtures/proxy-completions.ts)
 show nested `try`, `catch (e)`, rethrow and `finally` across traps and
@@ -252,7 +296,7 @@ prototype or constructor results, inconsistent extensibility and invalid
 configurability claims for complete data descriptors. A handler can
 revoke its own proxy and finish normally. Subsequent dispatch observes
 the revocation. This is a synchronous model. Unsupported JavaScript
-expressions, accessors and arbitrary prototype walks remain outside the
+expressions and untracked prototype walks remain outside the
 proof, even inside a catch block.
 
 ### Typed local data and finite specialization

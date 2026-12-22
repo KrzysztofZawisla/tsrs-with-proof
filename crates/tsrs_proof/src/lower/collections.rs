@@ -1,6 +1,7 @@
 //! SMT model for open inputs. All references address the same heap.
 //! Generated variables are independent of source identifiers.
 mod completion;
+mod objects;
 mod proxy;
 use super::{
     Annotation, AnnotationKind, ExternalModuleIndicatorOptions, Kind, Node, P, Path, ScriptKind,
@@ -29,6 +30,8 @@ const PRELUDE: &str = r"
 (declare-const h0 Heap)
 (declare-const s0 Sizes)
 (declare-fun kind (Int) Int)
+(declare-const objectProto Int)
+(assert (= (kind objectProto) 11))
 (define-fun symbolKey ((x V)) Bool (or ((_ is sym) x) ((_ is registered) x) ((_ is wellKnown) x)))
 (define-fun data ((x V)) Bool (not (or (= x hole) ((_ is idx) x))))
 (define-fun key ((x V)) V (ite (= x (num (_ -zero 11 53))) (num (_ +zero 11 53)) x))
@@ -52,6 +55,8 @@ enum Ty {
     Handle,
     Revoker,
     TypeError,
+    Dynamic,
+    Intrinsic,
     Callable,
     Key,
     Array,
@@ -65,7 +70,7 @@ enum Ty {
     Literal,
     Count,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Term(Ty, String);
 impl Term {
     fn js(&self) -> Result<String> {
@@ -120,6 +125,7 @@ pub(super) fn signature(n: P<Node>) -> Type {
 
 #[derive(Clone)]
 struct State {
+    shapes: BTreeMap<String, objects::Shape>,
     binder_depth: usize,
     env: BTreeMap<String, Term>,
     heap: String,
@@ -163,8 +169,11 @@ struct Iteration {
 }
 struct Builder {
     proxies: BTreeMap<String, proxy::Proxy>,
-    active_traps: Vec<P<Node>>,
-    trap_rank: Option<(String, String)>,
+    active_traps: Vec<(String, P<Node>)>,
+    trap_rank: Option<String>,
+    methods: Vec<objects::Method>,
+    scope: Vec<P<Node>>,
+    walks: usize,
     iterations: Vec<Iteration>,
     handles: BTreeMap<String, (Term, Term)>,
     revokers: BTreeMap<String, Term>,
@@ -377,6 +386,7 @@ impl Builder {
                         .ok_or_else(|| format!("unknown collection name {name}")),
                 }
             }
+            Kind::ThisKeyword => st.env.get("this").cloned().ok_or_else(|| "unbound this".into()),
             Kind::NullKeyword => Ok(Term(Ty::Js, "nil".into())),
             Kind::TrueKeyword | Kind::FalseKeyword => {
                 Ok(Term(Ty::Bool, (n.kind() == Kind::TrueKeyword).to_string()))
@@ -421,6 +431,9 @@ impl Builder {
                     )
                 {
                     return Ok(Term(Ty::Js, format!(r#"(wellKnown "{name}")"#)));
+                }
+                if name == "prototype" && ident(p.expression()).as_deref() == Ok("Object") {
+                    return Ok(Term(Ty::Intrinsic, "(obj objectProto)".into()));
                 }
                 let op = if matches!(name.as_str(), "length" | "size") {
                     name.as_str()
@@ -845,6 +858,7 @@ impl Builder {
         Ok(())
     }
     fn havoc(&mut self, st: &mut State, body: P<Node>) {
+        st.shapes.clear();
         st.heap = self.arbitrary("Heap");
         st.sizes = self.arbitrary("Sizes");
         st.order = "unstamped".into();
@@ -1174,16 +1188,25 @@ impl Builder {
             Ty::Handle => 7,
             Ty::Revoker => 8,
             Ty::TypeError => 9,
+            Ty::Dynamic => 10,
+            Ty::Intrinsic => 11,
             Ty::Array => 1,
             Ty::Map => 2,
             Ty::Record => 4,
             _ => 3,
         };
         self.assume(&format!("(= (kind {id}) {kind})"));
+        if ty == Ty::Dynamic {
+            for addr in st.shapes.keys() {
+                self.assume(&format!("(distinct {} {addr})", v.1));
+            }
+        }
         for x in st.env.values().chain(self.entry.env.values()) {
             if matches!(
                 x.0,
-                Ty::TypeError
+                Ty::Dynamic
+                    | Ty::Intrinsic
+                    | Ty::TypeError
                     | Ty::Handle
                     | Ty::Revoker
                     | Ty::Proxy
@@ -1294,6 +1317,17 @@ impl Builder {
         Ok(result)
     }
     fn record_literal(&mut self, st: &mut State, n: P<Node>) -> Result<Term> {
+        if n.as_object_literal_expression().properties().nodes().iter().any(|&p| {
+            matches!(p.kind(), Kind::GetAccessor | Kind::SetAccessor | Kind::MethodDeclaration)
+                || p.name().is_some_and(|id| ident(id).as_deref() == Ok("__proto__"))
+                || (p.kind() == Kind::PropertyAssignment
+                    && matches!(
+                        p.as_property_assignment().initializer().kind(),
+                        Kind::ArrowFunction | Kind::FunctionExpression
+                    ))
+        }) {
+            return self.dynamic_literal(st, n);
+        }
         let mut cells = "((as const Cells) hole)".to_owned();
         for &p in n.as_object_literal_expression().properties().nodes() {
             let (name, expr) = match p.kind() {
@@ -1524,6 +1558,9 @@ impl Builder {
         caller.path = self.define("Bool", &format!("(or {guards})"));
         let (mut joined, mut value) = exits.pop().ok_or("no normal collection return")?;
         for (st, v) in exits {
+            if st.shapes != joined.shapes {
+                return Err("incompatible prototype or handler changes at branch join".into());
+            }
             let guard = st.path;
             joined.heap =
                 self.define("Heap", &format!("(ite {guard} {} {})", st.heap, joined.heap));
@@ -1537,6 +1574,13 @@ impl Builder {
                 self.define("Order", &format!("(ite {guard} {} {})", st.order, joined.order));
             joined.sizes =
                 self.define("Sizes", &format!("(ite {guard} {} {})", st.sizes, joined.sizes));
+            if value.0 == Ty::Bool && v.0 == Ty::Bool {
+                value = Term(
+                    Ty::Bool,
+                    self.define("Bool", &format!("(ite {guard} {} {})", v.1, value.1)),
+                );
+                continue;
+            }
             let ty = if value.0 == v.0 && matches!(v.0, Ty::Map | Ty::Array | Ty::Record | Ty::Set)
             {
                 v.0
@@ -1546,6 +1590,7 @@ impl Builder {
             value =
                 Term(ty, self.define("V", &format!("(ite {guard} {} {})", v.js()?, value.js()?)));
         }
+        caller.shapes = joined.shapes;
         caller.heap = joined.heap;
         caller.sizes = joined.sizes;
         caller.order = joined.order;
@@ -1553,6 +1598,9 @@ impl Builder {
         Ok(value)
     }
     fn effect(&mut self, st: &mut State, n: P<Node>) -> Result<Term> {
+        if let Some(result) = self.object_effect(st, n)? {
+            return Ok(result);
+        }
         if let Some(result) = self.proxy_effect(st, n)? {
             return Ok(result);
         }
@@ -1722,6 +1770,7 @@ impl Builder {
         }
     }
     fn block(&mut self, initial: State, n: P<Node>) -> Result<Vec<State>> {
+        self.scope.push(n);
         let names = initial.env.keys().cloned().collect::<Vec<_>>();
         let mut paths = vec![initial];
         for &stmt in n.as_block().statements().nodes() {
@@ -1737,6 +1786,7 @@ impl Builder {
         for st in &mut paths {
             st.env.retain(|name, _| names.contains(name));
         }
+        self.scope.pop();
         Ok(paths)
     }
     fn statement(&mut self, mut st: State, n: P<Node>) -> Result<Vec<State>> {
@@ -1827,8 +1877,18 @@ impl Builder {
                     }
                     let name = ident(decl.name())?;
                     check_binding(&name)?;
-                    let value =
-                        self.effect(&mut st, decl.initializer().ok_or("expected initializer")?)?;
+                    let init = decl.initializer().ok_or("expected initializer")?;
+                    let value = if init.kind() == Kind::ObjectLiteralExpression
+                        && (self.uses_descriptors(&name)
+                            || decl.type_().is_some_and(|ty| {
+                                ty.kind() == Kind::TypeReference
+                                    && ident(ty.as_type_reference_node().type_name()).as_deref()
+                                        == Ok("ProxyHandler")
+                            })) {
+                        self.dynamic_literal(&mut st, init)?
+                    } else {
+                        self.effect(&mut st, init)?
+                    };
                     if list.flags().intersects(tsrs_ast::NodeFlags::Const)
                         && decl.initializer().is_some_and(|v| {
                             matches!(v.kind(), Kind::NewExpression | Kind::CallExpression)
@@ -2015,6 +2075,9 @@ fn obligations(
     let mut b = Builder {
         proxies: BTreeMap::new(),
         active_traps: Vec::new(),
+        methods: Vec::new(),
+        scope: Vec::new(),
+        walks: 0,
         trap_rank: None,
         iterations: Vec::new(),
         handles: BTreeMap::new(),
@@ -2028,6 +2091,7 @@ fn obligations(
         next: 0,
         failures: Vec::new(),
         entry: State {
+            shapes: BTreeMap::new(),
             binder_depth: 0,
             env: BTreeMap::new(),
             heap: "h0".into(),
