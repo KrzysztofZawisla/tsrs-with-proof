@@ -26,6 +26,7 @@ pub mod kernel;
 pub mod lean;
 pub mod lower;
 mod names;
+pub mod quality;
 mod smt;
 pub mod vc;
 pub mod verify;

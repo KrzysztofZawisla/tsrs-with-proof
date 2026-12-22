@@ -45,6 +45,10 @@ type Env = BTreeMap<String, (Type, String)>;
 type Result<T> = std::result::Result<T, String>;
 
 fn run_z3(query: &str) -> Result<String> {
+    let limits = crate::quality::limits();
+    if limits.timeout == 0 {
+        return Err("Z3 wall time budget exhausted".into());
+    }
     let path = std::env::var_os("TSRS_PROOF_Z3")
         .map(std::path::PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -56,6 +60,9 @@ fn run_z3(query: &str) -> Result<String> {
     } else {
         let mut native = Command::new(path);
         native.args(["-in", "-smt2"]);
+        if let Some(mb) = limits.memory {
+            native.arg(format!("-memory:{mb}"));
+        }
         native
     };
     let mut child = command
@@ -73,18 +80,24 @@ fn run_z3(query: &str) -> Result<String> {
     });
     let start = Instant::now();
     let mut input = child.stdin.take().ok_or("missing Z3 input")?;
-    let bytes = query.as_bytes().to_vec();
+    let bytes = if let Some(mb) = limits.memory {
+        format!("(set-option :memory_max_size {mb})\n{query}").into_bytes()
+    } else {
+        query.as_bytes().to_vec()
+    };
     let writer = std::thread::spawn(move || input.write_all(&bytes));
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() < Duration::from_secs(12) => {
+            Ok(None) if start.elapsed() < Duration::from_millis(limits.timeout) => {
                 std::thread::sleep(Duration::from_millis(10));
             }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("Z3 timed out or stopped responding".to_owned());
+                return Err(
+                    "Z3 timed out or stopped responding (per-request wall time budget)".to_owned()
+                );
             }
         }
     }
@@ -969,7 +982,16 @@ pub fn verify(function: &Function) -> FunctionReport {
                 if queries.is_empty() {
                     return Err("empty collection proof".to_owned());
                 }
-                queries.iter().try_for_each(|q| solve(q, &mut warnings))?;
+                if crate::quality::limits().jobs > 1 && queries.len() > 1 {
+                    for result in crate::quality::parallel(queries, |q| {
+                        let mut notes = Vec::new();
+                        solve(q, &mut notes).map(|()| notes)
+                    }) {
+                        warnings.extend(result?);
+                    }
+                } else {
+                    queries.iter().try_for_each(|q| solve(q, &mut warnings))?;
+                }
                 for q in queries {
                     for fact in q.lines().filter_map(|s| s.strip_prefix(";@inferred ")) {
                         warnings.push(format!("inferred and checked {fact}"));

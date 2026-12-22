@@ -279,7 +279,9 @@ impl Builder {
     // of its parent task (or -1 for synchronous registration).
     fn order(&mut self, jobs: &[Job]) -> Result<Vec<String>> {
         let mut ranks = Vec::new();
-        for i in 0..jobs.len() {
+        for (i, job) in jobs.iter().enumerate() {
+            let source = serde_json::to_string(&job.source).map_err(|e| e.to_string())?;
+            let _ = writeln!(self.script, ";@source {}", source.replace(';', "\\u003b"));
             let rank = self.arbitrary("Int");
             self.assume(&format!("(and (<= 0 {rank}) (< {rank} {}))", jobs.len()));
             crate::smt::watch(&mut self.script, &format!("job[{i}].turn"), &rank);

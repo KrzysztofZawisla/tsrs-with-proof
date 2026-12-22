@@ -539,11 +539,9 @@ fn verify_program_inner(
     mode: Mode,
     cache: Option<&crate::cache::CertificateCache>,
 ) -> ProgramReport {
-    let mut reports: Vec<FunctionReport> = program
-        .functions
-        .iter()
-        .map(|function| verify_function_inner(function, program, mode, None, None, true, cache))
-        .collect();
+    let mut reports = crate::quality::parallel(&program.functions, |function| {
+        verify_function_inner(function, program, mode, None, None, true, cache)
+    });
     let mut core_reports = Vec::new();
     if mode != Mode::Off {
         for (index, function) in program.functions.iter().enumerate() {
@@ -853,6 +851,15 @@ fn verify_function_inner(
         }
         ctx.add_warning(msg);
     }
+    // An impossible normal exit can be intentional (always throwing).
+    // Report it separately from contradictory entry assumptions.
+    if !function.ensures.is_empty()
+        && let Ok(posts) =
+            function.ensures.iter().map(BoolExpr::to_formula).collect::<Result<Vec<_>, _>>()
+        && crate::kernel::prove_checked(&posts, &Formula::False).is_ok()
+    {
+        ctx.add_warning("inconsistent postconditions exclude every normal return".into());
+    }
     if let Some(decreases) = function.decreases.clone() {
         match eval_num(&decreases, &state, &mut cond, &mut ctx) {
             Ok(entry) => match entry.to_lin() {
@@ -986,6 +993,17 @@ fn verify_function_inner(
     }
     let mut obligation_reports = Vec::new();
     let want_certificate = certificate_out.is_some();
+    let mut parallel_results =
+        if prove && crate::quality::limits().jobs > 1 && ctx.obligations.len() > 1 {
+            Some(
+                crate::quality::parallel(&ctx.obligations, |o| {
+                    prove_checked_term(&o.context, &o.goal).map_err(Box::new)
+                })
+                .into_iter(),
+            )
+        } else {
+            None
+        };
     let mut certificate_obligations = Vec::new();
     for obligation in &ctx.obligations {
         if let Some(out) = template_out.as_mut() {
@@ -1015,7 +1033,10 @@ fn verify_function_inner(
             });
             continue;
         }
-        let result = prove_checked_term(&obligation.context, &obligation.goal);
+        let result = match &mut parallel_results {
+            Some(results) => results.next().expect("one result per obligation"),
+            None => prove_checked_term(&obligation.context, &obligation.goal).map_err(Box::new),
+        };
         let (proved, error) = match result {
             Ok((checked, proof)) if checked == obligation.goal => {
                 if want_certificate {
@@ -1195,7 +1216,49 @@ pub(super) fn lean_obligations(
         .collect())
 }
 
-fn issue_certificate(
+// Only the internal cache may relocate a proof. Public replay continues to
+// require exact source provenance. The caller must still check every proof.
+pub(crate) fn refresh_cached(
+    program: &Program,
+    mode: Mode,
+    c: &mut FunctionCertificate,
+) -> Result<bool, String> {
+    let f = function_named(program, &c.function).ok_or("missing cached function")?;
+    let mut moved = c.function_ir != *f;
+    if moved {
+        if crate::cache::semantic(f) != crate::cache::semantic(&c.function_ir) {
+            return Err("changed IR".into());
+        }
+        c.function_ir = f.clone();
+    }
+    for t in &mut c.trusted_function_irs {
+        let current = function_named(program, &t.name).ok_or("missing trusted dependency")?;
+        if t == current {
+            continue;
+        }
+        moved = true;
+        if crate::cache::semantic(t) != crate::cache::semantic(current) {
+            return Err("changed trusted dependency".into());
+        }
+        *t = current.clone();
+    }
+    for dep in &mut c.dependencies {
+        moved |= refresh_cached(program, mode, dep)?;
+    }
+    if !moved {
+        return Ok(false);
+    }
+    // A changed callee can move a clause even when the caller did not move.
+    for (proof, new) in c.obligations.iter_mut().zip(regenerate_obligations(f, program, mode)?) {
+        proof.line = new.line;
+        proof.column = new.column;
+        proof.span = new.span;
+        proof.clause_span = new.clause_span;
+    }
+    Ok(true)
+}
+
+pub(crate) fn issue_certificate(
     function: &Function,
     program: &Program,
     mode: Mode,

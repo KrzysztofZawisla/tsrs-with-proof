@@ -8,10 +8,7 @@ use serde::Serialize;
 use crate::cache::CertificateCache;
 use crate::compiler::ProofCompilerOptions;
 use crate::ir::{Program, SourceSpan};
-use crate::vc::{
-    FunctionStatus, Mode, ProgramReport, certificate_for_function, verify_program,
-    verify_program_with_cache,
-};
+use crate::vc::{FunctionStatus, Mode, ProgramReport, verify_program, verify_program_with_cache};
 
 /// Which stage rejected or reported a diagnostic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -423,7 +420,7 @@ fn populate_cache(program: &Program, report: &ProgramReport, mode: Mode, cache: 
         {
             continue;
         }
-        if let Ok(certificate) = certificate_for_function(function, program, mode) {
+        if let Ok(certificate) = crate::vc::issue_certificate(function, program, mode) {
             let _ = cache.store(function, program, mode, &certificate);
         }
     }

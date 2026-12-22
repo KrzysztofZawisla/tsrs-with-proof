@@ -930,6 +930,122 @@ A file hash change alone is informational. Use `--runtime-only` in place
 of the second filename to explicitly record the loss of static coverage.
 The tool compares reports supplied by the caller and does not authenticate them.
 
+### Project verification and proof coverage
+
+Start with the public entry point and let the proof parser follow relative imports and
+re-exports. The example uses a linked TypeScript project in `src`. Use a new path for
+each saved baseline.
+
+```sh
+target/debug/tsrs --proof --proof-project-root src --proof-discover src/index.ts --proof-cache-dir target/proof-cache --proof-jobs 4 --proof-coverage --proof-api-save target/v1.json
+target/debug/tsrs --proof --proof-project-root src --proof-discover src/index.ts --proof-cache-dir target/proof-cache --proof-jobs 4 --proof-min-coverage 80 --proof-api-check target/v1.json
+```
+
+The first file defines the public exports, including renamed and re-exported functions.
+List extra roots explicitly to include disconnected modules. Discovery uses the existing
+relative TypeScript resolver and rejects dependencies outside the canonical root.
+There is no tsconfig glob, paths mapping or npm package discovery. The project still
+undergoes type checking and lowering on every invocation.
+
+* `--proof-public` requires each public function to verify with an explicit guarantee.
+  Trusted declarations, unknown entry feasibility and contradictory premises fail this
+  gate. Without a project root, use one file with direct function exports.
+* `--proof-api-save` and `--proof-api-check` include the public gate. Added exports are
+  allowed. The old preconditions must imply the new ones and the new postconditions
+  must imply the old ones. For kernel formulas the checker attempts a checked implication
+  proof. Other modes require retained clauses. Changed exception or collection contracts,
+  incompatible lowered signatures and removed termination or safety guarantees require
+  review. The comparison is conservative. Rewording a clause can trigger review.
+  Compare versions with the same verifier. This is a contract snapshot of the supported
+  function subset. Type aliases, interfaces and the full TypeScript declaration surface
+  still need a separate compatibility check.
+* `--proof-coverage` reports the fraction of all loaded functions that verified with an
+  explicit postcondition, exceptional guarantee, no-throw clause or collection frame.
+  The denominator includes trusted and unverified code. Inferred-only facts, inconsistent
+  entries and literal `true` postconditions receive no credit. Kernel tautologies that can
+  be proved without premises are also excluded. This heuristic cannot measure whether
+  a specification expresses the intended behavior. `--proof-min-coverage 80` exits with
+  failure below 80 percent or when no functions are present.
+* `--proof-json` includes unfiltered `coverage` totals, per-module counts, proved and
+  attempted obligations, kernel and core counts, and verified functions marked
+  `@total`. Kernel coverage does not report certificate issuance. An SMT query group
+  counts as a single report obligation. A display filter cannot evade a policy.
+  Policy diagnostics go to stderr. Check the process status as well as the JSON.
+* `--proof-jobs N` permits 1–64 workers (default 1). The verifier distributes functions
+  or independent obligations of a single function, retains report order and propagates
+  failed dependencies after workers join. A solver receives one batch at a time.
+* `--proof-timeout-ms N` sets the wall clock budget per external solver invocation
+  (default 12000, maximum 3600000). The SMT query can have a shorter internal timeout.
+  `--proof-memory-mb N` requests a Z3 allocation limit per solver, including the native
+  executable's memory switch. This excludes Node, WASM and OS overhead. Multiply by
+  concurrent workers when sizing CI. A model replay uses a separate invocation.
+  Failure or timeout on a required validity query cannot produce a proof.
+
+### Executable counterexamples
+
+Run [the generator](../tools/proof-counterexample.mjs) only on trusted, deterministic,
+side-effect-free modules. The command imports and executes the original TypeScript in
+Node child processes, potentially many times. The children have normal user permissions.
+Regular `--proof` never runs this generator. Use a Node version with native TypeScript
+stripping, a directly exported function and a fresh output filename.
+
+Save the following example in `target/precision.ts` and configure
+[Z3](#optional-z3-arithmetic).
+
+```ts
+// @ieee754
+// @requires x >= 0
+// @ensures result > x
+export function increment(x: number): number { return x + 1; }
+```
+
+```sh
+node tools/proof-counterexample.mjs --source target/precision.ts --fn increment --out target/precision.test.mjs
+node --test target/precision.test.mjs
+```
+
+The generator asks the CLI for a fresh failed contract and checks concrete preconditions
+and postconditions in JS. It tries smaller scalar inputs, including the binary64 precision
+boundary. The emitted test should fail on the original code. After correcting the program
+or clarifying its intended domain, review the test's assumptions. The test retains the
+original contract. Use `--format vitest` or `--format jest` for alternative test imports
+in a configured runner. The default uses `node:test`.
+
+Supported witnesses include closed scalar calls, numeric and Boolean models, and finite
+queue races with simple identity clauses. The latter rebuild shared object references,
+selected data fields and task order using the local queue host. Specialized heap slots,
+arbitrary formulas, exceptions, cyclic adoption and general host events are outside this
+generator. Unknown properties may be absent from the reconstruction. A test is written
+only after a concrete postcondition violation is reproduced twice. A failed proof alone
+does not establish an executable defect.
+
+### Independent checks and mutation campaigns
+
+```sh
+target/debug/tsrs --proof --proof-save-certificates target/basic.json crates/tsrs_proof/tests/fixtures/basic.ts
+node tools/proof-check.mjs target/basic.json
+target/debug/tsrs --proof --proof-replay-certificates target/basic.json crates/tsrs_proof/tests/fixtures/basic.ts
+node tools/fuzz/proof.mjs --seed 41 --cases 100 --mutate --structural
+```
+
+The [independent checker](../tools/proof-check.mjs) implements proof constructors
+and exact rational Farkas arithmetic with JS BigInt. It checks the sequents supplied
+in a flat kernel certificate. Use CLI replay to regenerate the obligations and bind
+them to source. The independent checker alone cannot detect an omitted obligation,
+a substituted source program or an incorrect lowering.
+
+The fuzzer compares generated cases with instrumented execution over both Boolean inputs.
+`--structural` mutates alias selection, arithmetic, branches and asynchronous behavior.
+Only mutants that change the observed result count. Each must fail a postcondition.
+Repeat `--engine /path/to/shell` to run the original and emitted scripts under additional
+JS shells such as d8, SpiderMonkey or JavaScriptCore with Promise job draining and
+`print` support. The command records inputs and reports under `target/proof-fuzz`.
+
+[ProofLaws.lean](../crates/tsrs_proof/ProofLaws.lean) isolates small mathematical models
+of ordinary data slots, one-shot resolution and a descending dispatch rank. Run
+`lean crates/tsrs_proof/ProofLaws.lean`. These laws cover only their definitions.
+The correspondence between the Rust implementation and those definitions remains trusted.
+
 ### Lean 4 goal export
 
 ```sh
@@ -1190,6 +1306,9 @@ tsrs --proof [--proof-mode gradual|strict|off] [--proof-emit-js out.js]
              [--proof-save-certificates certs.json]
              [--proof-replay-certificates certs.json]
              [--proof-cache-dir dir] [--proof-clean-cache]
+             [--proof-discover] [--proof-public] [--proof-coverage] [--proof-min-coverage percent]
+             [--proof-api-save file] [--proof-api-check file]
+             [--proof-jobs count] [--proof-timeout-ms ms] [--proof-memory-mb mb]
              [--proof-json] [--proof-list-obligations]
              [--proof-filter text] [--proof-trusted-base] file.ts...
 ```
@@ -1235,9 +1354,11 @@ exports under their source names.
 
 `--proof-cache-dir dir` enables a content-addressed certificate cache. Cache
 keys cover the verification mode and the function IR plus every reachable
-callee IR (including provenance and source hashes), and entries are replayed
-before use, so warm verification skips proof search for unchanged functions
-while any IR change invalidates the affected keys. Corrupt or stale entries are
+callee IR, preserving module identity and excluding file hashes and ordinary
+source coordinates. Relocated proof terms are checked against regenerated
+obligations and current source spans. Explicit replay still requires exact source
+provenance. A semantic change invalidates the affected kernel callers. SMT
+verdicts are recomputed. See [project verification](#project-verification-and-proof-coverage). Corrupt or stale entries are
 ignored and rebuilt; `--proof-clean-cache` removes only cache entries owned by
 this cache before running. `--proof-json` prints the report, categorized
 diagnostics and the trusted-base summary as one JSON document; cache counters

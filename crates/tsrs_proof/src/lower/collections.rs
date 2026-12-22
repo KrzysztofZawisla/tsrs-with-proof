@@ -2505,7 +2505,16 @@ fn obligations(
         b.param(p)?;
     }
     external::external_inputs(&mut b.entry, anns)?;
+    for ann in anns {
+        let text = ann.text.replace(['\n', '\r'], " ").replace(';', "\\u003b");
+        let _ = writeln!(b.script, ";@contract {:?} {text}", ann.kind);
+    }
     let body = f.body().ok_or("missing collection function body")?;
+    let start = tsrs_scanner::get_token_pos_of_node(node, file, false) as usize;
+    let end = tsrs_scanner::get_token_pos_of_node(body, file, false) as usize;
+    let signature = file.text().get(start..end).ok_or("invalid collection source range")?;
+    let encoded = serde_json::to_string(signature).map_err(|e| e.to_string())?;
+    let _ = writeln!(b.script, ";@contract Signature {}", encoded.replace(';', "\\u003b"));
     b.watch_inputs(body);
     let mut st = b.entry.clone();
     for a in anns {

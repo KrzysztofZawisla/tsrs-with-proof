@@ -5,6 +5,7 @@ mod inference_relations;
 mod js;
 mod kernel;
 mod progress;
+mod quality;
 mod robustness;
 mod schedules;
 mod thenables;

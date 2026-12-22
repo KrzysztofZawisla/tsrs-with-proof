@@ -6,9 +6,7 @@ use crate::cache::CertificateCache;
 use crate::compiler;
 use crate::compiler::ProofCompilerOptions;
 use crate::js::emit_ts;
-use crate::vc::{
-    FunctionStatus, Mode, ProgramCertificate, ProgramReport, certificate_for_function,
-};
+use crate::vc::{FunctionStatus, Mode, ProgramCertificate, ProgramReport, issue_certificate};
 use crate::verify::{
     ProjectFile, ProofDiagnostic, TrustedBaseReport, emit_project_js, format_report,
     proof_diagnostics, trusted_base_report, verify_project_outcome,
@@ -56,6 +54,8 @@ fn filter_report(report: &ProgramReport, filter: Option<&str>) -> ProgramReport 
 #[derive(Serialize)]
 struct JsonReport<'a> {
     report: &'a ProgramReport,
+    coverage: crate::quality::Coverage,
+    failed_contracts: std::collections::BTreeMap<&'a str, serde_json::Value>,
     diagnostics: Vec<ProofDiagnostic>,
     trusted_base: TrustedBaseReport,
     filter: Option<&'a str>,
@@ -73,6 +73,33 @@ fn render_report(
     if json {
         return serde_json::to_string_pretty(&JsonReport {
             report: &filtered,
+            coverage: crate::quality::Coverage::measure(program, report),
+            failed_contracts: program
+                .functions
+                .iter()
+                .filter(|f| {
+                    filtered
+                        .functions
+                        .iter()
+                        .any(|e| e.name == f.name && e.status == FunctionStatus::Failed)
+                })
+                .filter_map(|f| {
+                    let mut value = serde_json::to_value(f).ok()?;
+                    if let Some(script) = f.collection_query.as_ref().and_then(|q| q.first()) {
+                        let lines = |tag: &str| {
+                            script
+                                .lines()
+                                .filter_map(|s| s.strip_prefix(tag))
+                                .map(String::from)
+                                .collect::<Vec<_>>()
+                        };
+                        value["clauses"] = serde_json::json!(lines(";@contract "));
+                        value["sources"] = serde_json::json!(lines(";@source "));
+                        value.as_object_mut()?.remove("body");
+                    }
+                    Some((f.name.as_str(), value))
+                })
+                .collect(),
             diagnostics: proof_diagnostics(&filtered),
             trusted_base: trusted_base_report(program, &filtered),
             filter,
@@ -151,6 +178,10 @@ usage: tsrs --proof [--proof-mode gradual|strict|off] [--proof-emit-js <out.js>]
                    [--proof-module <module>] [--proof-lib <lib,...>]
                    [--proof-file-path <relative.ts>]
                    [--proof-project-root <dir>]
+                   [--proof-discover]
+                   [--proof-coverage] [--proof-min-coverage 0..100]
+                   [--proof-public] [--proof-api-save file] [--proof-api-check file]
+                   [--proof-jobs 1..64] [--proof-timeout-ms n] [--proof-memory-mb n]
                    [--proof-save-certificates <file.json>]
                    [--proof-emit-lean <Goals.lean>]
                    [--proof-replay-certificates <file.json>]
@@ -194,6 +225,7 @@ ones whose canonical name, source name or module path contains <text>;
 
 /// Run the proof command and return a process exit code.
 pub fn run(args: &[String]) -> i32 {
+    let mut policy = crate::quality::Options::default();
     let mut mode = Mode::Gradual;
     let mut runtime_only = false;
     let mut lean_path = None;
@@ -203,6 +235,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut files = Vec::new();
     let mut compiler_options = ProofCompilerOptions::default();
     let mut file_path_set = false;
+    let mut discover = false;
     let mut project_root: Option<String> = None;
     let mut cache_dir: Option<String> = None;
     let mut clean_cache = false;
@@ -216,6 +249,52 @@ pub fn run(args: &[String]) -> i32 {
         if argument == "--proof-help" || argument == "-h" || argument == "--help" {
             print!("{USAGE}");
             return 0;
+        }
+        let (key, inline) =
+            argument.split_once('=').map_or((argument.as_str(), None), |(k, v)| (k, Some(v)));
+        if matches!(
+            key,
+            "--proof-jobs"
+                | "--proof-timeout-ms"
+                | "--proof-memory-mb"
+                | "--proof-min-coverage"
+                | "--proof-api-check"
+                | "--proof-api-save"
+        ) {
+            let Some(v) = inline
+                .or_else(|| args.get(index + 1).map(String::as_str))
+                .filter(|v| !v.is_empty() && !v.starts_with('-'))
+            else {
+                eprintln!("error: {key} needs a value");
+                return 1;
+            };
+            match (key, v.parse::<u32>()) {
+                ("--proof-jobs", Ok(n @ 1..=64)) => policy.limits.jobs = n as usize,
+                ("--proof-timeout-ms", Ok(n @ 1..=3_600_000)) => {
+                    policy.limits.timeout = u64::from(n);
+                }
+                ("--proof-memory-mb", Ok(n @ 1..=1_048_576)) => policy.limits.memory = Some(n),
+                ("--proof-min-coverage", Ok(n @ 0..=100)) => policy.minimum = Some(n as usize),
+                ("--proof-api-save", _) => policy.save = Some(v.to_owned()),
+                ("--proof-api-check", _) => policy.check = Some(v.to_owned()),
+                _ => {
+                    eprintln!("error: invalid {key} value");
+                    return 1;
+                }
+            }
+            index += if inline.is_some() { 1 } else { 2 };
+            continue;
+        }
+        if argument == "--proof-public" || argument == "--proof-coverage" {
+            policy.public |= argument == "--proof-public";
+            policy.coverage |= argument == "--proof-coverage";
+            index += 1;
+            continue;
+        }
+        if argument == "--proof-discover" {
+            discover = true;
+            index += 1;
+            continue;
         }
         if argument == "--proof-runtime-only" {
             runtime_only = true;
@@ -455,6 +534,20 @@ pub fn run(args: &[String]) -> i32 {
         files.push(argument.clone());
         index += 1;
     }
+    let _limits = crate::quality::configure(policy.limits);
+    if (policy.api() || policy.coverage || policy.minimum.is_some())
+        && (runtime_only
+            || replay_certificates_path.is_some()
+            || mode == Mode::Off
+            || (files.len() != 1 && project_root.is_none()))
+    {
+        eprintln!("error: proof policies require one active file or one linked project");
+        return 1;
+    }
+    if discover && project_root.is_none() {
+        eprintln!("error: --proof-discover requires --proof-project-root");
+        return 1;
+    }
     if files.is_empty() {
         eprintln!("{USAGE}");
         return 1;
@@ -583,6 +676,10 @@ pub fn run(args: &[String]) -> i32 {
             };
             project_files.push(ProjectFile { path, source });
         }
+        if discover && let Err(e) = crate::lower::discover(&root, &mut project_files) {
+            eprintln!("error: {e}");
+            return 1;
+        }
         let entry = project_files[0].path.clone();
         if let Some(certificate_path) = &replay_certificates_path {
             let sources: Vec<(String, String)> =
@@ -655,6 +752,15 @@ pub fn run(args: &[String]) -> i32 {
                         trusted_base_output
                     )
                 );
+                if let Err(e) = policy.audit(
+                    &outcome.program,
+                    &outcome.report,
+                    Some(&outcome.exports),
+                    json_output,
+                ) {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
                 if outcome.report.has_failures() {
                     if emit_js_path.is_some() {
                         eprintln!("error: not emitting JavaScript because verification failed");
@@ -696,7 +802,7 @@ pub fn run(args: &[String]) -> i32 {
                                 .certificate_for_function_cached(function, &outcome.program, mode)
                                 .map(|(certificate, _)| certificate)
                         } else {
-                            certificate_for_function(function, &outcome.program, mode)
+                            issue_certificate(function, &outcome.program, mode)
                         };
                         match issued {
                             Ok(certificate) => certificates.push(certificate),
@@ -842,6 +948,10 @@ pub fn run(args: &[String]) -> i32 {
                         trusted_base_output
                     )
                 );
+                if let Err(e) = policy.audit(&program, &report, None, json_output) {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
                 if report.has_failures() {
                     failed = true;
                     if emit_js_path.is_some() {
@@ -893,7 +1003,7 @@ pub fn run(args: &[String]) -> i32 {
                                     .certificate_for_function_cached(function, &program, mode)
                                     .map(|(certificate, _)| certificate)
                             } else {
-                                certificate_for_function(function, &program, mode)
+                                issue_certificate(function, &program, mode)
                             };
                             match issued {
                                 Ok(certificate) => certificates.push(certificate),

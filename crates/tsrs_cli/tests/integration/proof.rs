@@ -386,3 +386,81 @@ fn proof_cli_cache_json_list_filter_and_clean() {
     assert!(cleaned_stderr.contains("miss(es)"), "{cleaned_stderr}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn proof_cli_discovers_dependencies_and_compares_entry_exports() {
+    let dir = std::env::temp_dir().join(format!("tsrs-proof-quality-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("lib.ts");
+    let entry = dir.join("index.ts");
+    std::fs::write(&entry, "export { next as increment } from './lib';\n").unwrap();
+    let source = "// @requires x >= 0\n// @ensures result >= x\nexport function next(x:number):number {return x+1;}\n";
+    std::fs::write(&lib, source).unwrap();
+    let invoke = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_tsrs"))
+            .current_dir(&dir)
+            .args([
+                "--proof",
+                "--proof-project-root",
+                ".",
+                "--proof-discover",
+                "--proof-jobs",
+                "3",
+                "--proof-min-coverage",
+                "100",
+                "--proof-cache-dir",
+                "cache",
+            ])
+            .args(flags)
+            .arg("index.ts")
+            .output()
+            .unwrap()
+    };
+    let first = invoke(&["--proof-api-save", "base.json"]);
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    let compare = || invoke(&["--proof-api-check", "base.json", "--proof-json"]);
+    std::fs::write(&lib, format!("// moved\n{source}")).unwrap();
+    let moved = compare();
+    let log = String::from_utf8_lossy(&moved.stderr);
+    assert!(moved.status.success() && log.contains("1 hit(s)"), "{log}");
+    assert!(String::from_utf8_lossy(&moved.stdout).contains("\"contracted_verified\": 1"));
+    std::fs::write(&lib, source.replace("x >= 0", "x >= 1")).unwrap();
+    let stronger = compare();
+    assert!(
+        !stronger.status.success()
+            && String::from_utf8_lossy(&stronger.stderr).contains("preconditions")
+    );
+    std::fs::write(&lib, source.replace("result >= x", "result >= 0")).unwrap();
+    let weaker = compare();
+    assert!(
+        !weaker.status.success()
+            && String::from_utf8_lossy(&weaker.stderr).contains("postconditions")
+    );
+    std::fs::write(&lib, source.replace("result >= x", "result > x")).unwrap();
+    assert!(compare().status.success());
+    std::fs::write(&entry, "export { next as other } from './lib';\n").unwrap();
+    assert!(String::from_utf8_lossy(&compare().stderr).contains("removed export"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn proof_cli_rejects_empty_coverage_and_invalid_budgets() {
+    let path = std::env::temp_dir().join(format!("tsrs-coverage-{}.ts", std::process::id()));
+    std::fs::write(&path, "// @ensures true\nexport function trivial(x:number): number{return x;}")
+        .unwrap();
+    for flag in [
+        "--proof-public",
+        "--proof-min-coverage=1",
+        "--proof-timeout-ms=0",
+        "--proof-memory-mb=0",
+        "--proof-jobs=65",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_tsrs"))
+            .args(["--proof", flag])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{flag}");
+    }
+    let _ = std::fs::remove_file(path);
+}

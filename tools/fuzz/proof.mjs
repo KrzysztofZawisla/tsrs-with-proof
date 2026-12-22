@@ -98,9 +98,75 @@ const declarations = `interface Link { value: number; next: Link | null }
 interface Cell { value?: number | null }
 `;
 
+
+// External engines receive only generated, closed JS programs. All results are
+// compared in a fixed order after awaiting each call independently.
+function differential(options, probes, source, dir, label) {
+    if (!options.engine.length) return;
+    const script = path.join(dir, label + ".js");
+    const calls = probes.map(p => p.name).join(",");
+    write(script, '"use strict";\n' + source.replace(/\bexport\s+/g,"") +
+        `\n(async () => {
+    const values = [];
+    for (const fn of [${calls}]) values.push([await fn(false),await fn(true)]);
+    (typeof print === "function" ? print : console.log)(JSON.stringify(values));
+})();\nif (typeof drainJobQueue === "function") drainJobQueue();\n`);
+    for (const engine of options.engine) {
+        const result = run([engine,script],{timeout:30});
+        const data = JSON.parse(result.stdout.trim());
+        requireValue(JSON.stringify(data) === JSON.stringify(probes.map(p=>p.expected)),
+            "Runtime mismatch for " + label + " in " + engine + ". See " + script);
+        console.log("Matched",label,"in",engine);
+    }
+}
+
+async function structural(options, probes, dir) {
+    const mutations = [
+        ["alias", "keys.set(chosen,", "keys.set(a,"],
+        ["operator", "acc + v", "acc - v"],
+        ["branch", "flag ? a : b", "flag ? b : a"],
+        ["presence", "flag ? { value:", "!flag ? { value:"],
+        ["reaction", "x => x + 1", "x => x + 9"],
+        ["microtask", /(  Promise\.reject\(0\)\.catch[^\n]+\n    \.then[^\n]+)\n(  Promise\.resolve\(0\)\.then[^\n]+)/, "$2\n$1"],
+        ["settlement", /(resolve|reject)\(0\);\s+(resolve|reject)\(1\);/, "$2(1); $1(0);"],
+    ];
+    const variants = [];
+    for (const p of probes) {
+        for (const [kind,from,to] of mutations) {
+            const changed = p.annotated.replace(from,to);
+            if (changed === p.annotated) continue;
+            const name = "variant"+variants.length;
+            variants.push({kind,name,expected:p.expected,source:changed.replace("function "+p.name+"(","function "+name+"(")});
+        }
+    }
+    const script=stripTypeScriptTypes(declarations+variants.map(m=>m.source).join("\n"));
+    const mod=await import("data:text/javascript;base64,"+Buffer.from(script).toString("base64"));
+    const changed=[];
+    for(const m of variants){
+        const actual=[await mod[m.name](false),await mod[m.name](true)];
+        if(actual.some((v,i)=>!Object.is(v,m.expected[i]))) changed.push({...m,actual});
+    }
+    writeJSON(path.join(dir,"structural.json"),changed);
+    for(let i=0;i<changed.length;i+=100){
+        const batch=changed.slice(i,i+100);
+        const file=path.join(dir,"structural-"+i+".ts");
+        write(file,declarations+batch.map(m=>m.source).join("\n"));
+        const verdict=run([options.bin,"--proof","--proof-mode","strict","--proof-json",file],{check:false});
+        write(file+".json",verdict.stdout);
+        const reports=JSON.parse(verdict.stdout).report.functions;
+        for(const m of batch){
+            const r=reports.find(f=>f.name===m.name);
+            if(r?.status==="Failed" && r.obligations.some(o=>!o.proved && o.name.includes("ensures"))) continue;
+            write(path.join(dir,"repro.ts"),declarations+m.source+"\n");
+            throw Error("Unexpected "+r?.status+" for "+m.kind+" mutant "+m.name+" in "+dir);
+        }
+    }
+    console.log("Rejected",changed.length,"behavior-changing mutants. Skipped",variants.length-changed.length,"equivalent on the input domain.");
+}
+
 main(async () => {
     const options = args("Fuzz proof lowering against the host JS engine.", {
-        seed: 20261222, cases: 50, mutate: false, bin: path.join(ROOT, "target/debug/tsrs"),
+        seed: 20261222, cases: 50, mutate: false, structural: false, engine: [], bin: path.join(ROOT, "target/debug/tsrs"),
     });
     requireValue(Number.isInteger(options.cases) && options.cases > 0 && options.cases <= 500, "expected 1..500 cases");
     const rng = random(options.seed);
@@ -125,6 +191,9 @@ main(async () => {
         write(path.join(dir, "verification.log"), result.stdout + result.stderr);
         throw Error(`Verification failed for seed ${options.seed}. See ${dir}`);
     }
+    differential(options,probes,stripTypeScriptTypes(original),dir,"original");
+    differential(options,probes,fs.readFileSync(output,"utf8"),dir,"instrumented");
+    if (options.structural) await structural(options,probes,dir);
     const instrumented = await import(pathToFileURL(output));
     for (const p of probes) {
         for (const flag of [false, true]) {

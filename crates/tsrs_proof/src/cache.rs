@@ -12,7 +12,36 @@ use crate::vc::{
 };
 
 const CACHE_PREFIX: &str = "tsrs-proof-cache-";
-const CACHE_SCHEMA_VERSION: &str = "v2";
+const CACHE_SCHEMA_VERSION: &str = "v3";
+
+// Only discard coordinates and file digests. Module bindings, arithmetic,
+// constants, contracts and the entire lowered body remain in the key.
+pub(crate) fn semantic(f: &Function) -> Vec<u8> {
+    fn strip(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(m)
+                if m.len() == 4
+                    && ["start", "end", "line", "column"]
+                        .iter()
+                        .all(|k| m.get(*k).is_some_and(serde_json::Value::is_u64)) =>
+            {
+                *v = serde_json::Value::Null;
+            }
+            serde_json::Value::Object(m) => m.values_mut().for_each(strip),
+            serde_json::Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let mut copy = f.clone();
+    copy.source_hash = None;
+    copy.line = 0;
+    let Ok(mut value) = serde_json::to_value(&copy) else {
+        // Wide integers outside JSON Value's range retain their full spelling.
+        return serde_json::to_vec(&copy).expect("serializable IR");
+    };
+    strip(&mut value);
+    serde_json::to_vec(&value).expect("serializable value")
+}
 
 /// Cumulative cache hit/miss/stale counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,7 +89,7 @@ impl CertificateCache {
     }
 
     /// Content key over the function IR, mode and every reachable callee's
-    /// current IR. Provenance and source hashes are part of `Function`.
+    /// current IR. Coordinates are rebound only after validation.
     #[expect(
         clippy::unused_self,
         reason = "cache key derivation is exposed as a method on the cache object"
@@ -81,7 +110,7 @@ impl CertificateCache {
                 pending.extend(collect_calls(&callee.body));
             }
         }
-        let dependencies: Vec<&Function> = closure.values().collect();
+        let dependencies: Vec<_> = closure.values().map(semantic).collect();
         let payload =
             serde_json::to_vec(&(CACHE_SCHEMA_VERSION, mode, &function.name, &dependencies))
                 .expect("proof cache key data is serializable");
@@ -106,13 +135,17 @@ impl CertificateCache {
     /// changing cache statistics.
     pub fn has_valid_entry(&self, function: &Function, program: &Program, mode: Mode) -> bool {
         let path = self.entry_path(&self.key_for(function, program, mode));
+        if !path.metadata().is_ok_and(|m| m.len() <= crate::vc::MAX_CERTIFICATE_JSON_BYTES as u64) {
+            return false;
+        }
         let Ok(json) = std::fs::read_to_string(path) else {
             return false;
         };
-        let Ok(certificate) = FunctionCertificate::from_json(&json) else {
+        let Ok(mut certificate) = FunctionCertificate::from_json(&json) else {
             return false;
         };
-        replay_certificate(function, program, mode, &certificate).is_ok()
+        crate::vc::refresh_cached(program, mode, &mut certificate).is_ok()
+            && replay_certificate(function, program, mode, &certificate).is_ok()
     }
 
     /// Load and validate a cached certificate. Corrupt or stale entries count
@@ -141,12 +174,14 @@ impl CertificateCache {
             self.misses.fetch_add(1, Ordering::SeqCst);
             return Ok(None);
         };
-        let Ok(certificate) = FunctionCertificate::from_json(&json) else {
+        let Ok(mut certificate) = FunctionCertificate::from_json(&json) else {
             self.stale.fetch_add(1, Ordering::SeqCst);
             self.misses.fetch_add(1, Ordering::SeqCst);
             return Ok(None);
         };
-        if replay_certificate(function, program, mode, &certificate).is_ok() {
+        if crate::vc::refresh_cached(program, mode, &mut certificate).is_ok()
+            && replay_certificate(function, program, mode, &certificate).is_ok()
+        {
             self.hits.fetch_add(1, Ordering::SeqCst);
             Ok(Some(certificate))
         } else {
