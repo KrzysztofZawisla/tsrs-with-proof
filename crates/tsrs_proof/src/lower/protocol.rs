@@ -6,11 +6,72 @@ use super::{
     skip_awaits,
 };
 
+#[derive(Clone, Copy)]
+pub(super) enum Settlement {
+    Immediate,
+    Reaction(usize),
+    Unknown,
+}
+
+// Reactions attach in registration order. Settling a promise appends all
+// waiting reactions to the tail, behind jobs already queued in this turn.
+#[derive(Default)]
+pub(super) struct Microtasks {
+    jobs: Vec<Settlement>,
+    first_suspend: Option<u32>,
+}
+
+impl Microtasks {
+    pub(super) fn scan(&mut self, node: P<Node>) {
+        if (node.kind() == Kind::AwaitExpression
+            || (node.kind() == Kind::ForOfStatement
+                && node.as_for_in_or_of_statement().await_modifier().is_some()))
+            && let Some(end) = node.end().source_offset()
+        {
+            self.first_suspend = Some(self.first_suspend.map_or(end, |old| old.min(end)));
+        }
+        node.for_each_child(&mut |child| {
+            self.scan(child);
+            false
+        });
+    }
+
+    fn enqueue(&mut self, parent: Settlement) -> Settlement {
+        if matches!(parent, Settlement::Unknown) {
+            return Settlement::Unknown;
+        }
+        let id = self.jobs.len();
+        self.jobs.push(parent);
+        Settlement::Reaction(id)
+    }
+
+    fn order(&self) -> Vec<usize> {
+        let mut waiting = vec![Vec::new(); self.jobs.len()];
+        let mut queue = std::collections::VecDeque::new();
+        for (index, parent) in self.jobs.iter().enumerate() {
+            match parent {
+                Settlement::Immediate => queue.push_back(index),
+                Settlement::Reaction(id) => waiting[*id].push(index),
+                Settlement::Unknown => {}
+            }
+        }
+        let mut order = vec![0; self.jobs.len()];
+        let mut tick = 0;
+        while let Some(id) = queue.pop_front() {
+            order[id] = tick;
+            tick += 1;
+            queue.extend(waiting[id].iter().copied());
+        }
+        order
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum Handle {
+    Custom { methods: BTreeMap<String, P<Node>>, asynchronous: bool, iterable: bool, scope: usize },
     Iterator { cursor: String, items: String, count: i128, asynchronous: bool, generator: bool },
     Step { done: BoolExpr, value: Option<NumExpr> },
-    Promise { ready: bool, rejected: bool, value: Expr, ty: Type },
+    Promise { ready: Settlement, rejected: bool, value: Expr, ty: Type },
 }
 
 fn lookup(types: &Types<'_>, node: P<Node>) -> Option<Handle> {
@@ -55,6 +116,119 @@ fn member_call(node: P<Node>) -> Option<(P<Node>, String, Vec<P<Node>>)> {
         access.name().as_identifier().text().to_owned(),
         call.arguments().nodes().to_vec(),
     ))
+}
+
+// Inline local iterator methods at the call site. Restrict captures to the
+// declaration scope and reject nested calls to prevent recursive expansion.
+fn custom(node: P<Node>, types: &Types<'_>) -> Result<Option<Handle>, String> {
+    if node.kind() != Kind::ObjectLiteralExpression {
+        return Ok(None);
+    }
+    let props = node.as_object_literal_expression().properties().nodes();
+    if !props.iter().any(|p| {
+        p.kind() == Kind::MethodDeclaration
+            && p.name().is_some_and(|id| {
+                id.kind() == Kind::Identifier && id.as_identifier().text() == "next"
+            })
+    }) {
+        return Ok(None);
+    }
+    let mut methods = BTreeMap::new();
+    let mut symbol = None;
+    for &method in props {
+        if method.kind() != Kind::MethodDeclaration
+            || !method.parameters().is_empty()
+            || method.as_method_declaration().asterisk_token().is_some()
+        {
+            return Err("iterator methods must be parameterless".to_owned());
+        }
+        let name = method.name().ok_or("missing iterator method name")?;
+        let body = method.body().ok_or("missing iterator body")?;
+        if name.kind() == Kind::ComputedPropertyName {
+            let key = name.as_computed_property_name().expression;
+            if key.kind() != Kind::PropertyAccessExpression || !super::builtin("Symbol", types) {
+                return Err("expected iterator symbol".to_owned());
+            }
+            let key = key.as_property_access_expression();
+            if key.expression().kind() != Kind::Identifier
+                || key.expression().as_identifier().text() != "Symbol"
+                || key.name().kind() != Kind::Identifier
+                || symbol.is_some()
+                || super::is_async_function(method)
+                || !matches!(body.as_block().statements().nodes(), [ret] if ret.kind()==Kind::ReturnStatement && ret.as_return_statement().expression().is_some_and(|e|e.kind()==Kind::ThisKeyword))
+            {
+                return Err("iterator symbol must return this".to_owned());
+            }
+            symbol = Some(key.name().as_identifier().text());
+        } else if name.kind() != Kind::Identifier
+            || !matches!(name.as_identifier().text(), "next" | "return" | "throw")
+            || methods.insert(name.as_identifier().text().to_owned(), method).is_some()
+        {
+            return Err("unexpected iterator member".to_owned());
+        }
+    }
+    let asynchronous = super::is_async_function(methods["next"]);
+    let expected = if asynchronous { "asyncIterator" } else { "iterator" };
+    if symbol.is_some_and(|key| key != expected)
+        || methods.values().any(|m| super::is_async_function(*m) != asynchronous)
+    {
+        return Err("iterator protocol mismatch".to_owned());
+    }
+    Ok(Some(Handle::Custom {
+        methods,
+        asynchronous,
+        iterable: symbol.is_some(),
+        scope: types.scopes.borrow().len(),
+    }))
+}
+
+fn inline_step(method: P<Node>, types: &Types<'_>, out: &mut Vec<Stmt>) -> Result<Handle, String> {
+    fn unsupported(n: P<Node>) -> bool {
+        matches!(
+            n.kind(),
+            Kind::CallExpression | Kind::NewExpression | Kind::AwaitExpression | Kind::ThisKeyword
+        ) || n.for_each_child(&mut unsupported)
+    }
+    let body = method.body().ok_or("missing iterator body")?;
+    if unsupported(body) {
+        return Err("unsupported call or receiver in iterator".to_owned());
+    }
+    let (last, prefix) =
+        body.as_block().statements().nodes().split_last().ok_or("missing iterator result")?;
+    for &stmt in prefix {
+        if stmt.kind() != Kind::ExpressionStatement {
+            return Err("expected iterator state update".to_owned());
+        }
+        out.extend(super::lower_stmt(stmt, types)?);
+    }
+    if last.kind() != Kind::ReturnStatement || !types.annotations(*last).is_empty() {
+        return Err("expected iterator result return".to_owned());
+    }
+    let result = last.as_return_statement().expression().ok_or("missing iterator result")?;
+    let (fields, _) = super::lower_object_literal_fields(result, types)?;
+    let (mut done, mut value) = (None, None);
+    for (key, expr) in fields {
+        match key.as_str() {
+            "done" => {
+                done = Some(BoolExpr::Var(capture(
+                    types,
+                    out,
+                    Type::Boolean,
+                    Expr::Bool(super::expr_to_bool(expr)?),
+                )));
+            }
+            "value" => {
+                value = Some(NumExpr::Var(capture(
+                    types,
+                    out,
+                    Type::Number,
+                    Expr::Num(super::expr_to_num(expr)?),
+                )));
+            }
+            _ => return Err("unexpected iterator result field".to_owned()),
+        }
+    }
+    Ok(Handle::Step { done: done.ok_or("expected iterator done flag")?, value })
 }
 
 fn iterator(
@@ -108,8 +282,10 @@ fn iterator(
             return Ok(None);
         }
         let method = key.name().as_identifier().text();
-        if let Some(handle @ Handle::Iterator { asynchronous, .. }) =
-            lookup(types, access.expression())
+        if let Some(
+            handle @ (Handle::Iterator { asynchronous, .. }
+            | Handle::Custom { asynchronous, iterable: true, .. }),
+        ) = lookup(types, access.expression())
         {
             let expected = if asynchronous { "asyncIterator" } else { "iterator" };
             if method != expected {
@@ -150,9 +326,18 @@ fn advance(
     let Some((owner, method, args)) = member_call(node) else {
         return Ok(None);
     };
-    let Some(Handle::Iterator { cursor, items, count, asynchronous, generator }) =
-        lookup(types, owner)
-    else {
+    let handle = lookup(types, owner);
+    if let Some(Handle::Custom { methods, scope, asynchronous, .. }) = &handle {
+        if *scope != types.scopes.borrow().len() || !args.is_empty() || (*asynchronous && !awaited)
+        {
+            return Err(
+                "custom iterator requires a direct step in its declaration scope".to_owned()
+            );
+        }
+        let target = methods.get(&method).ok_or("unknown iterator method")?;
+        return inline_step(*target, types, out).map(Some);
+    }
+    let Some(Handle::Iterator { cursor, items, count, asynchronous, generator }) = handle else {
         return Ok(None);
     };
     if asynchronous && !awaited {
@@ -291,27 +476,40 @@ fn immediate(node: P<Node>, types: &Types<'_>) -> Result<Option<Handle>, String>
     if !matches!(ty, Type::Number | Type::Boolean | Type::String) {
         return Err("Promise payload must be scalar".to_owned());
     }
-    Ok(Some(Handle::Promise { ready: true, value, ty, rejected }))
+    Ok(Some(Handle::Promise { ready: Settlement::Immediate, value, ty, rejected }))
+}
+
+// An unselected race participant must not hide an effectful initializer.
+// Closed callbacks are checked by settled() before their result is used.
+fn closed_chain(item: P<Node>, types: &Types<'_>) -> bool {
+    if matches!(lookup(types, item), Some(Handle::Promise { .. })) {
+        return true;
+    }
+    if let Some(arg) =
+        promise_argument(item, "resolve", types).or_else(|| promise_argument(item, "reject", types))
+    {
+        return super::scalar_constant(arg)
+            || (arg.kind() == Kind::Identifier
+                && types.lookup(arg.as_identifier().text()).is_some());
+    }
+    member_call(item).is_some_and(|(owner, method, _)| {
+        matches!(method.as_str(), "then" | "catch" | "finally") && closed_chain(owner, types)
+    })
 }
 
 fn ready_input(item: P<Node>, types: &Types<'_>) -> Result<Handle, String> {
     let handle = if super::scalar_constant(item) {
         let value = lower_expr(item, types)?;
         Handle::Promise {
-            ready: true,
+            ready: Settlement::Immediate,
             ty: expr_type(&value, types).ok_or("unknown Promise type")?,
             value,
             rejected: false,
         }
-    } else if let Some(handle @ Handle::Promise { ready: true, .. }) = lookup(types, item) {
-        handle
-    } else if let Some(arg) =
-        promise_argument(item, "resolve", types).or_else(|| promise_argument(item, "reject", types))
-        && super::scalar_constant(arg)
-    {
-        immediate(item, types)?.ok_or("invalid Promise")?
+    } else if closed_chain(item, types) {
+        settled(item, types)?.ok_or("unsupported Promise chain")?
     } else {
-        return Err("Promise combinator requires already settled values".to_owned());
+        return Err("Promise combinator requires closed scalar outcomes".to_owned());
     };
     Ok(handle)
 }
@@ -370,23 +568,32 @@ fn settled(node: P<Node>, types: &Types<'_>) -> Result<Option<Handle>, String> {
             && let [array] = args.as_slice()
             && array.kind() == Kind::ArrayLiteralExpression
         {
-            let mut selected = None;
+            let mut candidates = Vec::new();
             for item in array.as_array_literal_expression().elements().nodes() {
-                let handle = ready_input(*item, types)?;
-                if selected.is_none()
-                    && (method == "race"
-                        || matches!(handle, Handle::Promise { rejected: false, .. }))
+                let mut handle = ready_input(*item, types)?;
+                let Handle::Promise { ready, rejected, .. } = &mut handle else {
+                    return Err("expected Promise".to_owned());
+                };
+                let mut tasks = types.microtasks.borrow_mut();
+                if matches!(ready, Settlement::Unknown)
+                    || (!matches!(ready, Settlement::Immediate)
+                        && (tasks.first_suspend.is_some_and(|end| end < types.span(node).end)
+                            || !types.targets.borrow().is_empty()))
                 {
-                    selected = Some(handle);
+                    return Err("unresolved Promise ordering across suspension or loop".to_owned());
+                }
+                *ready = tasks.enqueue(*ready);
+                if (method == "race" || !*rejected)
+                    && let Settlement::Reaction(job) = *ready
+                {
+                    candidates.push((job, handle));
                 }
             }
-            return selected
-                .map(|mut handle| {
-                    if let Handle::Promise { ready, .. } = &mut handle {
-                        *ready = false;
-                    }
-                    Some(handle)
-                })
+            let order = types.microtasks.borrow().order();
+            return candidates
+                .into_iter()
+                .min_by_key(|(job, _)| order[*job])
+                .map(|(_, handle)| Some(handle))
                 .ok_or_else(|| "pending race or aggregate rejection is unsupported".to_owned());
         }
         if method == "finally"
@@ -399,14 +606,15 @@ fn settled(node: P<Node>, types: &Types<'_>) -> Result<Option<Handle>, String> {
                 || (body.kind() == Kind::Block && body.as_block().statements().nodes().is_empty()))
             && let Some(Handle::Promise { value, ty, rejected, .. }) = settled(owner, types)?
         {
-            return Ok(Some(Handle::Promise { ready: false, value, ty, rejected }));
+            return Ok(Some(Handle::Promise { ready: Settlement::Unknown, value, ty, rejected }));
         }
         if matches!(method.as_str(), "then" | "catch")
             && let [callback] = args.as_slice()
             && callback.kind() == Kind::ArrowFunction
             && callback.modifiers().is_none()
-            && let Some(Handle::Promise { value, ty, rejected, .. }) = settled(owner, types)?
+            && let Some(Handle::Promise { value, ty, rejected, ready }) = settled(owner, types)?
         {
+            let ready = types.microtasks.borrow_mut().enqueue(ready);
             if let Some(arg) = promise_argument(owner, "resolve", types)
                 .or_else(|| promise_argument(owner, "reject", types))
                 && arg.kind() != Kind::Identifier
@@ -415,7 +623,7 @@ fn settled(node: P<Node>, types: &Types<'_>) -> Result<Option<Handle>, String> {
                 return Err("capture the Promise before applying a callback".to_owned());
             }
             if (method == "catch") != rejected {
-                return Ok(Some(Handle::Promise { ready: false, value, ty, rejected }));
+                return Ok(Some(Handle::Promise { ready, value, ty, rejected }));
             }
             let [param] = callback.parameters() else {
                 return Err("expected one Promise callback parameter".to_owned());
@@ -437,7 +645,7 @@ fn settled(node: P<Node>, types: &Types<'_>) -> Result<Option<Handle>, String> {
             let result =
                 lower_num_expr(body, types)?.subst(&BTreeMap::from([(name.to_owned(), arg)]));
             return Ok(Some(Handle::Promise {
-                ready: false,
+                ready,
                 value: Expr::Num(result),
                 ty: Type::Number,
                 rejected: false,
@@ -478,7 +686,8 @@ pub(super) fn declaration(
         return Ok(true);
     }
     if awaits == 0
-        && let Some(handle) = lookup(types, node).or(iterator(node, types, out)?)
+        && let Some(handle) =
+            lookup(types, node).or(iterator(node, types, out)?).or(custom(node, types)?)
     {
         bind(types, name, handle);
         return Ok(true);
@@ -525,4 +734,125 @@ pub(super) fn statement(node: P<Node>, types: &Types<'_>) -> Result<Option<Vec<S
         return Ok(Some(vec![if rejected { Stmt::Throw(value) } else { Stmt::Expr(value) }]));
     }
     Ok(None)
+}
+
+// Recognize jobs whose entire observable state is in this block. A direct
+// await of an immediate value enqueues a continuation behind current jobs.
+// Jobs queued by a callback run after that continuation, on the next drain.
+fn callback(expr: P<Node>, types: &Types<'_>) -> Result<Option<P<Node>>, String> {
+    if expr.kind() != Kind::CallExpression {
+        return Ok(None);
+    }
+    let call = expr.as_call_expression();
+    let callee = call.expression();
+    let direct = callee.kind() == Kind::Identifier
+        && callee.as_identifier().text() == "queueMicrotask"
+        && super::builtin("queueMicrotask", types);
+    if !direct
+        && !member_call(expr).is_some_and(|(owner, method, _)| {
+            method == "then"
+                && promise_argument(owner, "resolve", types).is_some_and(super::scalar_constant)
+        })
+    {
+        return Ok(None);
+    }
+    let [arrow] = call.arguments().nodes() else { return Ok(None) };
+    if arrow.kind() != Kind::ArrowFunction
+        || !arrow.parameters().is_empty()
+        || arrow.modifiers().is_some()
+    {
+        return Ok(None);
+    }
+    let body = arrow.as_arrow_function().body().ok_or("missing microtask callback body")?;
+    Ok((body.kind() == Kind::Block).then_some(body))
+}
+
+fn update(expr: P<Node>, types: &Types<'_>) -> bool {
+    fn scalar(n: P<Node>, types: &Types<'_>) -> bool {
+        match n.kind() {
+            Kind::Identifier => types.lookup(n.as_identifier().text()) == Some(Type::Number),
+            Kind::NumericLiteral => true,
+            Kind::ParenthesizedExpression => {
+                scalar(n.as_parenthesized_expression().expression(), types)
+            }
+            Kind::BinaryExpression => {
+                let b = n.as_binary_expression();
+                matches!(
+                    b.operator_token().kind(),
+                    Kind::PlusToken | Kind::MinusToken | Kind::AsteriskToken
+                ) && scalar(b.left(), types)
+                    && scalar(b.right(), types)
+            }
+            _ => false,
+        }
+    }
+    if expr.kind() != Kind::BinaryExpression {
+        return false;
+    }
+    let b = expr.as_binary_expression();
+    b.left().kind() == Kind::Identifier
+        && matches!(
+            b.operator_token().kind(),
+            Kind::EqualsToken | Kind::PlusEqualsToken | Kind::MinusEqualsToken
+        )
+        && scalar(b.left(), types)
+        && scalar(b.right(), types)
+}
+
+pub(super) fn schedule(
+    nodes: &[P<Node>],
+    types: &Types<'_>,
+    out: &mut Vec<Stmt>,
+) -> Result<usize, String> {
+    let mut jobs = std::collections::VecDeque::new();
+    for (index, &stmt) in nodes.iter().enumerate() {
+        if stmt.kind() != Kind::ExpressionStatement || !types.annotations(stmt).is_empty() {
+            break;
+        }
+        let expr = stmt.as_expression_statement().expression();
+        if let Some(job) = callback(expr, types)? {
+            jobs.push_back(job);
+            continue;
+        }
+        if jobs.is_empty() {
+            return Ok(0);
+        }
+        if update(expr, types) {
+            out.extend(super::lower_expression_node(expr, types)?);
+            continue;
+        }
+        let (inner, awaits) = skip_awaits(expr);
+        if awaits != 1
+            || !(super::scalar_constant(inner)
+                || promise_argument(inner, "resolve", types).is_some_and(super::scalar_constant))
+        {
+            break;
+        }
+        out.extend(super::lower_stmt(stmt, types)?);
+        for _ in 0..jobs.len() {
+            let job = jobs.pop_front().ok_or("missing queued reaction")?;
+            for &step in job.as_block().statements().nodes() {
+                if step.kind() != Kind::ExpressionStatement || !types.annotations(step).is_empty() {
+                    return Err("unsupported microtask statement".to_owned());
+                }
+                let action = step.as_expression_statement().expression();
+                if let Some(nested) = callback(action, types)? {
+                    jobs.push_back(nested);
+                } else if update(action, types) {
+                    out.extend(super::lower_expression_node(action, types)?);
+                } else {
+                    return Err("only numeric updates and scheduling are supported in microtasks"
+                        .to_owned());
+                }
+            }
+        }
+        if jobs.is_empty() {
+            return Ok(index + 1);
+        }
+    }
+    if jobs.is_empty() {
+        Ok(0)
+    } else {
+        Err("pending microtasks require a direct await of an immediate value".to_owned())
+    }
 }

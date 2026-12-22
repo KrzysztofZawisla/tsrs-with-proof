@@ -17,6 +17,9 @@ use crate::ir::{BoolExpr, CmpOp, Expr, NumExpr, SourceSpan, StringExpr};
 /// The kind of a contract annotation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnnotationKind {
+    Finite,
+    Predicate,
+    Ghost,
     Requires,
     Ensures,
     Invariant,
@@ -187,6 +190,9 @@ fn parse_annotation(rest: &str) -> Option<Annotation> {
     let tag = parts.next().unwrap_or("");
     let text = parts.next().unwrap_or("").trim();
     let kind = match tag {
+        "finite" => AnnotationKind::Finite,
+        "predicate" => AnnotationKind::Predicate,
+        "ghost" => AnnotationKind::Ghost,
         "requires" => AnnotationKind::Requires,
         "ensures" => AnnotationKind::Ensures,
         "invariant" => AnnotationKind::Invariant,
@@ -286,8 +292,22 @@ pub fn line_number_at(source: &str, offset: u32) -> u32 {
 
 /// Parse a formula annotation.
 pub fn parse_formula(text: &str) -> Result<BoolExpr, String> {
+    parse_condition(text, false, &Predicates::default())
+}
+
+pub fn parse_heap_formula(text: &str) -> Result<BoolExpr, String> {
+    parse_condition(text, true, &Predicates::default())
+}
+
+pub fn parse_condition(
+    text: &str,
+    heap: bool,
+    predicates: &Predicates,
+) -> Result<BoolExpr, String> {
     let tokens = tokenize(text)?;
+    let tokens = predicates.expand(&tokens, 0, &mut 8192)?;
     let mut parser = Parser::new(tokens);
+    parser.heap = heap;
     let expression = parser.parse_iff()?;
     let formula = as_bool(expression)?;
     if !parser.at_end() {
@@ -441,6 +461,9 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             continue;
         }
         let single = match ch {
+            ',' => Some(","),
+            '[' => Some("["),
+            ']' => Some("]"),
             '.' => Some("."),
             '+' => Some("+"),
             '-' => Some("-"),
@@ -468,13 +491,14 @@ fn starts_with(chars: &[char], index: usize, pattern: &str) -> bool {
 }
 
 struct Parser {
+    heap: bool,
     tokens: Vec<Token>,
     position: usize,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Parser {
-        Parser { tokens, position: 0 }
+        Parser { tokens, position: 0, heap: false }
     }
 
     fn peek(&self) -> Token {
@@ -642,10 +666,28 @@ impl Parser {
             return Ok(Expr::Num(NumExpr::neg(as_num(value)?)));
         }
         let value = self.parse_primary()?;
+        if self.eat_op("[") {
+            let Expr::Num(NumExpr::Var(name)) = value else {
+                return Err("expected local array name".to_owned());
+            };
+            let index = as_num(self.parse_additive()?)?;
+            self.expect_op("]")?;
+            return Ok(Expr::Num(NumExpr::DynamicIndex {
+                name: crate::ir::StaticOperand { value: name, awaits: 0 },
+                index: Box::new(index),
+                span: SourceSpan::default(),
+            }));
+        }
         if !self.eat_op(".") {
             return Ok(value);
         }
-        if self.expect_ident()? != "length" {
+        let field = self.expect_ident()?;
+        if self.heap
+            && let Expr::Num(NumExpr::Var(name)) = &value
+        {
+            return Ok(Expr::Num(NumExpr::Var(format!("{name}.{field}"))));
+        }
+        if field != "length" {
             return Err("only string length is supported in contracts".to_owned());
         }
         let text = match value {
@@ -677,4 +719,184 @@ impl Parser {
             other => Err(format!("unexpected token {other:?}")),
         }
     }
+}
+
+/// Closed, nonrecursive formula definitions scoped to a single function.
+#[derive(Default)]
+pub struct Predicates(std::collections::BTreeMap<String, (Vec<String>, Vec<Token>)>);
+
+fn arguments(tokens: &[Token]) -> Result<(Vec<&[Token]>, usize), String> {
+    let mut args = Vec::new();
+    let mut depth = 0;
+    let mut start = 0;
+    for (i, t) in tokens.iter().enumerate() {
+        match t {
+            Token::Op("(") => depth += 1,
+            Token::Op(")") if depth == 0 => {
+                args.push(&tokens[start..i]);
+                return Ok((args, i + 1));
+            }
+            Token::Op(")") => depth -= 1,
+            Token::Op(",") if depth == 0 => {
+                args.push(&tokens[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    Err("unterminated specification call".to_owned())
+}
+
+impl Predicates {
+    pub fn from_annotations(annotations: &[Annotation]) -> Result<Self, String> {
+        let mut defs = Self::default();
+        for ann in annotations.iter().filter(|a| a.kind == AnnotationKind::Predicate) {
+            let (signature, body) =
+                ann.text.split_once('=').ok_or("expected @predicate name(x) = formula")?;
+            let tokens = tokenize(signature)?;
+            let [Token::Ident(name), Token::Op("("), rest @ .., Token::Eof] = tokens.as_slice()
+            else {
+                return Err("expected predicate signature".to_owned());
+            };
+            let (args, end) = arguments(rest)?;
+            if end != rest.len()
+                || matches!(name.as_str(), "old" | "forall" | "exists" | "true" | "false")
+                || defs.0.contains_key(name)
+            {
+                return Err("invalid or duplicate predicate".to_owned());
+            }
+            let mut params = Vec::new();
+            for arg in args {
+                let [Token::Ident(id)] = arg else {
+                    return Err("expected predicate parameter".to_owned());
+                };
+                if params.contains(id) || matches!(id.as_str(), "true" | "false" | "old") {
+                    return Err("invalid predicate parameter".to_owned());
+                }
+                params.push(id.clone());
+            }
+            let mut body = tokenize(body)?;
+            body.pop();
+            if body.iter().any(|t|matches!(t,Token::Ident(id) if !params.contains(id) && !matches!(id.as_str(),"true"|"false"))) {
+                return Err("predicate cannot capture variables".to_owned());
+            }
+            let mut parser = Parser::new(body.clone());
+            as_bool(parser.parse_iff()?)?;
+            if !parser.at_end() || params.iter().any(|p| !body.contains(&Token::Ident(p.clone()))) {
+                return Err("invalid predicate body or unused parameter".to_owned());
+            }
+            defs.0.insert(name.clone(), (params, body));
+        }
+        Ok(defs)
+    }
+
+    fn expand(
+        &self,
+        tokens: &[Token],
+        depth: usize,
+        fuel: &mut usize,
+    ) -> Result<Vec<Token>, String> {
+        if depth > 16 {
+            return Err("specification nesting limit".to_owned());
+        }
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos < tokens.len() {
+            let t = &tokens[pos];
+            pos += 1;
+            *fuel = fuel.checked_sub(1).ok_or("specification expansion limit")?;
+            let Token::Ident(name) = t else {
+                out.push(t.clone());
+                continue;
+            };
+            if tokens.get(pos) != Some(&Token::Op("(")) || name == "old" {
+                out.push(t.clone());
+                continue;
+            }
+            let (args, consumed) = arguments(&tokens[pos + 1..])?;
+            pos += consumed + 1;
+            out.push(Token::Op("("));
+            if matches!(name.as_str(), "forall" | "exists") {
+                let [[Token::Ident(id)], [Token::Number(lo)], [Token::Number(hi)], body] =
+                    args.as_slice()
+                else {
+                    return Err("expected forall(i, lower, upper, condition) with literal bounds"
+                        .to_owned());
+                };
+                if hi < lo
+                    || hi - lo > 256
+                    || body.is_empty()
+                    || matches!(id.as_str(), "old" | "true" | "false" | "result")
+                {
+                    return Err("invalid quantifier range or binder".to_owned());
+                }
+                let all = name == "forall";
+                let mut terms = Vec::new();
+                // Check the body even for a vacuous quantifier.
+                for n in (*lo..*hi).chain((hi == lo).then_some(*lo)) {
+                    let instantiated = body
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| {
+                            if matches!(t,Token::Ident(found) if found==id)
+                                && (i == 0 || body[i - 1] != Token::Op("."))
+                            {
+                                Token::Number(n)
+                            } else {
+                                t.clone()
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    let mut term = self.expand(&instantiated, depth + 1, fuel)?;
+                    if hi == lo {
+                        term.push(Token::Eof);
+                        let mut parser = Parser::new(term);
+                        as_bool(parser.parse_iff()?)?;
+                        if !parser.at_end() {
+                            return Err("invalid quantified body".to_owned());
+                        }
+                        out.push(Token::Ident(if all { "true" } else { "false" }.to_owned()));
+                    } else {
+                        terms.push(term);
+                    }
+                }
+                balanced_terms(&terms, if all { "&&" } else { "||" }, &mut out);
+            } else {
+                let (params, body) = self.0.get(name).ok_or("unknown predicate in contract")?;
+                if args.len() != params.len() {
+                    return Err("wrong predicate arity".to_owned());
+                }
+                for part in body {
+                    if let Token::Ident(id) = part
+                        && let Some(i) = params.iter().position(|p| p == id)
+                    {
+                        out.push(Token::Op("("));
+                        out.extend(self.expand(args[i], depth + 1, fuel)?);
+                        out.push(Token::Op(")"));
+                    } else {
+                        *fuel = fuel.checked_sub(1).ok_or("specification expansion limit")?;
+                        out.push(part.clone());
+                    }
+                }
+            }
+            out.push(Token::Op(")"));
+        }
+        Ok(out)
+    }
+}
+
+fn balanced_terms(terms: &[Vec<Token>], op: &'static str, out: &mut Vec<Token>) {
+    if terms.is_empty() {
+        return;
+    }
+    out.push(Token::Op("("));
+    if let [term] = terms {
+        out.extend_from_slice(term);
+    } else {
+        let (a, b) = terms.split_at(terms.len() / 2);
+        balanced_terms(a, op, out);
+        out.push(Token::Op(op));
+        balanced_terms(b, op, out);
+    }
+    out.push(Token::Op(")"));
 }

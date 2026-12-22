@@ -33,6 +33,8 @@ pub struct ProofDiagnostic {
 /// One function's coverage in the explicit trusted-base report.
 #[derive(Clone, Debug, Serialize)]
 pub struct TrustedBaseEntry {
+    pub source_hash: Option<String>,
+    pub arithmetic: crate::ir::Arithmetic,
     pub function: String,
     pub module_path: Option<String>,
     pub status: FunctionStatus,
@@ -47,6 +49,28 @@ pub struct TrustedBaseReport {
     pub javascript_engine_trusted: bool,
     pub notes: Vec<String>,
     pub functions: Vec<TrustedBaseEntry>,
+}
+
+fn collect_assumptions(stmts: &[crate::ir::Stmt], out: &mut Vec<String>) {
+    use crate::ir::Stmt;
+    for stmt in stmts {
+        match stmt {
+            Stmt::Assume(expr, _) => out.push(format!("@assume {expr:?}")),
+            Stmt::If { then_branch, else_branch, .. } => {
+                collect_assumptions(then_branch, out);
+                collect_assumptions(else_branch, out);
+            }
+            Stmt::Block(body) | Stmt::While { body, .. } | Stmt::ForOfVar { body, .. } => {
+                collect_assumptions(body, out);
+            }
+            Stmt::Try { try_block, catch_block, finally_block, .. } => {
+                collect_assumptions(try_block, out);
+                collect_assumptions(catch_block.as_deref().unwrap_or_default(), out);
+                collect_assumptions(finally_block, out);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Build an explicit description of the trusted base and coverage per function.
@@ -83,7 +107,15 @@ pub fn trusted_base_report(program: &Program, report: &ProgramReport) -> Trusted
                 ),
             }
         }
+        if function.finite {
+            assumptions.push(
+                "finite specialization assumes standard builtins and boolean inputs".to_owned(),
+            );
+        }
+        collect_assumptions(&function.body, &mut assumptions);
         functions.push(TrustedBaseEntry {
+            source_hash: function.source_hash.clone(),
+            arithmetic: function.arithmetic,
             function: function.name.clone(),
             module_path: function.module_path.clone(),
             status,

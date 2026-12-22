@@ -23,6 +23,7 @@ pub mod ir;
 pub mod js;
 mod js_string;
 pub mod kernel;
+pub mod lean;
 pub mod lower;
 mod names;
 mod smt;

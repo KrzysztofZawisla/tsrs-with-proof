@@ -3,6 +3,7 @@
 //! The lowering is a trusted front end, just like Rattle's source-to-MIR
 //! lowering: proofs are about the IR produced here.
 
+mod finite;
 mod heap;
 mod protocol;
 
@@ -19,7 +20,7 @@ use tsrs_core::{P, ScriptKind};
 use tsrs_parser::parse_source_file;
 
 use crate::contracts::{
-    Annotation, AnnotationKind, annotations_for_node, line_number_at, parse_formula, parse_num,
+    Annotation, AnnotationKind, annotations_for_node, line_number_at, parse_num,
 };
 use crate::ir::{
     BoolExpr, CmpOp, Expr, Function, NumExpr, Param, Program, ScalarLiteral, SourceSpan,
@@ -40,8 +41,11 @@ struct Binding {
 }
 
 struct Types<'a> {
+    predicates: crate::contracts::Predicates,
+    ghosts: std::cell::RefCell<Vec<BTreeMap<String, NumExpr>>>,
     arithmetic: crate::ir::Arithmetic,
     heap_refs: std::cell::RefCell<Vec<BTreeMap<String, String>>>,
+    microtasks: std::cell::RefCell<protocol::Microtasks>,
     handles: std::cell::RefCell<Vec<BTreeMap<String, protocol::Handle>>>,
     heap: std::cell::RefCell<Option<heap::Heap>>,
     functions: &'a BTreeMap<String, Signature>,
@@ -76,8 +80,11 @@ impl<'a> Types<'a> {
             initial.insert(param.name.clone(), Binding { ty: Some(param.ty), initialized: true });
         }
         Types {
+            predicates: crate::contracts::Predicates::default(),
+            ghosts: std::cell::RefCell::default(),
             arithmetic: crate::ir::Arithmetic::Kernel,
             heap_refs: std::cell::RefCell::new(vec![BTreeMap::new()]),
+            microtasks: std::cell::RefCell::default(),
             handles: std::cell::RefCell::new(vec![BTreeMap::new()]),
             heap: std::cell::RefCell::default(),
             functions,
@@ -324,6 +331,7 @@ impl<'a> Types<'a> {
     }
 
     fn push_scope(&self) {
+        self.ghosts.borrow_mut().push(BTreeMap::new());
         self.heap_refs.borrow_mut().push(BTreeMap::new());
         self.handles.borrow_mut().push(BTreeMap::new());
         self.scopes.borrow_mut().push(BTreeMap::new());
@@ -336,6 +344,7 @@ impl<'a> Types<'a> {
     }
 
     fn pop_scope(&self) {
+        self.ghosts.borrow_mut().pop();
         self.heap_refs.borrow_mut().pop();
         self.handles.borrow_mut().pop();
         self.scopes.borrow_mut().pop();
@@ -445,7 +454,7 @@ pub fn lower_source_file(file: P<SourceFile>) -> Result<Program, String> {
             identifiers.clone(),
         );
         types.arithmetic = function.arithmetic;
-        function.body = heap::body(body, &types, function.heap)?;
+        function.body = proof_body(node, body, &mut types, &function)?;
         crate::vc::validate_contracts(&function)?;
         validate_restricted_calls(&function.body, &signatures, false)?;
         functions.push(function);
@@ -1056,7 +1065,8 @@ pub fn lower_module_project(
                 used_identifiers.clone(),
             );
             types.arithmetic = declaration.function.arithmetic;
-            declaration.function.body = heap::body(body, &types, declaration.function.heap)?;
+            declaration.function.body =
+                proof_body(declaration.node, body, &mut types, &declaration.function)?;
             crate::vc::validate_contracts(&declaration.function)?;
             validate_restricted_calls(&declaration.function.body, &signatures, false)?;
             functions.push(declaration.function);
@@ -1146,7 +1156,7 @@ fn validate_user_identifier(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_identifiers(file: P<SourceFile>) -> BTreeSet<String> {
+pub(super) fn collect_identifiers(file: P<SourceFile>) -> BTreeSet<String> {
     fn visit(node: P<Node>, identifiers: &mut BTreeSet<String>) {
         if node.kind() == Kind::Identifier {
             identifiers.insert(node.as_identifier().text().to_owned());
@@ -1598,7 +1608,11 @@ fn ensure_string_initialized(expression: &StringExpr, types: &Types<'_>) -> Resu
     }
 }
 
-fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<Function, String> {
+pub(super) fn lower_header(
+    node: P<Node>,
+    file: P<SourceFile>,
+    file_hash: &str,
+) -> Result<Function, String> {
     let source = file.text();
     let declaration = node.as_function_declaration();
     if declaration.asterisk_token().is_some() {
@@ -1619,6 +1633,7 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
     let offset = tsrs_scanner::get_token_pos_of_node(node, file, false);
     let line = line_number_at(source, offset);
     let anns = annotations_for_node(file, node);
+    let predicates = crate::contracts::Predicates::from_annotations(&anns)?;
     let mut requires = Vec::new();
     let mut ensures = Vec::new();
     let mut requires_spans = Vec::new();
@@ -1637,7 +1652,7 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
         match annotation.kind {
             AnnotationKind::Requires => {
                 requires.push(attach_bool_formula(
-                    parse_formula(&annotation.text)?,
+                    crate::contracts::parse_condition(&annotation.text, false, &predicates)?,
                     file,
                     annotation,
                 ));
@@ -1645,12 +1660,13 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
             }
             AnnotationKind::Ensures => {
                 ensures.push(attach_bool_formula(
-                    parse_formula(&annotation.text)?,
+                    crate::contracts::parse_condition(&annotation.text, false, &predicates)?,
                     file,
                     annotation,
                 ));
                 ensures_spans.push(annotation.span);
             }
+            AnnotationKind::Ghost => return Err("@ghost belongs before a statement".to_owned()),
             AnnotationKind::Heap => {
                 heap = true;
                 verified = true;
@@ -1667,11 +1683,15 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
                 verified = true;
             }
             AnnotationKind::Trusted => trusted = true,
-            AnnotationKind::Verified => verified = true,
+            AnnotationKind::Verified | AnnotationKind::Finite => verified = true,
             AnnotationKind::Total => total = true,
             AnnotationKind::NeverPanics => never_panics = true,
             AnnotationKind::Signals => signals.push((
-                attach_bool_formula(parse_formula(&annotation.text)?, file, annotation),
+                attach_bool_formula(
+                    crate::contracts::parse_condition(&annotation.text, false, &predicates)?,
+                    file,
+                    annotation,
+                ),
                 annotation.span,
             )),
             AnnotationKind::NoThrow => no_throw = true,
@@ -1683,7 +1703,10 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
                     Some(attach_num_formula(parse_num(&annotation.text)?, file, annotation));
                 decreases_span = Some(annotation.span);
             }
-            AnnotationKind::Invariant | AnnotationKind::Assert | AnnotationKind::Assume => {}
+            AnnotationKind::Predicate
+            | AnnotationKind::Invariant
+            | AnnotationKind::Assert
+            | AnnotationKind::Assume => {}
         }
     }
     let mut bounds = BTreeMap::new();
@@ -1802,6 +1825,7 @@ fn lower_header(node: P<Node>, file: P<SourceFile>, file_hash: &str) -> Result<F
         .collect();
     Ok(Function {
         heap,
+        finite: anns.iter().any(|a| a.kind == AnnotationKind::Finite),
         arithmetic,
         source_name: Some(name.clone()),
         name,
@@ -1838,7 +1862,7 @@ fn source_span(file: P<SourceFile>, node: P<Node>) -> SourceSpan {
     SourceSpan { start, end, line: line as u32 + 1, column: character + 1 }
 }
 
-fn source_hash(text: &str) -> String {
+pub(super) fn source_hash(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {
@@ -2775,6 +2799,60 @@ fn infer_expr_type(node: P<Node>, types: &Types<'_>) -> Option<Type> {
     }
 }
 
+fn proof_body(
+    node: P<Node>,
+    body: P<Node>,
+    types: &mut Types<'_>,
+    function: &Function,
+) -> Result<Vec<Stmt>, String> {
+    let annotations = types.annotations(node);
+    types.predicates = crate::contracts::Predicates::from_annotations(&annotations)?;
+    if function.finite {
+        return finite::lower(body, types, function);
+    }
+    heap::body(body, types, function.heap)
+}
+
+fn ghost_bindings(types: &Types<'_>) -> BTreeMap<String, NumExpr> {
+    types.ghosts.borrow().iter().flat_map(Clone::clone).collect()
+}
+
+fn ghost_statement(text: &str, types: &Types<'_>) -> Result<Stmt, String> {
+    let (left, right) = text.split_once('=').ok_or("expected @ghost let name = expression")?;
+    let decl = left.trim().strip_prefix("let ");
+    let name = decl.unwrap_or(left).trim();
+    if name.is_empty()
+        || name.starts_with(|c: char| c.is_ascii_digit())
+        || !name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+        || matches!(name, "true" | "false" | "old" | "result" | "null" | "undefined")
+        || types.is_bound(name)
+    {
+        return Err("invalid or shadowed ghost name".to_owned());
+    }
+    let bindings = ghost_bindings(types);
+    let value = parse_num(right)?.subst(&bindings);
+    ensure_num_initialized(&value, types)?;
+    let value = Expr::Num(value);
+    if decl.is_some() {
+        if bindings.contains_key(name) {
+            return Err("duplicate ghost binding".to_owned());
+        }
+        let temp = types.fresh("__ghost");
+        types
+            .ghosts
+            .borrow_mut()
+            .last_mut()
+            .ok_or("missing ghost scope")?
+            .insert(name.to_owned(), NumExpr::Var(temp.clone()));
+        Ok(Stmt::Let { name: temp, ty: Some(Type::Number), value })
+    } else {
+        let Some(NumExpr::Var(temp)) = bindings.get(name) else {
+            return Err("unknown ghost binding".to_owned());
+        };
+        Ok(Stmt::Assign { name: temp.clone(), value })
+    }
+}
+
 fn lower_block(node: P<Node>, types: &Types<'_>) -> Result<Vec<Stmt>, String> {
     if node.kind() != Kind::Block {
         return Err("expected a block".to_owned());
@@ -2805,8 +2883,15 @@ fn lower_block(node: P<Node>, types: &Types<'_>) -> Result<Vec<Stmt>, String> {
             }
         }
         let mut statements = Vec::new();
-        for statement in block.statements().nodes() {
-            statements.extend(lower_stmt(*statement, types)?);
+        let mut rest = block.statements().nodes();
+        while let Some((&stmt, tail)) = rest.split_first() {
+            let scheduled = protocol::schedule(rest, types, &mut statements)?;
+            if scheduled == 0 {
+                statements.extend(lower_stmt(stmt, types)?);
+                rest = tail;
+            } else {
+                rest = &rest[scheduled..];
+            }
         }
         Ok(statements)
     })();
@@ -2856,11 +2941,20 @@ fn lower_stmt_inner(
     anns: &[Annotation],
 ) -> Result<Vec<Stmt>, String> {
     let mut prefix = Vec::new();
+    let predicates = &types.predicates;
     for annotation in anns {
         match annotation.kind {
+            AnnotationKind::Finite | AnnotationKind::Predicate => {
+                return Err("function annotation inside body".to_owned());
+            }
+            AnnotationKind::Ghost => prefix.push(ghost_statement(&annotation.text, types)?),
             AnnotationKind::Assert => {
-                let formula =
-                    attach_bool_formula(parse_formula(&annotation.text)?, types.file, annotation);
+                let formula = attach_bool_formula(
+                    crate::contracts::parse_condition(&annotation.text, false, predicates)?,
+                    types.file,
+                    annotation,
+                );
+                let formula = formula.subst(&ghost_bindings(types), &BTreeMap::new());
                 ensure_bool_initialized(&formula, types)?;
                 prefix.push(Stmt::Assert(
                     normalize_boolean_equalities(formula, &|name| types.lookup(name)),
@@ -2868,8 +2962,12 @@ fn lower_stmt_inner(
                 ));
             }
             AnnotationKind::Assume => {
-                let formula =
-                    attach_bool_formula(parse_formula(&annotation.text)?, types.file, annotation);
+                let formula = attach_bool_formula(
+                    crate::contracts::parse_condition(&annotation.text, false, predicates)?,
+                    types.file,
+                    annotation,
+                );
+                let formula = formula.subst(&ghost_bindings(types), &BTreeMap::new());
                 ensure_bool_initialized(&formula, types)?;
                 prefix.push(Stmt::Assume(
                     normalize_boolean_equalities(formula, &|name| types.lookup(name)),
@@ -3490,6 +3588,9 @@ fn lower_variable_declaration_list(node: P<Node>, types: &Types<'_>) -> Result<V
         }
         let name = name_node.as_identifier().text().to_owned();
         validate_user_identifier(&name)?;
+        if types.ghosts.borrow().iter().any(|scope| scope.contains_key(&name)) {
+            return Err("local shadows ghost binding".to_owned());
+        }
         let Some(initializer) = declaration.initializer() else {
             return Err(format!("variable {name} needs an initializer"));
         };
@@ -3719,6 +3820,12 @@ fn lower_variable_declaration_list(node: P<Node>, types: &Types<'_>) -> Result<V
             return Err(format!(
                 "string array initializer for {name} must be an array literal or split call"
             ));
+        }
+        if types.arithmetic == crate::ir::Arithmetic::Nonlinear
+            && types.heap.borrow().is_some()
+            && initializer_kind == Kind::ArrayLiteralExpression
+        {
+            return Err("dynamic SMT arrays are reserved for heap storage".to_owned());
         }
         let inferred = ty.or_else(|| infer_expr_type(initializer, types));
         let value = lower_expr(initializer, types)?;
@@ -5199,8 +5306,12 @@ fn lower_loop_annotations(
     for annotation in anns {
         match annotation.kind {
             AnnotationKind::Invariant => {
-                let formula =
-                    attach_bool_formula(parse_formula(&annotation.text)?, types.file, annotation);
+                let formula = attach_bool_formula(
+                    heap::loop_formula(&annotation.text, types)?,
+                    types.file,
+                    annotation,
+                );
+                let formula = formula.subst(&ghost_bindings(types), &BTreeMap::new());
                 ensure_bool_initialized(&formula, types)?;
                 let formula = normalize_boolean_equalities(formula, &|name| types.lookup(name));
                 invariant_clauses.push((formula, annotation.span));
@@ -5210,13 +5321,22 @@ fn lower_loop_annotations(
                 if decreases.is_some() {
                     return Err("multiple @decreases annotations on a loop".to_owned());
                 }
-                let formula =
-                    attach_num_formula(parse_num(&annotation.text)?, types.file, annotation);
+                let formula = attach_num_formula(
+                    parse_num(&annotation.text)?.subst(&ghost_bindings(types)),
+                    types.file,
+                    annotation,
+                );
                 ensure_num_initialized(&formula, types)?;
                 decreases = Some(formula);
                 decreases_span = Some(annotation.span);
             }
             _ => {}
+        }
+    }
+    if let Some(span) = invariant_spans.first().copied() {
+        for fact in heap::invariants(types) {
+            invariant_clauses.insert(0, (fact, span));
+            invariant_spans.insert(0, span);
         }
     }
     Ok(LoopAnnotations { decreases, invariant_spans, invariant_clauses, decreases_span })
@@ -6239,10 +6359,10 @@ fn lower_binary(node: P<Node>, types: &Types<'_>) -> Result<Expr, String> {
             lower_num_expr(right, types)?,
         ))),
         Kind::EqualsEqualsToken | Kind::EqualsEqualsEqualsToken => {
-            lower_equality(left, right, true, types)
+            lower_equality(left, right, true, operator == Kind::EqualsEqualsToken, types)
         }
         Kind::ExclamationEqualsToken | Kind::ExclamationEqualsEqualsToken => {
-            lower_equality(left, right, false, types)
+            lower_equality(left, right, false, operator == Kind::ExclamationEqualsToken, types)
         }
         Kind::AmpersandAmpersandToken => Ok(Expr::Bool(BoolExpr::and(
             lower_bool_expr(left, types)?,
@@ -6267,10 +6387,20 @@ fn lower_equality(
     left: P<Node>,
     right: P<Node>,
     equal: bool,
+    loose: bool,
     types: &Types<'_>,
 ) -> Result<Expr, String> {
     match (heap::reference(left, types)?, heap::reference(right, types)?) {
         (Some(a), Some(b)) => {
+            if loose {
+                // Both nullish sentinels compare equal only in loose equality.
+                let absent = |v: NumExpr| BoolExpr::compare(CmpOp::Lt, v, NumExpr::Const(0));
+                let same = BoolExpr::or(
+                    BoolExpr::compare(CmpOp::Eq, a.clone(), b.clone()),
+                    BoolExpr::and(absent(a), absent(b)),
+                );
+                return Ok(Expr::Bool(if equal { same } else { BoolExpr::not(same) }));
+            }
             return Ok(Expr::Bool(BoolExpr::compare(
                 if equal { CmpOp::Eq } else { CmpOp::Ne },
                 a,

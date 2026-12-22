@@ -1,6 +1,6 @@
-//! Finite allocation sites. References are indices into parallel field arrays.
+//! Finite kernel sites or dynamic allocation in real SMT mode. References are indices into parallel field arrays.
 //! The existing array verifier supplies bounds proofs, conditional updates and
-//! snapshots. A site may run at most once in one invocation.
+//! snapshots. Dynamic allocations append to synchronized field arrays.
 use super::{
     BTreeMap, BoolExpr, Expr, Kind, Node, NumExpr, P, StaticOperand, Stmt, Type, Types,
     class_fields, expr_type, lower_bool_expr, lower_expr,
@@ -9,6 +9,7 @@ use super::{
 #[derive(Default)]
 pub(super) struct Heap {
     fields: BTreeMap<String, Field>,
+    dynamic: bool,
     sites: usize,
 }
 
@@ -26,14 +27,25 @@ fn column(value: String) -> StaticOperand<String> {
 }
 
 pub(super) fn body(node: P<Node>, types: &Types<'_>, enabled: bool) -> Result<Vec<Stmt>, String> {
+    types.microtasks.borrow_mut().scan(node);
     if !enabled {
         return super::lower_block(node, types);
     }
-    types.heap.replace(Some(Heap::default()));
+    let dynamic = types.arithmetic == crate::ir::Arithmetic::Nonlinear;
+    types.heap.replace(Some(Heap { dynamic, ..Heap::default() }));
     let mut body = super::lower_block(node, types)?;
     let heap = types.heap.take().ok_or("missing object heap")?;
     let mut prelude = Vec::new();
     for Field { ty, values: name, slots, sites } in heap.fields.into_values() {
+        if dynamic {
+            let (ty, value) = if ty == Type::Boolean {
+                (Type::BooleanArray, Expr::BoolArray(Vec::new()))
+            } else {
+                (Type::NumberArray, Expr::Array(Vec::new()))
+            };
+            prelude.push(Stmt::Let { name, ty: Some(ty), value });
+            continue;
+        }
         let count = sites.len();
         let mut offsets = vec![Expr::Num(NumExpr::Const(-1)); heap.sites];
         for (index, address) in sites.into_iter().enumerate() {
@@ -73,10 +85,11 @@ fn field(node: P<Node>, types: &Types<'_>) -> Result<Option<(Type, String, NumEx
     }
     let key = access.name().as_identifier().text();
     let state = types.heap.borrow();
-    let field = state
-        .as_ref()
-        .and_then(|heap| heap.fields.get(key))
-        .ok_or_else(|| format!("unknown heap field {key}"))?;
+    let heap = state.as_ref().ok_or("missing heap")?;
+    let field = heap.fields.get(key).ok_or_else(|| format!("unknown heap field {key}"))?;
+    if heap.dynamic {
+        return Ok(Some((field.ty, field.values.clone(), address)));
+    }
     let slot = NumExpr::DynamicIndex {
         name: column(field.slots.clone()),
         index: Box::new(address),
@@ -106,6 +119,11 @@ pub(super) fn reference(node: P<Node>, types: &Types<'_>) -> Result<Option<NumEx
     }
     match node.kind() {
         Kind::NullKeyword => Ok(Some(NumExpr::Const(-1))),
+        Kind::Identifier
+            if node.as_identifier().text() == "undefined" && super::builtin("undefined", types) =>
+        {
+            Ok(Some(NumExpr::Const(-2)))
+        }
         Kind::Identifier => Ok(binding(types, node.as_identifier().text()).map(NumExpr::Var)),
         Kind::ParenthesizedExpression => {
             reference(node.as_parenthesized_expression().expression(), types)
@@ -169,7 +187,9 @@ pub(super) fn allocate(
         }
         return Ok(address);
     }
-    if types.targets.borrow().iter().any(|(_, kind)| *kind != Kind::SwitchStatement) {
+    if types.arithmetic != crate::ir::Arithmetic::Nonlinear
+        && types.targets.borrow().iter().any(|(_, kind)| *kind != Kind::SwitchStatement)
+    {
         return Err(
             "heap allocation inside a loop requires an unbounded allocation model".to_owned()
         );
@@ -206,7 +226,7 @@ pub(super) fn allocate(
     }
     let mut state = types.heap.borrow_mut();
     let heap = state.as_mut().ok_or("missing heap")?;
-    if heap.sites >= 256 || entries.len() > 128 {
+    if !heap.dynamic && (heap.sites >= 256 || entries.len() > 128) {
         return Err("heap allocation budget exceeded".to_owned());
     }
     let mut layout = BTreeMap::new();
@@ -219,6 +239,11 @@ pub(super) fn allocate(
             );
         }
     }
+    if heap.dynamic
+        && (layout.is_empty() || (!heap.fields.is_empty() && !layout.keys().eq(heap.fields.keys())))
+    {
+        return Err("dynamic SMT nodes require a common nonempty field layout".to_owned());
+    }
     for (key, ty) in layout {
         let field = heap.fields.entry(key.clone()).or_insert_with(|| Field {
             ty,
@@ -230,6 +255,23 @@ pub(super) fn allocate(
             return Err(format!("heap field {key} must have one type across layouts"));
         }
         field.sites.push(heap.sites);
+    }
+    if heap.dynamic {
+        let address = types.fresh("__address");
+        let first = heap.fields.values().next().ok_or("missing column")?;
+        out.push(Stmt::Let {
+            name: address.clone(),
+            ty: Some(Type::Number),
+            value: Expr::Num(NumExpr::Length { name: column(first.values.clone()) }),
+        });
+        for (key, _, value) in entries {
+            out.push(Stmt::ArrayPush {
+                name: column(heap.fields[&key].values.clone()),
+                value,
+                destination: None,
+            });
+        }
+        return Ok(Some(NumExpr::Var(address)));
     }
     if heap.fields.len() > 128 {
         return Err("heap field budget exceeded".to_owned());
@@ -296,4 +338,67 @@ pub(super) fn write(
         return Ok(None);
     }
     Ok(Some(out))
+}
+
+// These facts are proved at entry and on every back edge like user invariants.
+pub(super) fn invariants(types: &Types<'_>) -> Vec<BoolExpr> {
+    use crate::ir::CmpOp;
+    let state = types.heap.borrow();
+    let Some(heap) = state.as_ref().filter(|h| h.dynamic) else { return Vec::new() };
+    let mut lengths =
+        heap.fields.values().map(|f| NumExpr::Length { name: column(f.values.clone()) });
+    let Some(size) = lengths.next() else { return Vec::new() };
+    let mut facts = vec![BoolExpr::compare(CmpOp::Ge, size.clone(), NumExpr::Const(0))];
+    for length in lengths {
+        facts.push(BoolExpr::compare(CmpOp::Eq, size.clone(), length));
+    }
+    for scope in types.heap_refs.borrow().iter() {
+        for name in scope.values() {
+            let addr = NumExpr::Var(name.clone());
+            facts.push(BoolExpr::or(
+                BoolExpr::or(
+                    BoolExpr::compare(CmpOp::Eq, addr.clone(), NumExpr::Const(-1)),
+                    BoolExpr::compare(CmpOp::Eq, addr.clone(), NumExpr::Const(-2)),
+                ),
+                BoolExpr::and(
+                    BoolExpr::compare(CmpOp::Ge, addr.clone(), NumExpr::Const(0)),
+                    BoolExpr::compare(CmpOp::Lt, addr, size.clone()),
+                ),
+            ));
+        }
+    }
+    facts
+}
+
+pub(super) fn loop_formula(text: &str, types: &Types<'_>) -> Result<BoolExpr, String> {
+    let state = types.heap.borrow();
+    let Some(heap) = state.as_ref().filter(|h| h.dynamic) else {
+        return crate::contracts::parse_condition(text, false, &types.predicates);
+    };
+    let mut nums = BTreeMap::from([("null".to_owned(), NumExpr::Const(-1))]);
+    if super::builtin("undefined", types) {
+        nums.insert("undefined".to_owned(), NumExpr::Const(-2));
+    }
+    for scope in types.heap_refs.borrow().iter() {
+        for (name, temp) in scope {
+            if binding(types, name).as_ref() != Some(temp) {
+                continue;
+            }
+            nums.insert(name.clone(), NumExpr::Var(temp.clone()));
+            for (key, field) in &heap.fields {
+                if field.ty != Type::Boolean {
+                    nums.insert(
+                        format!("{name}.{key}"),
+                        NumExpr::DynamicIndex {
+                            name: column(field.values.clone()),
+                            index: Box::new(NumExpr::Var(temp.clone())),
+                            span: crate::ir::SourceSpan::default(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    Ok(crate::contracts::parse_condition(text, true, &types.predicates)?
+        .subst(&nums, &BTreeMap::new()))
 }

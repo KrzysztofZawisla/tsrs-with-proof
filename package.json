@@ -14,6 +14,7 @@
     "check:scripts": "node tools/check-scripts.mjs",
     "test:tooling": "node --test tools/gen-diagnostics/test_*.mjs tools/go-fourslash/test_*.mjs tools/release/test_*.mjs tools/repo-conformance/test_*.mjs",
     "test:bench": "node --test bench/bench.test.mjs",
+    "fuzz:proof": "node tools/fuzz/proof.mjs",
     "test:regressions": "bash tools/regressions.sh",
     "test:contentmapper": "bash tools/contentmapper-e2e.sh",
     "bench": "node bench/bench.mjs",

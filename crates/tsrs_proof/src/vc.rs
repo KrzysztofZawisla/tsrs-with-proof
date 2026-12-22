@@ -1169,6 +1169,24 @@ fn regenerate_obligations(
     Ok(templates)
 }
 
+pub(super) fn lean_obligations(
+    function: &Function,
+    program: &Program,
+    mode: Mode,
+) -> Result<Vec<Obligation>, String> {
+    Ok(regenerate_obligations(function, program, mode)?
+        .into_iter()
+        .map(|o| Obligation {
+            name: o.name,
+            context: o.context,
+            goal: o.goal,
+            span: o.span,
+            clause_span: o.clause_span,
+            clause_module_path: o.clause_module_path,
+        })
+        .collect())
+}
+
 fn issue_certificate(
     function: &Function,
     program: &Program,
@@ -5255,7 +5273,7 @@ fn eval_binary_number_call(
     Ok((Expr::Num(result), Type::Number))
 }
 
-fn assigned_vars(stmts: &[Stmt]) -> BTreeSet<String> {
+pub(super) fn assigned_vars(stmts: &[Stmt]) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for stmt in stmts {
         match stmt {

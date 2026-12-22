@@ -788,6 +788,8 @@ pub struct Function {
     pub arithmetic: Arithmetic,
     #[serde(default)]
     pub heap: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub finite: bool,
     pub name: String,
     pub exported: bool,
     pub default: bool,

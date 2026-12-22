@@ -94,3 +94,62 @@ export async function executor(x: number): Promise<number> {
   x = 0;
   return (await saved.finally(() => {})) + 2;
 }
+
+// @ensures result == 2
+export async function pendingRace(): Promise<number> {
+  const delayed = Promise.resolve(1).then(x => x);
+  return await Promise.race([delayed, Promise.resolve(2)]);
+}
+
+// @ensures result == 6
+export async function fifo(): Promise<number> {
+  const a = Promise.resolve(2).then(x => x + 1);
+  const b = Promise.resolve(5).then(x => x + 1);
+  const c = a.then(x => x + 1);
+  return await Promise.race([c, b]);
+}
+
+// @ensures result == 3
+export async function registration(): Promise<number> {
+  const a = Promise.resolve(2).then(x => x + 1);
+  const b = Promise.resolve(5).then(x => x + 1);
+  return await Promise.race([b, a]);
+}
+
+// @ensures result == 3
+export function customSync(): number {
+  let i = 0;
+  const it = {
+    [Symbol.iterator]() { return this; },
+    next() { i++; return { done: i > 2, value: i }; }
+  };
+  const alias = it[Symbol.iterator]();
+  const a = it.next();
+  const b = alias.next();
+  const end = it.next();
+  if (a.done || b.done || !end.done) return 0;
+  return a.value + b.value;
+}
+
+// @ensures result == 10
+export async function customAsync(): Promise<number> {
+  let state = 0;
+  const it = {
+    [Symbol.asyncIterator]() { return this; },
+    async next() { state += 2; return { done: false, value: state }; },
+    async return() { state = 8; return { done: true, value: state }; }
+  };
+  const alias = it[Symbol.asyncIterator]();
+  const a = await alias.next();
+  const b = await it.return();
+  return a.value + b.value;
+}
+
+// @ensures result == 5
+export async function nestedRace(): Promise<number> {
+  return await Promise.any([
+    Promise.reject(0),
+    Promise.resolve(1).then(x => x + 1).then(x => x + 1),
+    Promise.resolve(4).then(x => x + 1)
+  ]);
+}

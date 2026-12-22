@@ -870,6 +870,7 @@ impl AstEmitter {
                     if let Some(previous) = &previous_loop {
                         flow.enclosing.push(previous.clone());
                     }
+                    let mut body_statements = Vec::new();
                     if let Some(decreases) = decreases {
                         statements.push(self.let_statement(
                             false,
@@ -877,7 +878,12 @@ impl AstEmitter {
                             Some(Type::Number),
                             self.num_expr(decreases, code_names)?,
                         ));
-                        statements.push(self.if_throw(
+                        let checks = if function.arithmetic == crate::ir::Arithmetic::Kernel {
+                            &mut statements
+                        } else {
+                            &mut body_statements
+                        };
+                        checks.push(self.if_throw(
                             self.binary(
                                 self.id(&measure_name),
                                 Kind::GreaterThanEqualsToken,
@@ -886,7 +892,7 @@ impl AstEmitter {
                             &format!("loop measure was negative at entry in {}", function.name),
                         ));
                     }
-                    let mut body_statements = Vec::new();
+
                     let body_nodes =
                         self.statements(body, function, code_names, contract_names, flow)?;
                     body_statements.push(self.factory.new_labeled_statement(
@@ -910,18 +916,20 @@ impl AstEmitter {
                             Some(Type::Number),
                             self.num_expr(decreases, code_names)?,
                         ));
-                        body_statements.push(self.if_throw(
-                            self.binary(
-                                self.id(&next_measure_name),
-                                Kind::LessThanEqualsToken,
+                        if function.arithmetic != crate::ir::Arithmetic::Ieee754 {
+                            body_statements.push(self.if_throw(
                                 self.binary(
-                                    self.id(&measure_name),
-                                    Kind::MinusToken,
-                                    self.number("1"),
+                                    self.id(&next_measure_name),
+                                    Kind::LessThanEqualsToken,
+                                    self.binary(
+                                        self.id(&measure_name),
+                                        Kind::MinusToken,
+                                        self.number("1"),
+                                    ),
                                 ),
-                            ),
-                            &format!("loop measure did not decrease in {}", function.name),
-                        ));
+                                &format!("loop measure did not decrease in {}", function.name),
+                            ));
+                        }
                         body_statements.push(self.if_throw(
                             self.binary(
                                 self.id(&next_measure_name),
@@ -930,14 +938,16 @@ impl AstEmitter {
                             ),
                             &format!("loop measure did not strictly decrease in {}", function.name),
                         ));
-                        body_statements.push(self.if_throw(
-                            self.binary(
-                                self.id(&next_measure_name),
-                                Kind::GreaterThanEqualsToken,
-                                self.number("0"),
-                            ),
-                            &format!("loop measure became negative in {}", function.name),
-                        ));
+                        if function.arithmetic == crate::ir::Arithmetic::Kernel {
+                            body_statements.push(self.if_throw(
+                                self.binary(
+                                    self.id(&next_measure_name),
+                                    Kind::GreaterThanEqualsToken,
+                                    self.number("0"),
+                                ),
+                                &format!("loop measure became negative in {}", function.name),
+                            ));
+                        }
                         body_statements.push(
                             self.assign_statement(
                                 self.id(&measure_name),
@@ -1654,6 +1664,65 @@ fn emit_ts_inner(
             ));
         }
     }
+    Ok(print_statements(&emitter, statements))
+}
+
+// Keep all original implementations, including their iterator methods, native
+// promises and scheduling. Generate separate checked entry points so that
+// internal calls never introduce an extra async wrapper.
+pub fn runtime_wrappers(file: P<SourceFile>) -> Result<String, String> {
+    let emitter = AstEmitter::new(BTreeMap::new());
+    let mut names = crate::lower::collect_identifiers(file);
+    let hash = crate::lower::source_hash(file.text());
+    let mut statements = Vec::new();
+    for &node in file.statements.nodes() {
+        let annotations = crate::contracts::annotations_for_node(file, node);
+        if annotations.is_empty() {
+            continue;
+        }
+        if node.kind() != Kind::FunctionDeclaration
+            || node.as_function_declaration().body().is_none()
+            || annotations.iter().any(|a| {
+                !matches!(
+                    a.kind,
+                    crate::contracts::AnnotationKind::Requires
+                        | crate::contracts::AnnotationKind::Ensures
+                        | crate::contracts::AnnotationKind::Signals
+                )
+            })
+        {
+            return Err(
+                "runtime mode accepts only function @requires, @ensures and @signals".to_owned()
+            );
+        }
+        let mut function = crate::lower::lower_header(node, file, &hash)?;
+        if !matches!(function.return_type, Type::Number | Type::Boolean | Type::String)
+            || function
+                .params
+                .iter()
+                .any(|p| !matches!(p.ty, Type::Number | Type::Boolean | Type::String))
+        {
+            return Err("runtime contract entry points require scalar signatures".to_owned());
+        }
+        crate::vc::validate_contracts(&function)?;
+        let original = function.name.clone();
+        let checked = format!("checked_{original}");
+        if !names.insert(checked.clone()) || function.params.iter().any(|p| p.name == original) {
+            return Err(format!("runtime wrapper name collision for {original}"));
+        }
+        function.exported = true;
+        function.default = false;
+        function.arithmetic = crate::ir::Arithmetic::Ieee754;
+        function.name = checked;
+        statements.extend(emitter.wrapper(&function, &original, "", &names)?);
+    }
+    if statements.is_empty() {
+        return Err("runtime mode needs at least one annotated function".to_owned());
+    }
+    Ok(print_statements(&emitter, statements))
+}
+
+fn print_statements(emitter: &AstEmitter, statements: Vec<P<Node>>) -> String {
     let file_name = "/proof.ts".to_string();
     let parse_options = SourceFileParseOptions {
         file_name: file_name.clone(),
@@ -1684,5 +1753,5 @@ fn emit_ts_inner(
     if !text.ends_with('\n') {
         let _ = writeln!(text);
     }
-    Ok(text)
+    text
 }

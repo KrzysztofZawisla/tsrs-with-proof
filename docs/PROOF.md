@@ -24,7 +24,7 @@ from the repository root.
 | Classes and interfaces | Private classes with literal field initializers or an empty constructor with required scalar parameter properties. Local records can use a same-file interface with a matching scalar shape, including explicit scalar type arguments. | No methods, subclassing, getters, merged interface model or polymorphic dispatch. Class instances are flattened in the emitted code. |
 | Types | Scalar-constrained function type parameters, same-kind literal unions including named aliases, and private numeric or string enum types and member reads. | Types are erased to their scalar representation. The proof does not infer a disjunction from union types. No mixed representations or general generic instantiation. |
 | Labels | Loop and switch labels, including jumps across nested `while`, `do` and classic `for` loops. | No labeled blocks or jumps across an intervening `switch`, `for-in` or `for-of` target. |
-| Iteration and promises | Finite generators, local iterator handles, direct async steps, scalar Promise outcomes and selected combinators. See [protocol objects](#local-heap-and-protocol-objects). | No general suspension, scheduler, thenables or concurrent effects. |
+| Iteration and promises | Finite generators, local iterator handles, direct async steps, scalar Promise outcomes and selected combinators. See [protocol objects](#local-heap-and-protocol-objects). | Static scheduling covers local FIFO jobs. Use [runtime checks](#runtime-checks-for-native-protocols) for arbitrary native implementations. |
 | Exceptions | Numeric `@signals` clauses, exceptional call paths, scalar throws and flat object literal throws with scalar fields. A catch can read a field such as `e.code`. | No arbitrary object graph, class-based exception matching or object-valued `@signals`. |
 | Strings | Equality and inequality on variables and unescaped quoted literals, plus UTF-16 `.length` in contracts. | Unknown string equalities become propositional atoms. No general string solver or automatic inference of length from equality. |
 | Products (kernel) | Checked polynomial expansion cancels matching terms and proves nonnegativity of sums of even monomials. | Degree at most 16, at most 256 terms, and a 4096-step expansion budget. Remaining nonlinear comparisons fail verification. |
@@ -34,33 +34,161 @@ These reductions are trusted steps before kernel checking. A certificate checks 
 obligations. It does not certify the reductions themselves or the equivalence of the emitted
 JavaScript with all observable behavior of the input.
 
+### Typed local data and finite specialization
+
+[Finite examples](../crates/tsrs_proof/tests/fixtures/finite.ts) use `@finite` on
+synchronous functions with zero to eight boolean inputs. The checker enumerates
+every input combination, with a shared budget of 100,000 evaluation steps.
+It emits a decision tree in the verification IR with boolean, string or safe
+integer results. Put contracts on the function. Unsupported operations on an
+evaluated path and budget exhaustion stop verification.
+
+The typed evaluator stores references to local allocations. A write resolves
+its location before evaluating the right-hand side. Re-reading a narrowed field
+sees writes through aliases, including changes to a union discriminant. Missing
+record fields read as `undefined`. Optional field reads, `??`, strict comparisons,
+loose nullish checks and tag switches are supported. The symbolic `@heap` path
+also distinguishes null and undefined [in optional links](../crates/tsrs_proof/tests/fixtures/narrow.ts).
+
+Dense sequences support push, pop, includes, map, filter, some, every, find,
+findIndex and reduce with an initial value. Use synchronous expression arrows.
+Traversal fixes the initial length and reads later elements live. Removing a
+pending element is rejected. Local Map and Set support mutation, lookup,
+size, spread and live for-of iteration in insertion order. SameValueZero
+equates NaN keys and both zeros. Distinct objects remain distinct keys.
+
+The specialization step is trusted. The kernel checks the resulting tree
+under the declared parameter types. This assumes standard builtins and plain
+data, excludes proxies and prototype changes, and does not establish a general
+theorem about arbitrary collections supplied by callers.
+
+### Predicates, ghost state and bounded quantifiers
+
+```ts
+// @predicate between(v, lo, hi) = lo <= v && v <= hi
+// @requires between(x, 0, 10)
+// @ensures exists(j, 0, 5, result == old(x) + j)
+export function snapshot(x: number): number {
+  // @ghost let start = x
+  x = x + 3;
+  // @assert x == start + 3
+  return x;
+}
+```
+
+Predicates are closed, nonrecursive formulas local to one function. Use every
+formal parameter. Numeric ghost bindings are block scoped and can be updated
+with `// @ghost start = start + 3` before a statement. Plain TypeScript treats
+these annotations as comments. Instrumented checks can use generated locals.
+See [specs.ts](../crates/tsrs_proof/tests/fixtures/specs.ts) for indexed reads.
+
+`forall(i, 0, 3, xs[i] == i + 1)` expands to a conjunction over 0, 1 and 2.
+`exists` uses disjunction. Bounds are nonnegative integer literals, the upper
+bound is exclusive and the range has at most 256 elements. Empty ranges
+give true for forall and false for exists. Expansion has a nesting limit
+of 16 and a token budget of 8192. Normal solver and certificate limits apply.
+
+### Checking semantics and changes in trust
+
+Build the CLI first. With Node supporting stripTypeScriptTypes, run
+`node tools/fuzz/proof.mjs --seed 41 --cases 100`. The generator executes
+closed TypeScript examples in Node, uses the observed results as strict
+postconditions and compares instrumented JS with Object.is. Inputs and
+witnesses are saved under `target/proof-fuzz`.
+
+Save unfiltered `--proof-json` output before and after a change as UTF-8.
+Run `node tools/proof-trust.mjs before.json after.json`. The diff includes
+source hashes, mode, arithmetic backend, status, core validation and added
+or removed assumptions per function. Exit status 1 requests review for
+changes such as added assumptions, lost coverage or a backend switch.
+A file hash change alone is informational. Use `--runtime-only` in place
+of the second filename to explicitly record the loss of static coverage.
+The tool compares reports supplied by the caller and does not authenticate them.
+
+### Lean 4 goal export
+
+```sh
+target/debug/tsrs --proof --proof-mode strict --proof-emit-lean target/Goals.lean crates/tsrs_proof/tests/fixtures/specs.ts
+lean target/Goals.lean
+```
+
+For one source with kernel obligations this writes named Prop definitions in
+TsrsGoals, universally quantifying rational and proposition variables and
+including path hypotheses. Prove the goals in a separate module importing
+Goals. Type checking the file only checks that the propositions are well formed.
+Failed goals can be exported and still cause a failing CLI status. Trusted
+declarations, external SMT obligations, replay and runtime-only mode are excluded.
+
 ### Local heap and protocol objects
 
-Add `// @heap` above a function to enable the [heap examples](../crates/tsrs_proof/tests/fixtures/heap.ts).
-Each allocation site gets a distinct address. Local references can be reassigned, selected by
+Add `// @heap` to enable the [heap examples](../crates/tsrs_proof/tests/fixtures/heap.ts).
+Each allocation creates a distinct address. Local references can be reassigned, selected by
 a branch, compared for identity, stored in fields and linked into cycles. Field reads and
 writes use checked array indices. Dereferencing `null` fails the bounds obligation even with
-a TypeScript non-null assertion. Each function supports up to 256 allocation sites and 128
-distinct field names across different object layouts. Each field name has a consistent
-numeric, boolean or nullable reference type. Missing fields fail a bounds check. Allocation in
-loops, escaping references, prototypes and interprocedural heap effects are outside this model.
+a TypeScript non-null assertion.
 
-The [protocol examples](../crates/tsrs_proof/tests/fixtures/protocol.ts) use local handles.
-Aliases of a finite numeric generator share a cursor, including handles from
-`[Symbol.iterator]()` and `[Symbol.asyncIterator]()`. Standalone yields discard numeric
-resume inputs. Each `next()` snapshots the step,
-including a terminal numeric return when present. Reading an exhausted step as a number
-fails verification. Generators also support `return()`, `return(number)` and `throw(number)`. Await
-each async step directly. Numeric array literals support `[Symbol.iterator]()` and `next()`.
-There is no general resumption model, custom iterator implementation or generator cleanup.
+- Kernel mode supports up to 256 allocation sites and 128 distinct field names across
+  different object layouts. Each field name has a consistent numeric, boolean or nullable
+  reference type. Each site can run once per invocation.
+- Combine `@heap` with `@nonlinear` for fresh allocation inside loops. The [list example](../crates/tsrs_proof/tests/fixtures/induction.ts)
+  appends one node per iteration. There is no fixed bound on the number of nodes or
+  iterations in the proof. A common nonempty field layout is required. Each field has
+  a separate SMT array. The verifier proves equal column lengths and bounds for live
+  local references at loop boundaries. Invariants may mention `head != null` and direct
+  numeric fields such as `head.value == i`. This model uses mathematical real arithmetic.
+  The emitted JavaScript still depends on host memory, array limits and number precision.
+
+Both static modes exclude escaping references, prototypes and interprocedural heap effects.
+
+The [protocol examples](../crates/tsrs_proof/tests/fixtures/protocol.ts) cover finite
+generators, numeric array iterators and local object literals with user-defined methods.
+Aliases share the iterator state. For generators, `next()` snapshots the step, including
+a terminal numeric return when present. Reading an exhausted step as a number fails
+verification. Generators also support `return()`, `return(number)` and `throw(number)`.
+Custom iterators can implement parameterless `next`, `return` and `throw` methods
+with scalar state updates followed by a literal step with a boolean `done` and optional
+numeric `value`. Their symbol method, if present, must return `this`. Use direct calls in
+the declaration scope and await each async step. Static inlining excludes nested calls,
+suspension in a method body, arbitrary receivers and general iterator cleanup.
 
 Promises capture scalar outcomes at creation. The subset includes `resolve`, `reject`,
 expression-bodied executors with one immediate settlement, closed numeric `then` and
 `catch` callbacks, and empty or literal-returning `finally` callbacks. Use array literals
-of immediate values for `race`, `any`, or destructured `all` and `allSettled`.
-The verifier rejects pending races, all-rejected `any` and rejected `all` inputs. These
-reductions preserve the modeled outcomes only. Microtask timing, thenables, unhandled
-rejection events and concurrent side effects are outside the model.
+of immediate values or local handles for `race`, `any`, or destructured `all` and
+`allSettled`. For competing reaction chains in one turn, registrations on a pending
+promise wait for its parent job and join the tail of the FIFO queue on settlement.
+The verifier rejects uncertain ordering across suspension or loops, all-rejected `any`
+and rejected `all` inputs.
+
+[Explicit microtasks](../crates/tsrs_proof/tests/fixtures/microtasks.ts) support
+`queueMicrotask` and standalone `Promise.resolve(literal).then` with parameterless
+block callbacks. Use numeric assignments and nested scheduling, followed by standalone
+`await 0` or `await Promise.resolve(literal)` checkpoints. A nested job runs after
+the continuation already in the queue. The block must drain its pending jobs.
+The static model checks local outcomes. It does not preserve externally observable
+timing, model arbitrary thenables, or predict host event delivery.
+
+```powershell
+target/debug/tsrs --proof --proof-mode strict --proof-lib esnext,dom crates/tsrs_proof/tests/fixtures/microtasks.ts
+```
+
+### Runtime checks for native protocols
+
+To use arbitrary iterator implementations, asynchronous cleanup, pending promises and
+host microtasks, run the [native example](../crates/tsrs_proof/tests/fixtures/native.ts)
+through the standard TypeScript emitter with separate runtime contract entry points.
+
+```powershell
+target/debug/tsrs --proof --proof-runtime-only --proof-emit-js target/native.mjs crates/tsrs_proof/tests/fixtures/native.ts
+node --input-type=module -e "import { checked_interleave } from './target/native.mjs'; console.log(await checked_interleave())"
+```
+
+This single-file mode exports `checked_<name>` for annotated top-level functions with
+scalar parameters and scalar or async scalar results. Call the checked export to
+enforce `@requires`, `@ensures` and numeric `@signals` at that boundary. Original exports
+and internal calls remain uninstrumented. The async wrapper awaits the original result
+and can add a continuation observable by its caller. The host runs the original bodies.
+There is no static proof, certificate or check of internal assertions in this mode.
 
 ### Optional Z3 arithmetic
 
@@ -76,8 +204,13 @@ The [solver examples](../crates/tsrs_proof/tests/fixtures/solver.ts) show both m
   at runtime, so the real-number result does not guarantee a binary64 contract.
 
 Both modes support numeric and boolean bindings, assignments, branches, assertions
-and scalar returns on every path. Loops, general calls and exception contracts are
-unsupported. Queries are bounded by 8192 symbols and 256 live paths. Only an
+and scalar returns on every path. Use `@invariant` on `while`, `do` and classic `for` loops. The solver checks
+initialization, preservation on normal and continue paths, and the invariant on break.
+It checks postconditions on returns inside loops and on the symbolic exit state.
+Each loop in an `@total` function needs `@decreases`. The rank must be nonnegative
+when entering the body and decrease by at least one over reals or strictly over finite
+binary64 values. Without a termination obligation the result is partial correctness.
+General calls and exception contracts are unsupported. Queries are bounded by 8192 symbols and 256 live paths. Only an
 `unsat` result for the counterexample query verifies the function. Missing configuration,
 a timeout or `unknown` fails verification. **The solver and translation are trusted.**
 These functions have no kernel certificate or core translation validation, and kernel
@@ -93,7 +226,7 @@ $env:TSRS_PROOF_Z3 = (Resolve-Path target/proof-tools/node_modules/z3-solver).Pa
 target/debug/tsrs --proof --proof-mode strict crates/tsrs_proof/tests/fixtures/solver.ts
 ```
 
-The default kernel mode has no external solver dependency.
+The default kernel mode has no external solver dependency. See the [LemmaScript comparison](LEMMASCRIPT.md) for differences in proof models.
 
 ### Exceptional exits
 
@@ -447,7 +580,7 @@ subset:
   `map.has(key)`, `map.size`, `set.has(element)` and `set.size` with scalar
   literal keys/elements (missing or dynamic keys are rejected), constructor
   values evaluated in source order including overwritten duplicate keys;
-  Map/Set mutation (`set`/`add`/`delete`/`clear`), iteration, heap aliases,
+  outside [finite specialization](#typed-local-data-and-finite-specialization), Map/Set mutation (`set`/`add`/`delete`/`clear`), iteration, heap aliases,
   non-literal keys/elements and constructor forms other than one array
   literal are rejected because they require heap/identity modeling;
 * trailing literal default parameters (`function f(x: number = 2)`, with

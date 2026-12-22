@@ -25,7 +25,7 @@ fn heap_aliases_and_cycles() {
 
 #[test]
 fn iterator_and_promise_handles() {
-    verified(include_str!("../fixtures/protocol.ts"), 11);
+    verified(include_str!("../fixtures/protocol.ts"), 17);
 }
 
 #[test]
@@ -82,7 +82,7 @@ fn pending_callback_is_not_an_immediate_winner() {
             const p = Promise.resolve(1).then(x => x);
             return await Promise.race([p, Promise.resolve(2)]);
         }",
-        "already settled",
+        "ensures",
     );
 }
 
@@ -96,11 +96,216 @@ fn external_solver_verdicts() {
         return;
     }
     verified(include_str!("../fixtures/solver.ts"), 8);
+    verified(include_str!("../fixtures/induction.ts"), 3);
+    rejected(
+        r"// @nonlinear
+    // @ensures result == 0
+    function wrong(n: number): number {
+        let i = 0;
+        // @invariant i == 0
+        while (i < n) { i++; }
+        return i;
+    }",
+        "counterexample",
+    );
+    rejected(
+        r"// @nonlinear
+    // @total
+    // @ensures result >= 0
+    function stalled(): number {
+        let i = 1;
+        // @invariant i >= 0
+        // @decreases i
+        while (i > 0) { i = i; }
+        return i;
+    }",
+        "counterexample",
+    );
+    rejected(
+        r"// @nonlinear
+    // @heap
+    // @ensures result == 0
+    function invalid(): number {
+        const a = {value: 0, next: null};
+        return (a.next as any).value;
+    }",
+        "counterexample",
+    );
     rejected(nan, "counterexample");
     rejected(
         r"// @nonlinear
         // @ensures result >= 0
         function f(x: number, y: number): number { return x * y; }",
         "counterexample",
+    );
+}
+
+#[test]
+fn runtime_wrappers_preserve_native_protocols() {
+    let source = include_str!("../fixtures/native.ts");
+    let js = tsrs_proof::js::emit_runtime_js(
+        "native.ts",
+        source,
+        &tsrs_proof::compiler::ProofCompilerOptions::default(),
+    )
+    .unwrap();
+    assert!(js.contains("checked_interleave"));
+    let harness = r"
+        if (checked_iterators(3) !== 6) throw Error('sync');
+        if (await checked_asyncCleanup() !== 3) throw Error('async');
+        if (await checked_interleave() !== 1234) throw Error('scheduling');
+        let rejected = false;
+        try { checked_iterators(1); } catch (e) { rejected = /precondition/.test(e.message); }
+        if (!rejected) throw Error('missing precondition');
+    ";
+    let output = std::process::Command::new("node")
+        .args(["--input-type=module", "-e", &format!("{js}\n{harness}")])
+        .output();
+    match output {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => panic!("{err}"),
+        Ok(output) => {
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        }
+    }
+}
+
+#[test]
+fn nested_jobs_run_after_the_await_continuation() {
+    let source = include_str!("../fixtures/microtasks.ts");
+    let options = tsrs_proof::compiler::ProofCompilerOptions {
+        lib: vec!["esnext".into(), "dom".into()],
+        ..Default::default()
+    };
+    let check = |text| {
+        tsrs_proof::verify::verify_source_with_options("jobs.ts", text, Mode::Strict, &options)
+            .unwrap()
+    };
+    let report = check(source);
+    assert!(!report.has_failures(), "{report:?}");
+    assert!(check(&source.replace("1234", "1243")).has_failures());
+}
+
+#[test]
+fn differential_reaction_order() {
+    use std::fmt::Write as _;
+    let mut source = String::new();
+    for (i, order) in ["a,b,c", "a,c,b", "b,a,c", "b,c,a", "c,a,b", "c,b,a"].iter().enumerate() {
+        writeln!(
+            source,
+            r"// @ensures result == 1
+        export async function case{i}(): Promise<number> {{
+            const a = Promise.resolve(0).then(x => x + 1);
+            const b = Promise.resolve(2).then(x => x + 1);
+            const c = a.then(x => x + 1);
+            return await Promise.race([{order}]);
+        }}"
+        )
+        .unwrap();
+    }
+    let (program, report) =
+        tsrs_proof::verify::verify_source_with_program("race.ts", &source, Mode::Strict).unwrap();
+    assert!(!report.has_failures(), "{report:?}");
+    let plain = tsrs_proof::compiler::emit_js("race.ts", &source).unwrap();
+    let checked = tsrs_proof::js::emit_js(&program).unwrap();
+    let run = |js: &str| {
+        std::process::Command::new("node").args(["--input-type=module","-e",&format!("{js}\nconsole.log(await Promise.all([case0(),case1(),case2(),case3(),case4(),case5()]));")]).output()
+    };
+    let reference = match run(&plain) {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => panic!("{e}"),
+    };
+    let actual = run(&checked).unwrap();
+    assert!(
+        reference.status.success() && actual.status.success(),
+        "{}",
+        String::from_utf8_lossy(&actual.stderr)
+    );
+    assert_eq!(reference.stdout, actual.stdout);
+}
+
+#[test]
+fn finite_identity_and_live_collections() {
+    verified(include_str!("../fixtures/finite.ts"), 9);
+    verified(include_str!("../fixtures/narrow.ts"), 2);
+    rejected(
+        r"// @finite
+    // @ensures result == 1
+    function stale(): number {
+        const a: { child: { x: number } | null } = { child: { x: 1 } };
+        const b = a;
+        if (a.child != null) { b.child = null; return a.child!.x; }
+        return 0;
+    }",
+        "live object",
+    );
+    rejected(
+        "// @finite
+    function f(x: number): number { return x; }",
+        "boolean inputs",
+    );
+}
+
+#[test]
+fn bounded_specs_and_ghost_state() {
+    verified(include_str!("../fixtures/specs.ts"), 2);
+    verified(
+        "// @ensures forall(i,0,0,i < 0) && !exists(j,2,2,j == 2)
+    function f(): number { return 1; }",
+        1,
+    );
+    rejected(
+        "// @predicate bad(x) = x == y
+    // @requires bad(x)
+    function f(x: number): number {return x;}",
+        "capture",
+    );
+    rejected(
+        "// @ensures forall(i,0,257,i >= 0)
+    function f(): number {return 1;}",
+        "range",
+    );
+    rejected(
+        "// @ensures result == 1
+    function f(): number {
+        // @ghost missing = 1
+        return 1;
+    }",
+        "unknown ghost",
+    );
+    let source = "// @ensures forall(i,0,3,result > i)
+    function f(): number {return 2;}";
+    assert!(verify_source("q.ts", source, Mode::Strict).unwrap().has_failures());
+    let program = tsrs_proof::lower::lower_source("q.ts", source).unwrap();
+    let goals = tsrs_proof::lean::export(&program).unwrap();
+    assert!(goals.contains("def goal_0_0 : Prop"));
+    assert!(!goals.contains("sorry") && !goals.contains("axiom"));
+}
+
+#[test]
+fn report_records_explicit_and_specialization_assumptions() {
+    use tsrs_proof::verify::{trusted_base_report, verify_source_with_program};
+    let source = "// @ensures result >= 0
+    function f(x: number): number {
+        // @assume x >= 0
+        return x;
+    }
+    // @finite
+    // @ensures result == 1
+    function g(): number { return 1; }";
+    let (program, report) = verify_source_with_program("trust.ts", source, Mode::Strict).unwrap();
+    let base = trusted_base_report(&program, &report);
+    assert!(base.functions[0].source_hash.is_some());
+    assert!(base.functions[0].assumptions.iter().any(|s| s.starts_with("@assume")));
+    assert!(base.functions[1].assumptions.iter().any(|s| s.starts_with("finite specialization")));
+    rejected(
+        "// @ensures result == 2
+    function f(): number {
+        // @ghost let saved = 1
+        const saved = 2;
+        return saved;
+    }",
+        "shadowed ghost name",
     );
 }

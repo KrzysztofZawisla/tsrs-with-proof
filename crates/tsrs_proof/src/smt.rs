@@ -1,4 +1,4 @@
-//! Optional external decision procedure for scalar, loop-free functions.
+//! Optional external decision procedure for functions with inductive loop invariants.
 //! Only generated identifiers reach SMT-LIB. Rechecking always invokes Z3.
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -61,12 +61,22 @@ fn solve(query: &str) -> Result<()> {
     }
 }
 
+type Path = (Env, String);
+
+#[derive(Default)]
+struct Transfers {
+    exits: Vec<Path>,
+    back_edges: Vec<Path>,
+}
+
 struct Query<'a> {
     function: &'a Function,
     fp: bool,
     script: String,
     failures: Vec<String>,
     symbols: usize,
+    loops: Vec<Transfers>,
+    guard: String,
 }
 
 impl Query<'_> {
@@ -75,6 +85,8 @@ impl Query<'_> {
             Type::Boolean => "Bool",
             Type::Number if self.fp => "(_ FloatingPoint 11 53)",
             Type::Number => "Real",
+            Type::NumberArray if self.function.heap && !self.fp => "(Array Real Real)",
+            Type::BooleanArray if self.function.heap && !self.fp => "(Array Real Bool)",
             _ => return Err("SMT requires number or boolean values".to_owned()),
         };
         self.symbols += 1;
@@ -89,8 +101,24 @@ impl Query<'_> {
         Ok(name)
     }
 
+    fn checked_index(&mut self, name: &str, index: &NumExpr, env: &Env) -> Result<String> {
+        let index = self.number(index, env)?;
+        let size = lookup(env, &format!("#length:{name}"), Type::Number)?;
+        self.failures
+            .push(format!("(and {} (not (and (>= {index} 0) (< {index} {size}))))", self.guard));
+        Ok(index)
+    }
+
     fn number(&mut self, expr: &NumExpr, env: &Env) -> Result<String> {
         let term = match expr {
+            NumExpr::Length { name } if name.awaits == 0 => {
+                return lookup(env, &format!("#length:{}", name.value), Type::Number);
+            }
+            NumExpr::DynamicIndex { name, index, .. } if name.awaits == 0 => {
+                let array = lookup(env, &name.value, Type::NumberArray)?;
+                let slot = self.checked_index(&name.value, index, env)?;
+                format!("(select {array} {slot})")
+            }
             NumExpr::Decimal(text) if self.fp => {
                 let bits = text.parse::<f64>().map_err(|e| e.to_string())?.to_bits();
                 format!("((_ to_fp 11 53) #x{bits:016x})")
@@ -160,6 +188,11 @@ impl Query<'_> {
                     _ => return Err("unsupported IEEE-754 predicate".to_owned()),
                 }
             }
+            BoolExpr::DynamicIndex { name, index, .. } if name.awaits == 0 => {
+                let array = lookup(env, &name.value, Type::BooleanArray)?;
+                let slot = self.checked_index(&name.value, index, env)?;
+                format!("(select {array} {slot})")
+            }
             BoolExpr::True => return Ok("true".to_owned()),
             BoolExpr::False => return Ok("false".to_owned()),
             BoolExpr::Var(name) => return lookup(env, name, Type::Boolean),
@@ -212,6 +245,99 @@ impl Query<'_> {
         }
     }
 
+    // Prove initiation in the incoming state, then forget exactly the variables
+    // written in the loop. A fresh head covers every reachable iteration.
+    fn induction(&mut self, stmt: &Stmt, mut head: Env, guard: &str) -> Result<Vec<Path>> {
+        let Stmt::While { cond, invariant_clauses, decreases, body, first_var, .. } = stmt else {
+            return Err("expected loop".to_owned());
+        };
+        if invariant_clauses.is_empty() {
+            return Err("SMT loops require @invariant".to_owned());
+        }
+        if self.function.total && decreases.is_none() {
+            return Err("@total SMT loops require @decreases".to_owned());
+        }
+        for (clause, _) in invariant_clauses {
+            let init = self.boolean(clause, &head)?;
+            self.failures.push(format!("(and {guard} (not {init}))"));
+        }
+        for name in crate::vc::assigned_vars(body) {
+            if let Some((ty, symbol)) = head.get_mut(&name) {
+                *symbol = self.define(*ty, None)?;
+                if matches!(ty, Type::NumberArray | Type::BooleanArray) {
+                    head.insert(
+                        format!("#length:{name}"),
+                        (Type::Number, self.define(Type::Number, None)?),
+                    );
+                }
+            }
+        }
+        let mut active = guard.to_owned();
+        // Definedness of the invariants is checked at entry and on back edges.
+        // Assume it together with the predicate at the arbitrary head.
+        for (clause, _) in invariant_clauses {
+            self.guard.clone_from(&active);
+            let start = self.failures.len();
+            let inv = self.boolean(clause, &head)?;
+            let checks = self.failures.split_off(start);
+            for invalid in checks {
+                active =
+                    self.define(Type::Boolean, Some(&format!("(and {active} (not {invalid}))")))?;
+            }
+            active = self.define(Type::Boolean, Some(&format!("(and {active} {inv})")))?;
+        }
+        self.guard.clone_from(&active);
+        let mut test = self.boolean(cond, &head)?;
+        if let Some(first) = first_var {
+            let flag = lookup(&head, first, Type::Boolean)?;
+            test = format!("(or {flag} {test})");
+        }
+        let exit = self.define(Type::Boolean, Some(&format!("(and {active} (not {test}))")))?;
+        let enter = self.define(Type::Boolean, Some(&format!("(and {active} {test})")))?;
+        self.guard.clone_from(&enter);
+        let before = decreases.as_ref().map(|rank| self.number(rank, &head)).transpose()?;
+        if let Some(rank) = &before {
+            let nonnegative = if self.fp {
+                format!("(and (not (fp.isInfinite {rank})) (fp.geq {rank} (_ +zero 11 53)))")
+            } else {
+                format!("(>= {rank} 0)")
+            };
+            self.failures.push(format!("(and {enter} (not {nonnegative}))"));
+        }
+        self.loops.push(Transfers::default());
+        let normal = self.execute(body, vec![(head.clone(), enter)])?;
+        let Transfers { mut exits, back_edges } = self.loops.pop().ok_or("missing SMT loop")?;
+        for (env, path) in normal.into_iter().chain(back_edges) {
+            self.guard.clone_from(&path);
+            for (clause, _) in invariant_clauses {
+                let preserved = self.boolean(clause, &env)?;
+                self.failures.push(format!("(and {path} (not {preserved}))"));
+            }
+            if let (Some(rank), Some(old)) = (decreases, &before) {
+                let new = self.number(rank, &env)?;
+                // Strict descent suffices on the finite binary64 domain. Real
+                // measures need a uniform positive step to rule out halving.
+                let progress = if self.fp {
+                    format!("(fp.lt {new} {old})")
+                } else {
+                    format!("(<= {new} (- {old} 1))")
+                };
+                self.failures.push(format!("(and {path} (not {progress}))"));
+            }
+        }
+        // The runtime emitter checks the invariant on break as well.
+        for (env, path) in &mut exits {
+            self.guard.clone_from(path);
+            for (clause, _) in invariant_clauses {
+                let preserved = self.boolean(clause, env)?;
+                self.failures.push(format!("(and {path} (not {preserved}))"));
+            }
+            env.retain(|name, _| head.contains_key(name));
+        }
+        exits.push((head, exit));
+        Ok(exits)
+    }
+
     fn execute(
         &mut self,
         body: &[Stmt],
@@ -220,7 +346,64 @@ impl Query<'_> {
         for stmt in body {
             let mut next = Vec::new();
             for (mut env, guard) in paths {
+                self.guard.clone_from(&guard);
                 match stmt {
+                    Stmt::Let { name, ty: Some(ty), value } if matches!((ty,value),(Type::NumberArray,Expr::Array(v)) | (Type::BooleanArray,Expr::BoolArray(v)) if v.is_empty()) =>
+                    {
+                        if env.contains_key(name) {
+                            return Err("shadowed heap array".to_owned());
+                        }
+                        env.insert(name.clone(), (*ty, self.define(*ty, None)?));
+                        env.insert(format!("#length:{name}"), (Type::Number, "0".to_owned()));
+                    }
+                    Stmt::ArrayPush { name, value, destination: None }
+                    | Stmt::AssignDynamicIndex { name, value, .. }
+                        if name.awaits == 0 =>
+                    {
+                        let (ty, array) =
+                            env.get(&name.value).cloned().ok_or("missing SMT array")?;
+                        let (item, val) = self.value(value, &env)?;
+                        if !matches!(
+                            (ty, item),
+                            (Type::NumberArray, Type::Number) | (Type::BooleanArray, Type::Boolean)
+                        ) {
+                            return Err("invalid SMT array element".to_owned());
+                        }
+                        let slot = if let Stmt::AssignDynamicIndex { index, .. } = stmt {
+                            self.checked_index(&name.value, index, &env)?
+                        } else {
+                            let key = format!("#length:{}", name.value);
+                            let size = lookup(&env, &key, Type::Number)?;
+                            let next = self.define(Type::Number, Some(&format!("(+ {size} 1)")))?;
+                            env.insert(key, (Type::Number, next));
+                            size
+                        };
+                        let updated =
+                            self.define(ty, Some(&format!("(store {array} {slot} {val})")))?;
+                        env.insert(name.value.clone(), (ty, updated));
+                    }
+                    Stmt::While { .. } => {
+                        next.extend(self.induction(stmt, env, &guard)?);
+                        continue;
+                    }
+                    Stmt::Break | Stmt::Continue | Stmt::Jump { .. } => {
+                        let (depth, breaking) = match stmt {
+                            Stmt::Jump { depth, breaking } => (*depth, *breaking),
+                            _ => (0, matches!(stmt, Stmt::Break)),
+                        };
+                        let frame = self
+                            .loops
+                            .iter_mut()
+                            .rev()
+                            .nth(depth)
+                            .ok_or("missing SMT jump target")?;
+                        if breaking {
+                            frame.exits.push((env, guard));
+                        } else {
+                            frame.back_edges.push((env, guard));
+                        }
+                        continue;
+                    }
                     Stmt::If { cond, then_branch, else_branch } => {
                         let test = self.boolean(cond, &env)?;
                         for (branch, condition) in
@@ -243,6 +426,9 @@ impl Query<'_> {
                             return Err(format!("invalid or shadowed SMT binding {name}"));
                         }
                         let value = self.value(value, &env)?;
+                        if !matches!(value.0, Type::Boolean | Type::Number) {
+                            return Err("unsupported SMT array alias".to_owned());
+                        }
                         env.insert(name.clone(), value);
                     }
                     Stmt::Assert(clause, _) => {
@@ -262,10 +448,7 @@ impl Query<'_> {
                         continue;
                     }
                     _ => {
-                        return Err(
-                            "SMT mode supports scalar bindings, branches, assertions and returns"
-                                .to_owned(),
-                        );
+                        return Err("unsupported SMT statement".to_owned());
                     }
                 }
                 next.push((env, guard));
@@ -285,6 +468,9 @@ impl Query<'_> {
         }
         let mut env = Env::new();
         for p in &f.params {
+            if !matches!(p.ty, Type::Number | Type::Boolean) {
+                return Err("SMT parameters must be scalar".to_owned());
+            }
             let symbol = self.define(p.ty, None)?;
             env.insert(p.name.clone(), (p.ty, symbol.clone()));
             env.insert(format!("old({})", p.name), (p.ty, symbol));
@@ -312,13 +498,21 @@ fn lookup(env: &Env, name: &str, ty: Type) -> Result<String> {
 
 pub fn verify(function: &Function) -> FunctionReport {
     let fp = function.arithmetic == Arithmetic::Ieee754;
-    let logic = if fp { "QF_FP" } else { "QF_NRA" };
+    let logic = if fp {
+        "QF_FP"
+    } else if function.heap {
+        "ALL"
+    } else {
+        "QF_NRA"
+    };
     let mut query = Query {
         function,
         fp,
         script: format!("(set-option :timeout 8000)\n(set-logic {logic})\n"),
         failures: Vec::new(),
         symbols: 0,
+        loops: Vec::new(),
+        guard: "true".to_owned(),
     };
     let error = query.run().err();
     let span = function.span;
@@ -336,7 +530,7 @@ pub fn verify(function: &Function) -> FunctionReport {
             span,
             clause_span: None,
             clause_module_path: None,
-            goal: format!("{logic} assertions and postconditions"),
+            goal: format!("{logic} assertions, loop obligations and postconditions"),
             context: Vec::new(),
             proved: error.is_none(),
             error: error.clone(),

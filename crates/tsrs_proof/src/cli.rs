@@ -152,6 +152,7 @@ usage: tsrs --proof [--proof-mode gradual|strict|off] [--proof-emit-js <out.js>]
                    [--proof-file-path <relative.ts>]
                    [--proof-project-root <dir>]
                    [--proof-save-certificates <file.json>]
+                   [--proof-emit-lean <Goals.lean>]
                    [--proof-replay-certificates <file.json>]
                    [--proof-cache-dir <dir>] [--proof-clean-cache]
                    [--proof-json] [--proof-list-obligations]
@@ -168,6 +169,9 @@ Verifies the annotated TypeScript subset.  Annotations are comments:
   // @verified                 verify this function even without contracts
   // @total                    termination and no-panic obligations
   // @never_panics             no-panic obligations
+
+--proof-runtime-only --proof-emit-js <path> preserves native implementations
+and adds exported checked_<name> wrappers. No static verification is performed.
 
 The normal tsrs checker validates each input file first.  --proof-emit-js
 generates instrumented TypeScript with runtime contract checks and emits it
@@ -191,6 +195,8 @@ ones whose canonical name, source name or module path contains <text>;
 /// Run the proof command and return a process exit code.
 pub fn run(args: &[String]) -> i32 {
     let mut mode = Mode::Gradual;
+    let mut runtime_only = false;
+    let mut lean_path = None;
     let mut emit_js_path: Option<String> = None;
     let mut save_certificates_path: Option<String> = None;
     let mut replay_certificates_path: Option<String> = None;
@@ -211,6 +217,11 @@ pub fn run(args: &[String]) -> i32 {
             print!("{USAGE}");
             return 0;
         }
+        if argument == "--proof-runtime-only" {
+            runtime_only = true;
+            index += 1;
+            continue;
+        }
         if argument == "--proof-mode" {
             let Some(value) = args.get(index + 1) else {
                 eprintln!("error: --proof-mode expects gradual, strict or off");
@@ -230,6 +241,25 @@ pub fn run(args: &[String]) -> i32 {
                 return 1;
             };
             mode = parsed;
+            index += 1;
+            continue;
+        }
+        if argument == "--proof-emit-lean" || argument.starts_with("--proof-emit-lean=") {
+            let path = if let Some(value) = argument.strip_prefix("--proof-emit-lean=") {
+                Some(value)
+            } else {
+                index += 1;
+                args.get(index).map(String::as_str)
+            };
+            let Some(path) = path.filter(|path| {
+                std::path::Path::new(path)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lean"))
+            }) else {
+                eprintln!("error: --proof-emit-lean expects an output .lean file");
+                return 1;
+            };
+            lean_path = Some(path);
             index += 1;
             continue;
         }
@@ -454,6 +484,60 @@ pub fn run(args: &[String]) -> i32 {
     if let Err(error) = compiler_options.validate() {
         eprintln!("error: {error}");
         return 1;
+    }
+    if lean_path.is_some()
+        && (runtime_only
+            || project_root.is_some()
+            || files.len() != 1
+            || replay_certificates_path.is_some()
+            || mode == Mode::Off)
+    {
+        eprintln!("error: Lean export requires one proof source and active verification");
+        return 1;
+    }
+    if runtime_only {
+        if files.len() != 1
+            || project_root.is_some()
+            || save_certificates_path.is_some()
+            || replay_certificates_path.is_some()
+            || cache_dir.is_some()
+            || clean_cache
+            || json_output
+            || list_obligations
+            || trusted_base_output
+            || function_filter.is_some()
+            || args.iter().any(|arg| arg == "--proof-mode" || arg.starts_with("--proof-mode="))
+        {
+            eprintln!(
+                "error: runtime-only emission cannot be combined with proof, project or report options"
+            );
+            return 1;
+        }
+        let Some(path) = emit_js_path else {
+            eprintln!("error: --proof-runtime-only requires --proof-emit-js");
+            return 1;
+        };
+        let file = &files[0];
+        if let (Ok(input), Ok(output)) = (std::fs::canonicalize(file), std::fs::canonicalize(&path))
+            && input == output
+        {
+            eprintln!("error: runtime output would overwrite the input");
+            return 1;
+        }
+        let result = std::fs::read_to_string(file)
+            .map_err(|e| e.to_string())
+            .and_then(|source| crate::js::emit_runtime_js(file, &source, &compiler_options))
+            .and_then(|js| std::fs::write(&path, js).map_err(|e| e.to_string()));
+        return match result {
+            Ok(()) => {
+                println!("wrote {path} with checked_ entry points (runtime only, no static proof)");
+                0
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                1
+            }
+        };
     }
     if clean_cache && cache_dir.is_none() {
         eprintln!("error: --proof-clean-cache requires --proof-cache-dir");
@@ -736,6 +820,17 @@ pub fn run(args: &[String]) -> i32 {
         };
         match source_result {
             Ok((program, report)) => {
+                if let Some(path) = lean_path {
+                    match crate::lean::export(&program)
+                        .and_then(|text| std::fs::write(path, text).map_err(|e| e.to_string()))
+                    {
+                        Ok(()) => eprintln!("wrote Lean 4 goals to {path} (no proof claims)"),
+                        Err(error) => {
+                            eprintln!("error: cannot export Lean goals: {error}");
+                            failed = true;
+                        }
+                    }
+                }
                 print!(
                     "{}",
                     render_report(
