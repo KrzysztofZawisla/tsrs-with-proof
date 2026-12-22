@@ -101,16 +101,50 @@ impl Path {
         Some(other)
     }
 
-    fn alternatives(mut self, expr: &Expr) -> Option<Vec<(Self, String)>> {
-        if let Expr::Num(NumExpr::Ite { cond, then_value, else_value }) = expr {
-            let other = self.branch(cond)?;
-            let a = self.number(then_value)?;
-            let b = other.number(else_value)?;
-            return Some(vec![(self, a), (other, b)]);
+    // Distribute arithmetic over guarded alternatives without moving an
+    // operation across a branch (especially division in the IEEE model).
+    fn numeric_paths(mut self, n: &NumExpr) -> Option<Vec<(Self, String)>> {
+        use NumExpr as N;
+        if let Some(text) = self.number(n) {
+            return Some(vec![(self, text)]);
         }
+        let mut paths = Vec::new();
+        match n {
+            N::Ite { cond, then_value, else_value } => {
+                let other = self.branch(cond)?;
+                paths = self.numeric_paths(then_value)?;
+                paths.extend(other.numeric_paths(else_value)?);
+            }
+            N::Neg(value) => {
+                for (p, x) in self.numeric_paths(value)? {
+                    paths.push((p, compact(format!("(-{x})"))?));
+                }
+            }
+            N::Add(a, b) | N::Sub(a, b) | N::Mul(a, b) | N::Div { left: a, right: b, .. } => {
+                let op = match n {
+                    N::Add(..) => "+",
+                    N::Sub(..) => "-",
+                    N::Mul(..) => "*",
+                    _ => "/",
+                };
+                for (p, x) in self.numeric_paths(a)? {
+                    for (q, y) in p.numeric_paths(b)? {
+                        paths.push((q, compact(format!("({x} {op} {y})"))?));
+                        if paths.len() > MAX_PATHS {
+                            return None;
+                        }
+                    }
+                }
+            }
+            _ => return None,
+        }
+        (paths.len() <= MAX_PATHS).then_some(paths)
+    }
+
+    fn alternatives(self, expr: &Expr) -> Option<Vec<(Self, String)>> {
         let value = match expr {
             Expr::Var(name) => self.bindings.get(name)?.clone(),
-            Expr::Num(x) => self.number(x)?,
+            Expr::Num(x) => return self.numeric_paths(x),
             Expr::Bool(x) => self.boolean(x)?,
             _ => return None,
         };

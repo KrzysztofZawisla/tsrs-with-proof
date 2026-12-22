@@ -5,6 +5,9 @@ import { isDeepStrictEqual, types } from "node:util";
 
 export { checkLtl } from "./proof-ltl.mjs";
 export { equivalentHeaps, disjointHeaps } from "./proof-graphs.mjs";
+export { equivalentRegularHeaps, separateRegularHeap } from "./proof-regions.mjs";
+export { checkUnboundedQueue, checkThenable } from "./proof-fifo.mjs";
+export { atomicGraph, atomicRegister, workersFinished } from "./proof-workers.mjs";
 export { terminalSchedules, scheduleGraph, checkSchedule, equivalentSchedules } from "./proof-schedules.mjs";
 
 const typedPrototype = Object.getPrototypeOf(Uint8Array.prototype);

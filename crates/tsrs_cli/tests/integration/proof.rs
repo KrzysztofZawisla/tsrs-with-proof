@@ -858,6 +858,13 @@ fn proof_git_refactor_checks_worktree_against_commit() {
     let path = c.0.join("before and after.ts");
     let f = "export function f(x:number):number{return x;}";
     std::fs::write(&path, f).unwrap();
+    let src = c.0.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("index.ts"), "export { run } from './middle';").unwrap();
+    std::fs::write(src.join("middle.ts"),"import { f } from './leaf';\n// @ensures result == x\nexport function run(x:number):number{return f(x);}").unwrap();
+    let leaf = format!("// @ensures result == x\n{f}");
+    std::fs::write(src.join("leaf.ts"), &leaf).unwrap();
+    git(&["add", "--", "src"]);
     git(&["add", "--", "before and after.ts"]);
     git(&[
         "-c",
@@ -871,6 +878,54 @@ fn proof_git_refactor_checks_worktree_against_commit() {
         "fixture",
     ]);
     let check = || c.invoke(&["--proof-refactor", "--base", "HEAD", "--proof-json"]);
+    let linked = || {
+        c.invoke(&[
+            "--proof-refactor",
+            "--base",
+            "HEAD",
+            "--proof-project-root",
+            "src",
+            "src/index.ts",
+            "--proof-json",
+        ])
+    };
+    std::fs::write(src.join("leaf.ts"), leaf.replace("return x;", "if(x>0)return x;return x;"))
+        .unwrap();
+    let equal = linked();
+    assert!(equal.status.success(), "{equal:?}");
+    git(&["add", "--", "src"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "equivalent",
+    ]);
+    std::fs::write(src.join("leaf.ts"), leaf.replace("return x;", "return x+1;")).unwrap();
+    let broken = linked();
+    let commits = c.invoke(&[
+        "--proof-refactor",
+        "--base",
+        "HEAD^",
+        "--head",
+        "HEAD",
+        "--proof-project-root",
+        "src",
+        "src/index.ts",
+        "--proof-json",
+    ]);
+    assert!(commits.status.success(), "{commits:?}");
+    assert!(
+        !broken.status.success()
+            && String::from_utf8_lossy(&broken.stdout).contains("inconclusive"),
+        "{broken:?}"
+    );
+    std::fs::write(src.join("leaf.ts"), leaf.replace("return x;", "if(x>0)return x;return x;"))
+        .unwrap();
     std::fs::write(&path, f.replace("return x;", "if(x>0)return x;return x;")).unwrap();
     let same = check();
     assert!(same.status.success(), "{same:?}");
@@ -901,6 +956,15 @@ fn proof_separated_heap_regions() {
     };
     let original = run(source);
     assert!(original.status.success(), "{original:?}");
+    let three = run(&source
+        .replace("a:Box,b:Box", "a:Box,b:Box,c:Box")
+        .replace("separated(a,b)", "separated(a,b,c)")
+        .replace("a.v !== b", "a.v !== c"));
+    assert!(three.status.success(), "{three:?}");
+    let chain =
+        source.replace("a.v !== b", "reachable(a,b)").replace("return true", "a.v=b;return true");
+    let reached = run(&chain);
+    assert!(reached.status.success(), "{reached:?}");
     let changed = run(&source.replace("return true", "a.v=b;return true"));
     assert!(
         !changed.status.success()

@@ -745,6 +745,9 @@ The checker reparses the suggested formula as a contract and asks Z3 for a
 violating return before reporting it.
 
 This projection covers straight-line and branching scalar expressions.
+Nested numeric conditionals inside arithmetic create guarded alternatives,
+including the Cartesian product when both operands branch. For example,
+`(a ? (b ? x : 2) : 3) * (b ? 5 : 6)` retains both guards in its relation.
 Loops, heap mutation and recursion need separate reasoning. Projection
 stops at 64 paths, 8192 bytes of formula text or 32 levels of parentheses.
 The checker also tries weaker comparisons with zero, Boolean constants
@@ -880,7 +883,7 @@ Neither helper issues a static proof verdict.
 
 #### Concrete graph and temporal checks
 
-The static `@collections` predicate `separated(a,b)` requires two object roots
+The static `@collections` predicate `separated(a,b,...)` requires two or more object roots
 in disjoint regions closed under modeled data cells and live Map and Set keys.
 It uses an existential coloring of addresses and a universal check on edges.
 Incoming references from outside either region are allowed. A shared descendant
@@ -889,6 +892,9 @@ are outside this relation. This concerns the SMT cell model, which may contain
 extra unconstrained slots. For example, `@requires separated(a,b)` proves
 `@ensures a.v !== b` if the field is untouched. Writing `a.v = b` invalidates
 the guarantee. Use `@modifies` separately for write permissions.
+The related `reachable(a,b)` requires two objects and holds when no forward-closed
+region contains `a` while excluding `b`. This includes the zero-length path.
+These predicates use quantified arrays and can exceed solver budgets.
 
 The Node module `tools/proof-runtime.mjs` also exports the following helpers.
 
@@ -952,6 +958,101 @@ enumerates representatives for terminal results on acyclic graphs using sleep se
 commuting two steps only when both orders reach the same state. Use the complete
 graph for temporal checks. These results concern the supplied transition system.
 They do not establish that arbitrary TypeScript implements that system.
+
+#### Regular heaps and unbounded queues
+
+The following APIs are exported by `tools/proof-runtime.mjs`. They check
+explicit descriptions supplied by the caller. Use immutable, trusted models
+and pure, deterministic transition functions. Encode every persistent state
+change in the model. A positive verdict concerns that description.
+
+```js
+import { equivalentRegularHeaps, separateRegularHeap } from "./tools/proof-runtime.mjs";
+const chain = {
+  roots: [{ fresh: "link" }, { fresh: "link" }],
+  nodes: { link: { next: { fresh: "link" }, value: 1 } },
+};
+const alternating = {
+  roots: [{ fresh: "a" }, { fresh: "b" }],
+  nodes: { a: { next: { fresh: "b" }, value: 1 }, b: { next: { fresh: "a" }, value: 1 } },
+};
+console.log(equivalentRegularHeaps(chain, alternating), separateRegularHeap(chain)); // true true
+```
+
+Each `fresh` edge denotes a distinct allocation at that position, including
+each recursive occurrence. A `ref` edge denotes one shared named object per
+rule name. Two links to `{ ref: "link" }` therefore share an identity. Rules
+describe ordinary mutable data records with primitive leaves. Use ordered
+fields, including symbols, and plain data descriptors. The algorithm closes a
+finite relation on rule pairs, checks SameValue leaves and maintains a bijection
+on named identities. Mixed fresh and named correspondences can yield null.
+`separateRegularHeap(model, [[0, 1], [2]])` allows sharing inside the first
+group but forbids sharing with the third root. The default separates all roots.
+This representation covers infinite regular unfoldings with finite shared
+backbones. It cannot describe arbitrary cross-links between fresh instances.
+
+```js
+import { checkUnboundedQueue, checkThenable } from "./tools/proof-runtime.mjs";
+const growing = checkUnboundedQueue({
+  initial: "start", queue: ["grow"], prefix: 2,
+  step: () => [{ next: "active", append: ["grow", "grow"] }],
+  safe: state => state !== "error", eventually: state => state === "active",
+});
+const adoption = checkThenable({
+  initial: "new", invoke: "call", requireSettlement: true,
+  step: (_, job) => job === "call"
+    ? [{ next: "waiting", append: ["finish"] }]
+    : [{ next: "done", events: [["resolve", "ok"], ["reject", "late"]] }],
+  safe: (_, kind, label) => kind === "pending" || (kind === "fulfilled" && label === "ok"),
+});
+console.log(growing.holds, adoption.holds); // true true
+```
+
+Control states and jobs are strings. Each dispatch consumes the head and
+chooses any returned transition, appending its jobs in order. Include all
+possible choices. The first `prefix` jobs remain exact (default 3). A longer
+tail represents every nonempty word over its set of job names. The checker
+branches over the next letter and whether the tail ends. It checks safety
+and optional eventuality over all maximal paths without fairness. An exact
+violation returns false. A suspect abstract trace or exhausted state budget
+returns null. Increase `prefix` to refine order or `limit` to explore more
+states. Queue length itself has no cap.
+
+`checkThenable` models a single resolver pair. The initial job may throw.
+Resolve and reject events carry string labels for terminal outcomes. First
+settlement wins. A throw in another job is outside this model. Model nested
+adoption explicitly in the control states before reporting a terminal result.
+Requiring settlement checks for pending cycles and pending drains. This is
+a static check of the supplied protocol, with no extraction of arbitrary JS.
+
+#### Worker memory operations
+
+```js
+import { atomicGraph, atomicRegister, workersFinished, checkSchedule } from "./tools/proof-runtime.mjs";
+const graph = atomicGraph({
+  shared: [0],
+  agents: {
+    reader: [{ op: "wait", index: 0, args: [0], into: "status" }],
+    writer: [{ op: "store", index: 0, args: [1] }, { op: "notify", index: 0 }],
+  },
+});
+console.log(checkSchedule(graph, { done: workersFinished }).holds); // true
+for (const state of graph.states.filter(workersFinished)) {
+  console.log(atomicRegister(state, "reader", "status")); // ok or not-equal
+}
+```
+
+Initialize shared storage with Int32 words. Each agent runs a finite list
+of atomic instructions. Each instruction is an interleaving point. The
+optional `view` names a JS integer typed array, including BigInt views.
+The index is in view elements. Numeric operands are literals and strings
+refer to earlier registers on that agent. Use load, store, add, sub, and,
+or, xor, exchange, compareExchange, indefinite wait and FIFO notify.
+Waiters share a list by byte address. An empty set of runnable queues can
+still contain blocked agents. Check `workersFinished` to detect deadlock.
+This model covers sequentially consistent atomic operations. Ordinary
+racy loads, tearing, wait timeouts, worker creation and host scheduling
+are outside its scope.
 
 #### Reconstructing hidden state by replay
 
@@ -1194,7 +1295,31 @@ and rejected `all` inputs.
 block callbacks. Chains can use `then`, two-handler `then` and `catch` on
 immediately fulfilled or rejected scalar promises. The
 [thenable examples](../crates/tsrs_proof/tests/fixtures/thenables.ts) use local
-single-member objects and aliases. The model reads `then` synchronously,
+objects and aliases. Extra identifier-named scalar literal properties
+are allowed except for prototype setters. When reactions ignore the payload,
+resolver calls can use initialized number and Boolean bindings and additional
+literal arguments. Effectful extra arguments are rejected.
+For a final `if (flag) ok(1); else fail(2);` in a local resolver job, the
+checker snapshots the Boolean binding when choosing the settlement. A
+different job may overwrite it before the selected reaction runs. This
+join requires one pair of parameterless, single-step handlers containing
+supported scalar assignments. Each branch calls a resolver directly with
+literal arguments. For example, the following verifies for both inputs.
+
+```ts
+// @ensures (old(flag) => result == 1) && (!old(flag) => result == 2)
+export async function choose(flag: boolean): Promise<number> {
+  let state = 0;
+  const obj = { then(ok: any, fail: any) { if (flag) ok(1); else fail(2); } };
+  Promise.resolve(obj as any).then(() => { state = 1; }, () => { state = 2; });
+  Promise.resolve(0).then(() => { flag = !flag; });
+  await 0;
+  await 0;
+  return state;
+}
+```
+
+The model reads `then` synchronously,
 including a getter that returns a supported callable or a scalar, or throws.
 Callable methods, function properties and arrows run in an adoption job.
 The first resolve or reject call locks settlement even while a nested

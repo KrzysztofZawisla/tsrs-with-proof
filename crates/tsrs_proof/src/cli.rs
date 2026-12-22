@@ -189,7 +189,7 @@ usage: tsrs --proof [--proof-mode gradual|strict|off] [--proof-emit-js <out.js>]
                    [--proof-no-assumptions] [--proof-no-trusted]
                    [--proof-strict-coverage] [--proof-reject-vacuous]
                    [--proof-equivalent before.ts after.ts]
-                   [--proof-refactor --base HEAD]
+                   [--proof-refactor --base HEAD [--head REV --proof-project-root DIR ENTRY.ts]]
                    [--proof-public] [--proof-api-save file] [--proof-api-check file]
                    [--proof-jobs 1..64] [--proof-timeout-ms n] [--proof-memory-mb n]
                    [--proof-save-certificates <file.json>]
@@ -237,6 +237,7 @@ ones whose canonical name, source name or module path contains <text>;
 pub fn run(args: &[String]) -> i32 {
     let mut refactor = false;
     let mut base = None;
+    let mut head = None;
     let mut policy = crate::quality::Options::default();
     let mut mode = Mode::Gradual;
     let mut runtime_only = false;
@@ -267,6 +268,7 @@ pub fn run(args: &[String]) -> i32 {
         if matches!(
             key,
             "--base"
+                | "--head"
                 | "--proof-jobs"
                 | "--proof-timeout-ms"
                 | "--proof-memory-mb"
@@ -283,6 +285,7 @@ pub fn run(args: &[String]) -> i32 {
             };
             match (key, v.parse::<u32>()) {
                 ("--base", _) => base = Some(v.to_owned()),
+                ("--head", _) => head = Some(v.to_owned()),
                 ("--proof-jobs", Ok(n @ 1..=64)) => policy.limits.jobs = n as usize,
                 ("--proof-timeout-ms", Ok(n @ 1..=3_600_000)) => {
                     policy.limits.timeout = u64::from(n);
@@ -565,6 +568,10 @@ pub fn run(args: &[String]) -> i32 {
         files.push(argument.clone());
         index += 1;
     }
+    if head.is_some() && (!refactor || project_root.is_none() || files.is_empty()) {
+        eprintln!("error: --head requires --proof-refactor --proof-project-root DIR ENTRY.ts");
+        return 1;
+    }
     if base.is_some() && !refactor || refactor && policy.equivalent {
         eprintln!(
             "error: use --base only with --proof-refactor, separately from --proof-equivalent"
@@ -575,12 +582,13 @@ pub fn run(args: &[String]) -> i32 {
     let _limits = crate::quality::configure(policy.limits);
     let _observations = crate::smt::record(policy.strength || policy.equivalent);
     if policy.equivalent {
-        if files.len() != if refactor { 0 } else { 2 }
+        let linked = refactor && project_root.is_some() && !files.is_empty();
+        if (!linked && files.len() != if refactor { 0 } else { 2 })
             || policy.analysis()
             || policy.api()
             || policy.coverage
             || policy.minimum.is_some()
-            || project_root.is_some()
+            || (project_root.is_some() && !linked)
             || mode == Mode::Off
             || runtime_only
             || emit_js_path.is_some()
@@ -590,14 +598,14 @@ pub fn run(args: &[String]) -> i32 {
             || cache_dir.is_some()
             || clean_cache
             || file_path_set
-            || discover
+            || (discover && !linked)
             || list_obligations
             || function_filter.is_some()
             || trusted_base_output
         {
             if refactor {
                 eprintln!(
-                    "error: --proof-refactor accepts a base revision, solver and compiler options and --proof-json, without file arguments"
+                    "error: --proof-refactor accepts --base, solver and compiler options, --proof-json and optionally --proof-project-root DIR ENTRY.ts [ROOTS...]"
                 );
                 return 1;
             }
@@ -609,9 +617,11 @@ pub fn run(args: &[String]) -> i32 {
         if refactor {
             return crate::refactor::run(
                 base.as_deref().unwrap_or("HEAD"),
+                head.as_deref(),
                 &compiler_options,
                 mode,
                 json_output,
+                project_root.as_deref().map(|root| (root, files.as_slice())),
             );
         }
         let load = |path: &str| {

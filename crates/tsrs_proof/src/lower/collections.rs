@@ -730,16 +730,38 @@ impl Builder {
                     before.path.clone_from(&st.path);
                     return self.expr(&before, *arg);
                 }
-                ("separated", [left, right]) => {
-                    let a = self.expr(st, *left)?.js()?;
-                    let b = self.expr(st, *right)?.js()?;
-                    // Two disjoint forward-closed regions witness disjoint
-                    // reachability, including cycles. Zero denotes the rest
-                    // of the heap, which may point into either region.
+                ("separated", [_, _, ..]) | ("reachable", [_, _]) => {
+                    let roots = args
+                        .iter()
+                        .map(|&arg| self.expr(st, arg)?.js())
+                        .collect::<Result<Vec<_>>>()?;
+                    let objects = roots
+                        .iter()
+                        .map(|r| format!("((_ is obj) {r})"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    // A nonzero color is closed under data edges and live Map/Set keys.
+                    // A path exists iff no such closed region separates start from end.
                     let heap = &st.heap;
-                    let pred = format!(
-                        "(and ((_ is obj) {a}) ((_ is obj) {b}) (distinct {a} {b}) (exists ((region (Array Int Int))) (and (= (select region (addr {a})) 1) (= (select region (addr {b})) 2) (forall ((owner Int)(slot V)) (let ((cell (select (select {heap} owner) slot))(side (select region owner))) (=> (and (distinct side 0) (distinct cell hole)) (and (=> ((_ is obj) cell) (= (select region (addr cell)) side)) (=> (and (or (= (kind owner) 2) (= (kind owner) 3)) ((_ is obj) slot)) (= (select region (addr slot)) side)))))))))"
+                    let closure = format!(
+                        "(forall ((owner Int)(slot V)) (let ((cell (select (select {heap} owner) slot))(side (select region owner))) (=> (and (distinct side 0) (distinct cell hole)) (and (=> ((_ is obj) cell) (= (select region (addr cell)) side)) (=> (and (or (= (kind owner) 2) (= (kind owner) 3)) ((_ is obj) slot)) (= (select region (addr slot)) side))))))"
                     );
+                    let colors = roots
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| {
+                            let color = if name == "reachable" && i == 1 { 0 } else { i + 1 };
+                            format!("(= (select region (addr {r})) {color})")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let partition =
+                        format!("(exists ((region (Array Int Int))) (and {colors} {closure}))");
+                    let pred = if name == "reachable" {
+                        format!("(and {objects} (not {partition}))")
+                    } else {
+                        format!("(and {objects} (distinct {}) {partition})", roots.join(" "))
+                    };
                     return Ok(Term(Ty::Bool, pred));
                 }
                 ("isExternalHandler" | "isExternalObject", [arg]) => {

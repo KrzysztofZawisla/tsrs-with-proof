@@ -803,6 +803,17 @@ fn reaction_body(arrow: P<Node>, types: &Types<'_>, terminal: bool) -> Option<Re
 }
 
 fn update(expr: P<Node>, types: &Types<'_>) -> bool {
+    fn boolean(n: P<Node>, types: &Types<'_>) -> bool {
+        match n.kind() {
+            Kind::TrueKeyword | Kind::FalseKeyword => true,
+            Kind::Identifier => types.lookup(n.as_identifier().text()) == Some(Type::Boolean),
+            Kind::PrefixUnaryExpression => {
+                let unary = n.as_prefix_unary_expression();
+                unary.operator() == Kind::ExclamationToken && boolean(unary.operand(), types)
+            }
+            _ => false,
+        }
+    }
     fn scalar(n: P<Node>, types: &Types<'_>) -> bool {
         match n.kind() {
             Kind::Identifier => types.lookup(n.as_identifier().text()) == Some(Type::Number),
@@ -825,6 +836,13 @@ fn update(expr: P<Node>, types: &Types<'_>) -> bool {
         return false;
     }
     let b = expr.as_binary_expression();
+    if b.left().kind() == Kind::Identifier
+        && b.operator_token().kind() == Kind::EqualsToken
+        && boolean(b.left(), types)
+        && boolean(b.right(), types)
+    {
+        return true;
+    }
     b.left().kind() == Kind::Identifier
         && matches!(
             b.operator_token().kind(),

@@ -25,14 +25,23 @@ fn member(n: P<Node>) -> Option<P<Node>> {
     if n.kind() != Kind::ObjectLiteralExpression {
         return None;
     }
-    let [m] = n.as_object_literal_expression().properties().nodes() else {
-        return None;
-    };
-    if m.name()?.kind() != Kind::Identifier || m.name()?.as_identifier().text() != "then" {
-        return None;
+    let mut found = None;
+    for &property in n.as_object_literal_expression().properties().nodes() {
+        let key = property.name()?;
+        if key.kind() != Kind::Identifier {
+            return None;
+        }
+        match key.as_identifier().text() {
+            "then" if found.is_none() => found = Some(property),
+            "then" | "__proto__" => return None,
+            _ if property.kind() == Kind::PropertyAssignment
+                && scalar_constant(unwrap(property.as_property_assignment().initializer())) => {}
+            _ => return None,
+        }
     }
+    let m = found?;
     match m.kind() {
-        Kind::MethodDeclaration | Kind::GetAccessor => Some(*m),
+        Kind::MethodDeclaration | Kind::GetAccessor => Some(m),
         Kind::PropertyAssignment => {
             let value = unwrap(m.as_property_assignment().initializer());
             matches!(value.kind(), Kind::ArrowFunction | Kind::FunctionExpression).then_some(value)
@@ -70,6 +79,7 @@ enum Invocation {
 enum Job {
     Resume,
     Reaction(Reactions),
+    Conditional { guard: String, yes: Vec<P<Node>>, no: Vec<P<Node>> },
     Invoke { id: usize, steps: Vec<P<Node>>, context: Invocation },
 }
 
@@ -301,6 +311,78 @@ impl Queue {
         }
     }
 
+    // Resolve a scalar on each branch. Since each handler occupies exactly
+    // one slot, we can join the two queues without guessing a dispatch order.
+    fn conditional(
+        &mut self,
+        id: usize,
+        stmt: P<Node>,
+        types: &Types<'_>,
+        out: &mut Vec<Stmt>,
+    ) -> Result<()> {
+        let branch = stmt.as_if_statement();
+        let guard = unwrap(branch.expression());
+        if guard.kind() != Kind::Identifier
+            || types.lookup(guard.as_identifier().text()) != Some(super::Type::Boolean)
+        {
+            return Err("expected a captured Boolean settlement guard".into());
+        }
+        let resolver = &mut self.resolvers[id];
+        let choice = |mut node: P<Node>| -> Result<usize> {
+            if node.kind() == Kind::Block {
+                let [only] = node.as_block().statements().nodes() else {
+                    return Err("expected a single settlement".into());
+                };
+                node = *only;
+            }
+            if node.kind() != Kind::ExpressionStatement || !types.annotations(node).is_empty() {
+                return Err("expected direct branch settlement".into());
+            }
+            let expr = node.as_expression_statement().expression();
+            if expr.kind() != Kind::CallExpression {
+                return Err("expected resolver".into());
+            }
+            let call = expr.as_call_expression();
+            if call.question_dot_token().is_some()
+                || call.expression().kind() != Kind::Identifier
+                || !call.arguments().nodes().iter().all(|v| scalar_constant(unwrap(*v)))
+            {
+                return Err("expected a scalar branch settlement".into());
+            }
+            resolver
+                .names
+                .iter()
+                .position(|name| name == call.expression().as_identifier().text())
+                .ok_or_else(|| "unknown branch resolver".into())
+        };
+        let yes = choice(branch.then_statement())?;
+        let no = choice(branch.else_statement().ok_or("missing settlement branch")?)?;
+        let Some(pending) = resolver.pending.take() else {
+            return Ok(());
+        };
+        let [(ok, err)] = pending.links.as_slice() else {
+            return Err("expected a single reaction pair".into());
+        };
+        let handler = |index| {
+            let chain = if index == 0 { ok } else { err };
+            chain
+                .as_ref()
+                .filter(|c| c.len() == 1)
+                .map(|c| c[0].clone())
+                .ok_or("expected a synchronous reaction")
+        };
+        // Snapshot now. An intervening microtask can change the binding
+        // before either reaction runs.
+        let guard = super::capture(
+            types,
+            out,
+            super::Type::Boolean,
+            super::Expr::Bool(super::BoolExpr::Var(guard.as_identifier().text().to_owned())),
+        );
+        self.ready.push_back(Job::Conditional { guard, yes: handler(yes)?, no: handler(no)? });
+        Ok(())
+    }
+
     fn invoke(
         &mut self,
         id: usize,
@@ -313,6 +395,9 @@ impl Queue {
         while let Some(stmt) = steps.next() {
             if !types.annotations(stmt).is_empty() {
                 return Err("unexpected resolver annotation".into());
+            }
+            if stmt.kind() == Kind::IfStatement && steps.len() == 0 {
+                return self.conditional(id, stmt, types, out);
             }
             if stmt.kind() == Kind::ThrowStatement {
                 if steps.len() != 0
@@ -379,11 +464,21 @@ impl Queue {
                 .position(|id| id == name)
                 .ok_or("unknown resolver")?
                 == 1;
-            let arg = match c.arguments().nodes() {
-                [] => None,
-                [arg] => Some(*arg),
-                _ => return Err("expected at most one resolver argument".into()),
-            };
+            // ECMAScript resolver functions consume only the first value.
+            // All trailing arguments still evaluate, even after settlement.
+            let args = c.arguments().nodes();
+            if args.iter().skip(1).any(|x| !scalar_constant(unwrap(*x))) {
+                return Err("unsupported resolver argument effect".into());
+            }
+            // These reactions ignore the payload. A read of an initialized
+            // scalar cannot trigger another then getter or change the queue.
+            let arg = args.first().copied().map(unwrap).filter(|v| {
+                v.kind() != Kind::Identifier
+                    || !matches!(
+                        types.lookup(v.as_identifier().text()),
+                        Some(crate::ir::Type::Number | crate::ir::Type::Boolean)
+                    )
+            });
             // Evaluate only effect-free arguments on the ignored path.
             if (reject || self.resolvers[id].pending.is_none())
                 && arg.is_some_and(|v| !scalar_constant(v))
@@ -438,6 +533,29 @@ impl Queue {
                 Job::Resume => break,
                 Job::Invoke { id, steps, context } => {
                     self.invoke(id, steps, context, types, out)?;
+                }
+                Job::Conditional { guard, yes, no } => {
+                    let effects = |steps: Vec<P<Node>>| -> Result<Vec<Stmt>> {
+                        let mut body = Vec::new();
+                        for step in steps {
+                            if step.kind() != Kind::ExpressionStatement
+                                || !types.annotations(step).is_empty()
+                            {
+                                return Err("unsupported conditional reaction statement".into());
+                            }
+                            let action = step.as_expression_statement().expression();
+                            if !update(action, types) {
+                                return Err("unsupported conditional reaction effect".into());
+                            }
+                            body.extend(lower_expression_node(action, types)?);
+                        }
+                        Ok(body)
+                    };
+                    out.push(Stmt::If {
+                        cond: super::BoolExpr::Var(guard),
+                        then_branch: effects(yes)?,
+                        else_branch: effects(no)?,
+                    });
                 }
                 Job::Reaction(mut chain) => {
                     let steps = chain.pop_front().ok_or("empty reaction chain")?;

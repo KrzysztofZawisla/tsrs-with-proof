@@ -515,6 +515,24 @@ pub(crate) fn discover(
     root: &std::path::Path,
     files: &mut Vec<crate::verify::ProjectFile>,
 ) -> Result<(), String> {
+    discover_from(
+        files,
+        |path| root.join(path).is_file(),
+        |target| {
+            let abs = root.join(target).canonicalize().map_err(|e| e.to_string())?;
+            if !abs.starts_with(root) {
+                return Err("dependency outside project root".into());
+            }
+            std::fs::read_to_string(abs).map_err(|e| e.to_string())
+        },
+    )
+}
+
+pub(crate) fn discover_from(
+    files: &mut Vec<crate::verify::ProjectFile>,
+    exists: impl Fn(&str) -> bool,
+    load: impl Fn(&str) -> Result<String, String>,
+) -> Result<(), String> {
     let mut seen: BTreeSet<_> = files.iter().map(|f| f.path.clone()).collect();
     let mut cursor = 0;
     while cursor < files.len() {
@@ -542,16 +560,12 @@ pub(crate) fn discover(
                 std::path::Path::new(candidate)
                     .extension()
                     .is_some_and(|s| s.eq_ignore_ascii_case("ts"))
-                    && root.join(candidate).is_file()
+                    && exists(candidate)
             })?;
             if !seen.insert(target.clone()) {
                 continue;
             }
-            let abs = root.join(&target).canonicalize().map_err(|e| e.to_string())?;
-            if !abs.starts_with(root) {
-                return Err("dependency outside project root".into());
-            }
-            let source = std::fs::read_to_string(abs).map_err(|e| e.to_string())?;
+            let source = load(&target)?;
             files.push(crate::verify::ProjectFile { path: target, source });
         }
         cursor += 1;

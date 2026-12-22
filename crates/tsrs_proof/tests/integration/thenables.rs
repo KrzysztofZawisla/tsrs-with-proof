@@ -3,6 +3,47 @@ use tsrs_proof::vc::Mode;
 use tsrs_proof::verify::verify_source_with_options;
 
 #[test]
+fn conditional_thenable_snapshots_the_decision_before_reactions() {
+    let source = r"// @ensures (old(flag) => result == 1) && (!old(flag) => result == 2)
+export async function choose(flag:boolean):Promise<number> {
+    let state = 0;
+    const obj = { then(ok:any, fail:any) { if(flag) ok(1); else fail(2); } };
+    Promise.resolve(obj as any).then(() => { state = 1; }, () => { state = 2; });
+    Promise.resolve(0).then(() => { flag = !flag; });
+    await 0;
+    await 0;
+    return state;
+}";
+    let check = |s: &str| {
+        verify_source_with_options("choice.ts", s, Mode::Strict, &ProofCompilerOptions::default())
+            .unwrap()
+    };
+    let result = check(source);
+    assert!(!result.has_failures(), "{result:?}");
+    assert!(check(&source.replace("ok(1)", "fail(1)")).has_failures());
+}
+
+#[test]
+fn symbolic_thenable_payload_and_ignored_arguments() {
+    let src = r"// @ensures result == 1
+export async function f(x:number):Promise<number> {
+    let state = 0;
+    const obj = { tag: 4, then(ok:any, fail:any) { ok(x, 2); fail(x); }, valid: true };
+    Promise.resolve(obj as any).then(() => { state = 1; }, () => { state = 2; });
+    await 0;
+    await 0;
+    return state;
+}";
+    let check = |s: &str| {
+        verify_source_with_options("local.ts", s, Mode::Strict, &ProofCompilerOptions::default())
+    };
+    let result = check(src).unwrap();
+    assert!(!result.has_failures(), "{result:?}");
+    assert!(check(&src.replace("ok(x, 2)", "ok(x, state++)")).is_err());
+    assert!(check(&src.replace("ok(x, 2)", "fail(x, 2)")).unwrap().has_failures());
+}
+
+#[test]
 fn thenable_jobs_preserve_identity_and_order() {
     let source = include_str!("../fixtures/thenables.ts");
     let options =

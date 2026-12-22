@@ -2,6 +2,28 @@ use tsrs_proof::vc::Mode;
 use tsrs_proof::verify::verify_source;
 
 #[test]
+fn conditional_terms_in_arithmetic_are_projected() {
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    let src = "// @nonlinear\nexport function f(x:number, a:boolean, b:boolean):number { return (a ? (b ? x : 2) : 3) * (b ? 5 : 6); }";
+    let result = verify_source("nested.ts", src, Mode::Strict).unwrap();
+    let formula = result.functions[0]
+        .warnings
+        .iter()
+        .filter_map(|s| s.strip_prefix("inferred and checked @ensures "))
+        .find(|s| s.contains("old(a)") && s.contains("old(b)") && s.contains("old(x)"))
+        .unwrap_or_else(|| panic!("{result:?}"));
+    let annotated = src.replace("export", &format!("// @ensures {formula}\nexport"));
+    assert!(!verify_source("nested.ts", &annotated, Mode::Strict).unwrap().has_failures());
+    assert!(
+        verify_source("nested.ts", &annotated.replace("5 : 6", "5 : 7"), Mode::Strict)
+            .unwrap()
+            .has_failures()
+    );
+}
+
+#[test]
 fn scalar_relations_round_trip_and_reject_a_changed_return() {
     if std::env::var_os("TSRS_PROOF_Z3").is_none() {
         return;

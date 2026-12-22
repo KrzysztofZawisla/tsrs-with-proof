@@ -170,10 +170,34 @@ execution. `contract` means signature, export or guarantee compatibility failed.
 `trust` indicates a new proof dependency. `added`, `removed` and `inconclusive` also
 prevent a successful exit. The JSON includes the resolved `base` and a Boolean `passed`.
 No changed inputs, a missing baseline, a renamed file, unsupported module imports or an
-infeasible contract cannot silently pass. Each file is checked as a standalone unit.
-Use project API verification separately for linked code and transitive dependencies.
+infeasible contract cannot silently pass. By default each changed file is a standalone unit.
 This check concerns lowered functions. It does not certify module initialization,
 file layout, declarations, or downstream callers.
+
+To compare linked code, supply a project directory and entry file. The first command
+checks the working tree against HEAD. The second compares two commits and ignores
+uncommitted edits, including edits to the entry file.
+
+```sh
+target/debug/tsrs --proof-refactor --base HEAD --proof-project-root src src/index.ts --proof-json
+target/debug/tsrs --proof-refactor --base HEAD^ --head HEAD --proof-project-root src src/index.ts --proof-json
+```
+
+In shells that interpret the caret, quote the revision or use a commit hash.
+The JSON reports the resolved commit IDs in `base` and `head` (null for the working tree).
+The linker discovers relative dependencies separately in each tree, including
+re-exports. Supply additional files after the entry to include disconnected roots.
+Only regular Git blobs are read for a revision. The check covers all functions in
+the selected closures, even on an empty diff. Follow the project discovery limits
+in [project verification](../PROOF.md#project-verification-and-proof-coverage).
+
+Both trees must type-check and lower. The checker compares entry export bindings,
+contracts and transitive proof dependencies. A verified caller with identical
+lowered code and calls may receive `dependent`. This is a joint check with all
+the callee rows. Never interpret that row alone as an equivalence verdict.
+Changed call expressions can remain inconclusive. Added or removed functions,
+including private helpers, prevent a passing result. Keep the public API check
+for compatibility policy and review TypeScript declaration changes separately.
 
 ### Loop equivalence
 

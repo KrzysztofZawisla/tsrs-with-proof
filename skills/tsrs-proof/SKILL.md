@@ -72,7 +72,7 @@ target/debug/tsrs --proof --proof-project-root src --proof-discover src/index.ts
 - Ordinary coverage can include conditional proofs. Check transitive dependencies, including private helpers. When policy forbids assumptions, add `--proof-no-assumptions --proof-no-trusted`.
 - `--proof-timeout-ms` and `--proof-memory-mb` apply per solver invocation. Account for concurrent processes and Node/WASM overhead.
 - Add `--proof-api-save target/v1.json` to the project command on the baseline revision. Preserve the file outside the changing tree or as a CI artifact. Use `--proof-api-check target/v1.json` with the same entry point on the candidate revision.
-- For two files run `target/debug/tsrs --proof --proof-equivalent before.ts after.ts --proof-json`. For working tree changes use `target/debug/tsrs --proof-refactor --base HEAD --proof-json`. In CI supply the intended base commit. Inspect `passed` and each row in `checks`. This mode checks files individually. Run the project check as well for cross-module dependencies.
+- For two files run `target/debug/tsrs --proof --proof-equivalent before.ts after.ts --proof-json`. For standalone working tree changes use `target/debug/tsrs --proof-refactor --base HEAD --proof-json`. Add `--proof-project-root src src/index.ts` to compare linked closures. For two committed revisions supply the intended `--base` and `--head` in project mode. Read `passed` and all rows together. A `dependent` caller relies on its callees.
 
 ## Reproduce the evidence
 
