@@ -8,7 +8,7 @@ use crate::vc::{Mode, verify_function};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-fn pure(body: &[Stmt]) -> bool {
+pub(super) fn pure(body: &[Stmt]) -> bool {
     body.iter().all(|s| match s {
         Stmt::If { then_branch, else_branch, .. } => pure(then_branch) && pure(else_branch),
         Stmt::Block(b) => pure(b),
@@ -18,28 +18,57 @@ fn pure(body: &[Stmt]) -> bool {
 }
 
 fn scalar(f: &Function) -> bool {
-    !f.is_async
-        && !f.trusted
+    !f.trusted
         && !f.heap
         && f.arithmetic != Arithmetic::Collections
         && matches!(f.return_type, Type::Number | Type::Boolean)
         && f.params
             .iter()
             .all(|p| p.default.is_none() && matches!(p.ty, Type::Number | Type::Boolean))
-        && pure(&f.body)
 }
 
+// Closed reactions have already been scheduled by the protocol lowerer.
+// Only consume its scalar, side-effect-free suspension markers.
+fn checkpoints(f: &Function) -> (Function, usize) {
+    let mut copy = f.clone();
+    copy.body.retain(|stmt| {
+        let Stmt::Expr(Expr::Await(value)) = stmt else {
+            return true;
+        };
+        !matches!(
+            **value,
+            Expr::Num(NumExpr::Const(_)) | Expr::Bool(BoolExpr::True | BoolExpr::False)
+        )
+    });
+    let count = f.body.len() - copy.body.len();
+    (copy, count)
+}
 fn compare(a: &Function, b: &Function, arithmetic: Arithmetic) -> Result<(), String> {
-    if !scalar(a)
+    if a.arithmetic == Arithmetic::Collections || b.arithmetic == Arithmetic::Collections {
+        return super::heap_product::compare(a, b);
+    }
+    if a.is_async != b.is_async
+        || !scalar(a)
         || !scalar(b)
         || a.params != b.params
         || a.return_type != b.return_type
         || a.requires != b.requires
     {
         return Err(
-            "expected two pure loop-free scalars with matching parameters and preconditions".into(),
+            "expected two compatible scalars with matching parameters and preconditions".into()
         );
     }
+    let (left, right);
+    let (a, b) = if a.is_async {
+        left = checkpoints(a);
+        right = checkpoints(b);
+        if left.1 != right.1 {
+            return Err("different async checkpoint counts".into());
+        }
+        (&left.0, &right.0)
+    } else {
+        (a, b)
+    };
     let mut spec = a.clone();
     spec.arithmetic = arithmetic;
     spec.ensures.clear();
@@ -57,6 +86,9 @@ fn compare(a: &Function, b: &Function, arithmetic: Arithmetic) -> Result<(), Str
     }
     if !a.requires.is_empty() {
         q.script.push_str(";@entry true\n");
+    }
+    if !pure(&a.body) || !pure(&b.body) {
+        return super::loops::compare(&q, a, b, &env);
     }
     let mut run = |f: &Function| -> Result<String, String> {
         if !q.execute(&f.body, vec![(env.clone(), "true".into())])?.is_empty()
@@ -110,6 +142,21 @@ pub fn compare_programs(a: &Program, b: &Program) -> Result<Vec<String>, String>
     Ok(names)
 }
 
+pub fn mutation_result(f: &Function, mutant: &Function, p: &Program, m: Mode) -> String {
+    let report = verify_function(mutant, p, m);
+    if report.status == FunctionStatus::Verified && crate::quality::feasible(&report) {
+        match compare(f, mutant, f.arithmetic) {
+            Ok(()) => "equivalent".into(),
+            Err(e) if e.starts_with("Z3 found a counterexample") => format!("survived: {e}"),
+            Err(e) => format!("inconclusive: {e}"),
+        }
+    } else if report.errors.iter().any(|e| e.starts_with("Z3 found a counterexample")) {
+        "rejected".into()
+    } else {
+        "not proved".into()
+    }
+}
+
 pub fn strength(f: &Function, p: &Program, m: Mode) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     if !scalar(f) || f.ensures.is_empty() {
@@ -142,21 +189,7 @@ pub fn strength(f: &Function, p: &Program, m: Mode) -> BTreeMap<String, String> 
     for (label, expr) in variants {
         let mut mutant = f.clone();
         mutant.body = vec![Stmt::Return(Some(expr), f.span)];
-        let report = verify_function(&mutant, p, m);
-        let status = if report.status == FunctionStatus::Verified
-            && crate::quality::feasible(&report)
-        {
-            match compare(f, &mutant, f.arithmetic) {
-                Ok(()) => "equivalent".into(),
-                Err(e) if e.starts_with("Z3 found a counterexample") => format!("survived: {e}"),
-                Err(e) => format!("inconclusive: {e}"),
-            }
-        } else if report.errors.iter().any(|e| e.starts_with("Z3 found a counterexample")) {
-            "rejected".into()
-        } else {
-            "not proved".into()
-        };
-        out.insert(format!("return {label}"), status);
+        out.insert(format!("return {label}"), mutation_result(f, &mutant, p, m));
     }
     out
 }

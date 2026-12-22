@@ -5,7 +5,7 @@ use super::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Shape {
     parent: Term,
     methods: BTreeMap<String, usize>,

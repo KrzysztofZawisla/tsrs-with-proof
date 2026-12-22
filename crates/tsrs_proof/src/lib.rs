@@ -26,6 +26,7 @@ mod js_string;
 pub mod kernel;
 pub mod lean;
 pub mod lower;
+mod mutations;
 mod names;
 pub mod quality;
 mod smt;

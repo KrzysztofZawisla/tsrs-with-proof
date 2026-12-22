@@ -560,6 +560,7 @@ pub fn run(args: &[String]) -> i32 {
         index += 1;
     }
     let _limits = crate::quality::configure(policy.limits);
+    let _observations = crate::smt::record(policy.strength || policy.equivalent);
     if policy.equivalent {
         if files.len() != 2
             || policy.analysis()
@@ -815,7 +816,17 @@ pub fn run(args: &[String]) -> i32 {
         };
         match project_result {
             Ok(outcome) => {
-                let quality = policy.evidence(&outcome.program, &outcome.report, json_output);
+                let mut quality = policy.evidence(&outcome.program, &outcome.report, json_output);
+                if policy.strength {
+                    crate::mutations::probe(
+                        &mut quality,
+                        &outcome.program,
+                        &project_files,
+                        Some(&entry),
+                        &compiler_options,
+                        mode,
+                    );
+                }
                 print!(
                     "{}",
                     render_report(
@@ -1003,7 +1014,17 @@ pub fn run(args: &[String]) -> i32 {
         };
         match source_result {
             Ok((program, report)) => {
-                let quality = policy.evidence(&program, &report, json_output);
+                let mut quality = policy.evidence(&program, &report, json_output);
+                if policy.strength {
+                    crate::mutations::probe(
+                        &mut quality,
+                        &program,
+                        &[ProjectFile { path: file.clone(), source }],
+                        None,
+                        &compiler_options,
+                        mode,
+                    );
+                }
                 if let Some(path) = lean_path {
                     match crate::lean::export(&program)
                         .and_then(|text| std::fs::write(path, text).map_err(|e| e.to_string()))

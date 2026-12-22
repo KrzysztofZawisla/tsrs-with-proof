@@ -543,9 +543,9 @@ fn proof_equivalence_and_contract_strength() {
     let diff = compare("return x+0;");
     assert!(!diff.status.success());
     assert!(String::from_utf8_lossy(&diff.stdout).contains("counterexample"), "{diff:?}");
-    let unsupported = compare("while(x>0){x=x-1;}return x;");
+    let unsupported = compare("while(x>0){while(x>1){x=x-1;}x=x-1;}return x;");
     assert!(!unsupported.status.success());
-    assert!(String::from_utf8_lossy(&unsupported.stdout).contains("null"));
+    assert!(String::from_utf8_lossy(&unsupported.stdout).contains(r#""equivalent":null"#));
     std::fs::write(
         dir.join("a.ts"),
         "// @ensures result >= 0\nfunction f(x:number):number{return 0;}",
@@ -554,5 +554,80 @@ fn proof_equivalence_and_contract_strength() {
     let out = invoke(&["--proof-strength", "a.ts"]);
     assert!(out.status.success(), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stdout).contains("return 1 => survived"), "{out:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn proof_products_cover_loops_aliased_heaps_traps_and_schedules() {
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("tsrs-products-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_tsrs"))
+            .current_dir(&dir)
+            .arg("--proof")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let compare = |a: &str, b: &str, expected: &str| {
+        std::fs::write(dir.join("a.ts"), a).unwrap();
+        std::fs::write(dir.join("b.ts"), b).unwrap();
+        let out = invoke(&["--proof-equivalent", "a.ts", "b.ts", "--proof-json"]);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.success(), expected == "true", "{text} {:?}", out.stderr);
+        assert!(text.contains(&format!(r#""equivalent":{expected}"#)), "{text}");
+    };
+    let strength = |label: &str| {
+        let out = invoke(&["--proof-strength", "a.ts"]);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success()
+                && text.lines().any(|s| s.contains(label) && s.contains("survived")),
+            "{text} {:?}",
+            out.stderr
+        );
+    };
+    let looped = "function f(x:boolean):boolean{while(x){x=false;}return x;}";
+    compare(looped, &looped.replace("x=false;", "x=!x;"), "true");
+    compare(looped, &looped.replace("return x;", "return true;"), "false");
+    std::fs::write(dir.join("a.ts"), format!("// @ensures result || !result\n{looped}")).unwrap();
+    strength("return true");
+    let endless = "function f(x:boolean):boolean{while(x){x=true;}return false;}";
+    compare(endless, "function f(x:boolean):boolean{return false;}", "null");
+    let record = "// @collections\n// @ensures result === a\nexport function f(a: { value: unknown },b:object):object{a.value=b;return a;}";
+    compare(record, &record.replace("a.value=b;", "const c=b;a.value=c;"), "true");
+    compare(record, &record.replace("a.value=b;", "a.value=a;"), "false");
+    strength("omit effect");
+    let aliased = record.replace("// @ensures", "// @requires a === b\n// @ensures");
+    compare(&aliased, &aliased.replace("a.value=b;", "a.value=a;"), "true");
+    compare(record, &record.replace("return a;", "return b;"), "false");
+    compare(record, &record.replace("return a;", "throw b;"), "false");
+    let ordered = "// @collections\n// @ensures result === m\nfunction f(m:Set<object>,a:object,b:object):Set<object>{m.add(a);m.add(b);return m;}";
+    compare(ordered, &ordered.replace("m.add(a);m.add(b);", "m.add(b);m.add(a);"), "false");
+    let proxy = record.replace(
+        "a.value=b;",
+        "const p=new Proxy(a,{get(t,k){t.value=b;return b;}});const v=p.value;",
+    );
+    compare(&proxy, &proxy, "true");
+    compare(&proxy, &proxy.replace("t.value=b", "t.value=t"), "false");
+    strength("clear slot");
+    let jobs = include_str!("../../../tsrs_proof/tests/fixtures/progress.ts")
+        .split("// @collections")
+        .next()
+        .unwrap();
+    let race = format!(
+        "{jobs}// @collections\n// @schedule q\n// @total\n// @ensures result || !result\nexport function f(q:Jobs):Promise<boolean>{{q.post(\"a\",()=>{{q.resolveWhen(true,true);}});q.post(\"b\",()=>{{q.resolveWhen(true,false);}});q.drain();return q.result();}}"
+    );
+    compare(&race, &race.replace("true,true", "true,!false"), "true");
+    compare(&race, &race.replace("true,true", "true,false"), "false");
+    strength("flip boolean");
+    compare(&race, &race.replace("\"a\"", "\"b\""), "null");
+    let reaction = "export async function f():Promise<number>{let x=0;Promise.resolve(0).then(()=>{x=x+1;});await 0;return x;}";
+    compare(reaction, &reaction.replace("x+1", "x+2"), "false");
+    std::fs::write(dir.join("a.ts"), format!("// @ensures result >= 0\n{reaction}")).unwrap();
+    strength("zero literal");
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -153,7 +153,12 @@ impl Quality {
             if valid && (opt.quality || opt.strength) {
                 ev.redundant_ensures = redundant(f);
             }
-            if opt.strength && valid && meaningful(f) {
+            if opt.strength
+                && valid
+                && (meaningful(f)
+                    || !f.ensures.is_empty()
+                    || f.arithmetic == Arithmetic::Collections)
+            {
                 ev.mutations = crate::smt::strength(f, p, r.mode);
             }
             if opt.infer && !f.trusted {

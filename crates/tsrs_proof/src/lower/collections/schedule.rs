@@ -283,6 +283,7 @@ impl Builder {
             let source = serde_json::to_string(&job.source).map_err(|e| e.to_string())?;
             let _ = writeln!(self.script, ";@source {}", source.replace(';', "\\u003b"));
             let rank = self.arbitrary("Int");
+            let _ = writeln!(self.script, ";@couple {rank} job {i} {:?}", job.parent);
             self.assume(&format!("(and (<= 0 {rank}) (< {rank} {}))", jobs.len()));
             crate::smt::watch(&mut self.script, &format!("job[{i}].turn"), &rank);
             ranks.push(rank);
@@ -324,6 +325,8 @@ impl Builder {
                 }
             }
             self.join(&mut state, paths)?;
+            let outcome = state.lexical.get("@promise").map_or("undef", |v| v.1.as_str());
+            self.observe(&state, "turn", outcome);
         }
         Ok(state)
     }
@@ -450,6 +453,9 @@ impl Builder {
             }
             if recurring && !progress && inv.is_empty() {
                 return Err("arbitrary event streams require @invariant".into());
+            }
+            if recurring {
+                self.script.push_str(";@abstract recurring\n");
             }
             let ranks = if recurring { Vec::new() } else { self.order(&jobs)? };
             let mut completed = Vec::new();

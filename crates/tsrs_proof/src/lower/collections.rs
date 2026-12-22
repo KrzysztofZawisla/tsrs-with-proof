@@ -91,7 +91,7 @@ enum Ty {
     Literal,
     Count,
 }
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Term(Ty, String);
 impl Term {
     fn js(&self) -> Result<String> {
@@ -236,6 +236,7 @@ struct Builder {
     script: String,
     next: usize,
     failures: Vec<String>,
+    root_posts: std::collections::BTreeSet<usize>,
     entry: State,
     post: Vec<P<Node>>,
     calls: Vec<String>,
@@ -293,6 +294,35 @@ fn check_binding(name: &str) -> Result<()> {
     Ok(())
 }
 impl Builder {
+    // Only generated SMT terms enter a relational observation. These comments
+    // are ignored by ordinary verification and never accepted from serialized IR.
+    fn observe(&mut self, st: &State, kind: &str, value: &str) {
+        if !crate::smt::recording() {
+            return;
+        }
+        let snapshot =
+            [kind, &st.path, value, &st.heap, &st.sizes, &st.links, &st.order, &st.base_order];
+        let encoded = serde_json::to_string(&snapshot).expect("serializable observation");
+        let _ = writeln!(self.script, ";@observe {encoded}");
+        // For heaps containing executable values, compare the code, descriptor
+        // layouts, target references and captured locations conservatively.
+        if matches!(kind, "return" | "throw")
+            && (!self.proxies.is_empty() || !st.shapes.is_empty() || !self.methods.is_empty())
+        {
+            let mut layout =
+                format!("{:?} {:?} {:?} {:?}", st.shapes, st.lexical, self.handles, self.revokers);
+            for (id, p) in &self.proxies {
+                let _ = write!(layout, "{id} {:?} {:?} {:?}", p.target, p.handler, p.captures);
+            }
+            for m in &self.methods {
+                let span = super::source_span(m.file, m.node);
+                let code = m.file.text().get(span.start as usize..span.end as usize).unwrap_or("");
+                let _ =
+                    write!(layout, "{:?} {:?} {}", m.value, m.captures, super::source_hash(code));
+            }
+            let _ = writeln!(self.script, ";@handler {}", super::source_hash(&layout));
+        }
+    }
     fn fresh(&mut self) -> String {
         self.next += 1;
         format!("v{}", self.next)
@@ -1382,6 +1412,7 @@ impl Builder {
         // Arbitrary address disjoint from all live bindings. Unknown cells
         // may still alias it in the abstraction, which only weakens proofs.
         let id = self.arbitrary("Int");
+        let _ = writeln!(self.script, ";@couple {id} allocation {ty:?}");
         let v = Term(ty, format!("(obj {id})"));
         let kind = match ty {
             Ty::Proxy => 5,
@@ -2260,6 +2291,13 @@ impl Builder {
             self.check(&st, &format!("(not ((_ is obj) {}))", value.js()?));
         }
         self.preserve_frame(&st);
+        if crate::smt::recording() && self.exits.is_empty() && self.calls.len() == 1 {
+            if let Ok(v) = value.js() {
+                self.observe(&st, "return", &v);
+            } else {
+                self.script.push_str(";@abstract result\n");
+            }
+        }
         if self.exits.is_empty() && self.calls.len() == 1 && crate::smt::full_heap() {
             let id = self.next;
             for (name, term) in [
@@ -2277,6 +2315,9 @@ impl Builder {
         self.spec = true;
         for i in 0..self.post.len() {
             let goal = self.cond(&st, self.post[i])?;
+            if crate::smt::recording() && self.exits.is_empty() && self.calls.len() == 1 {
+                self.root_posts.insert(self.failures.len());
+            }
             self.check(&st, &goal);
             if self.exits.is_empty()
                 && self.calls.len() == 1
@@ -2477,6 +2518,7 @@ fn obligations(
         script: PRELUDE.into(),
         next: 0,
         failures: Vec::new(),
+        root_posts: std::collections::BTreeSet::new(),
         entry: State {
             lexical: BTreeMap::new(),
             shapes: BTreeMap::new(),
@@ -2561,6 +2603,7 @@ fn obligations(
         }
         b.rank = Some(b.measure(&st, &a.text)?);
     }
+    let _ = writeln!(b.script, ";@begin {}", st.path);
     b.spec = false;
     if mentions(f.body().ok_or("missing function body")?, "eval") {
         for value in st.env.values_mut() {
@@ -2574,6 +2617,28 @@ fn obligations(
         if let Some(queue) = schedule { b.scheduled(st, body, queue)? } else { b.block(st, body)? };
     for exit in exits {
         b.finish(exit, Term(Ty::Js, "undef".into()))?;
+    }
+    if crate::smt::recording() {
+        for (state, error) in b.errors.clone() {
+            if let Ok(v) = error.js() {
+                b.observe(&state, "throw", &v);
+            } else {
+                b.script.push_str(";@abstract exception\n");
+            }
+        }
+    }
+    // Equivalence compares the observed outcomes, even when the candidate
+    // violates its declared postcondition. Retain every execution check,
+    // including frame, callee and trap checks. Normal proofs keep all goals.
+    if crate::smt::recording() {
+        let safety = b
+            .failures
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !b.root_posts.contains(i))
+            .map(|(_, goal)| goal.as_str())
+            .collect::<Vec<_>>();
+        let _ = writeln!(b.script, ";@end\n;@safety (or false {})", safety.join(" "));
     }
     b.check_signals(0, anns)?;
     let _ = writeln!(

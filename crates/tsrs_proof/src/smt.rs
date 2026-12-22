@@ -1,8 +1,23 @@
 //! Optional external decision procedure for functions with inductive loop invariants.
 //! Only generated identifiers reach SMT-LIB. Rechecking always invokes Z3.
 mod analysis;
+mod heap_product;
+thread_local! {static OBSERVE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+pub struct Recording(bool);
+impl Drop for Recording {
+    fn drop(&mut self) {
+        OBSERVE.set(self.0);
+    }
+}
+pub fn record(enabled: bool) -> Recording {
+    Recording(OBSERVE.replace(enabled))
+}
+pub fn recording() -> bool {
+    OBSERVE.get()
+}
+mod loops;
 mod relation;
-pub use analysis::{compare_programs, strength, suggest};
+pub use analysis::{compare_programs, mutation_result, strength, suggest};
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -278,18 +293,19 @@ fn solve(query: &str, warnings: &mut Vec<String>) -> Result<()> {
 
 type Path = (Env, String);
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Transfers {
     exits: Vec<Path>,
     back_edges: Vec<Path>,
 }
 
-#[derive(Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
 enum Candidate {
     Relation(String),
     Projection(String),
 }
 
+#[derive(Clone)]
 struct Query<'a> {
     function: &'a Function,
     fp: bool,

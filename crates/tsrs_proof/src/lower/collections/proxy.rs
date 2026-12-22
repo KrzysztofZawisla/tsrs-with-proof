@@ -26,7 +26,7 @@ pub(super) struct Proxy {
     file: P<super::SourceFile>,
     pub(super) target: Term,
     pub(super) handler: Option<Term>,
-    captures: BTreeMap<String, Term>,
+    pub(super) captures: BTreeMap<String, Term>,
     traps: BTreeMap<String, P<Node>>,
 }
 
@@ -246,6 +246,12 @@ impl Builder {
                     return Err("unsupported or duplicate symbolic proxy trap".into());
                 }
             }
+        }
+        if crate::smt::recording() {
+            let range = super::super::source_span(self.file, *handler);
+            let source =
+                self.file.text().get(range.start as usize..range.end as usize).unwrap_or("");
+            let _ = writeln!(self.script, ";@handler {}", super::super::source_hash(source));
         }
         let proxy = self.allocate(st, Ty::Proxy, "((as const Cells) hole)", "0");
         // Mutable lexical bindings capture their location, not the current value.
@@ -690,6 +696,12 @@ impl Builder {
             None
         };
         args.insert(0, proxy.target.clone());
+        self.observe(st, &format!("trap.{op}"), &r.1);
+        for arg in &args {
+            if let Ok(v) = arg.js() {
+                self.observe(st, "argument", &v);
+            }
+        }
         let file = method.map_or(proxy.file, |id| self.methods[id].file);
         let outer_file = std::mem::replace(&mut self.file, file);
         let result = if let Some(id) = method
@@ -701,6 +713,7 @@ impl Builder {
         };
         self.file = outer_file;
         let value = result.js()?;
+        self.observe(st, "trap.result", &value);
         // Invariants inspect the target *after* the handler has run.
         let fixed = Self::fixed_accessors(st, &proxy.target)?;
         let mut locked = Vec::new();

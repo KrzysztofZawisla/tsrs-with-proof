@@ -114,6 +114,15 @@ Kernel numeric comparisons use real polynomial SMT, IEEE comparisons use binary6
 proof failures. `inconclusive` includes solver limits. These findings are advisory. A finite set of
 mutations cannot establish completeness. The verifier never executes these replacement bodies.
 
+For a function with a top-level loop, an async function or an explicit collection contract,
+`--proof-strength` also probes up to eight edits from the TypeScript syntax tree. These include
+omitting an effect, clearing a slot, changing a comparison boundary, zeroing a literal or flipping
+a Boolean inside a trap, task or reaction. Each candidate goes through type checking and lowering
+again, including linked sources in project mode. Source files remain untouched. The mutation must
+verify before the relational checker looks for a difference. A changed inferred collection
+contract is inconclusive. An invalid mutant is reported separately. Read
+`quality.functions[name].mutations` for the individual verdicts and source locations.
+
 ## Equivalence checking
 
 Save `export function f(x: number): number { return x; }` in `target/before.ts`.
@@ -127,14 +136,86 @@ Z3 can choose `-0`, producing `-0` before and `+0` after. The query shares symbo
 executes both bodies with separate bindings and compares their guarded exits using SameValue.
 NaNs compare equal. This command always uses binary64 for numbers, including unannotated code.
 It checks matching function names, export flags, parameter names and types, return types and
-identical lowered preconditions. It compares return values under those preconditions, independently
-of declared postconditions. Run the normal verifier for contract validity.
+identical lowered preconditions. For scalars the result comparison is independent of declared
+postconditions. For collections the checker retains execution, frame, callee and trap obligations. It compares
+normal and exceptional exits independently of the two outer postconditions. Run ordinary proof
+verification separately to check each declared contract.
+Run with two standalone files. The standalone JSON contains `equivalent` (true, false for a
+counterexample, null for unresolved), `functions` on success and `error` on failure.
+Only proven equivalence exits zero. A model difference is evidence about the specified observations.
+Check it against the JavaScript host before treating it as an executable defect.
 
-Use two standalone files with pure synchronous number or Boolean functions, local bindings,
-branches and explicit returns. Defaults, calls, loops, assertions, assumptions, throws, shared
-objects, Proxy traps and asynchronous effects are outside this comparison. No heap is flattened.
-The standalone JSON contains `equivalent` (true, false for a counterexample, null for unresolved),
-`functions` on success and `error` on failure. Only proven equivalence exits zero.
+### Loop equivalence
+
+Compare `function f(x: boolean): boolean { while (x) { x = false; } return x; }` against
+the same function using `x = !x;`. The update expressions differ outside the loop, but both
+produce false under its guard. The checker establishes equal initial bindings and starts
+both loop bodies at one arbitrary shared head. It compares all possible transitions.
+Two returns must agree, two back edges must restore equality, and a return paired with
+another iteration fails the lockstep argument. Breaks execute the suffix and continues
+return to the head. This argument covers arbitrarily many iterations and permits matching
+divergence. It does not certify termination.
+
+The induction pass handles one top-level scalar loop, a straight-line prefix, branches in
+the body and a pure suffix. It uses no user invariant as a premise. If induction is inconclusive,
+the checker tries 1, 2 and 5 loop-head visits from the actual entry. A difference requires two
+reachable exits. Bounded agreement is sufficient only when the solver also proves that neither
+side can continue. Remaining paths, unsupported jumps, nested loops or solver limits can yield null.
+
+### Heap identity and Proxy
+
+Save the following as `target/store.ts`. Change `a.value = b` to `a.value = a` in a copy named
+`target/self.ts`.
+
+```ts
+// @collections
+// @ensures result === a
+export function store(a: { value: unknown }, b: object): object {
+    a.value = b;
+    return a;
+}
+```
+
+```sh
+target/debug/tsrs --proof --proof-equivalent target/store.ts target/self.ts --proof-json
+target/debug/tsrs --proof --proof-strength target/store.ts
+```
+
+Both versions return the same reference. A distinguishing input has distinct identities for
+`a` and `b`. Try adding `// @requires a === b` to both functions. This removes that witness.
+Two separately serialized object trees would lose this distinction.
+
+The product shares input addresses, the initial heap, prototype links and insertion order.
+It compares normal and exceptional exits and all modeled cells using an arbitrary address and
+key, including holes, sizes, links and the relative order of live Map and Set keys. Incoming
+aliases and cycles remain possible. A witness can include `heap.address`, `heap.key` and selected
+before/after cells. Those selectors need not differ if the witness concerns a different observation.
+The comparison covers the modeled heap including local allocations. This can distinguish internal
+state invisible to a caller. It does not search for an arbitrary renaming of fresh objects.
+
+Proxy observations include actual trap calls, arguments, normal trap results and heap effects.
+Revocation uses the same modeled storage as ordinary verification. Descriptor layouts, handler
+code, captures and allocation constraints must align for a positive result. Changes to trap
+code can still yield a concrete counterexample. Otherwise unmatched executable layouts,
+unpaired event guards, abstract external choices, recursive summaries and divergent allocation
+prefixes are inconclusive. The checker limits each side to 64 exits and 512 event observations.
+
+### Promise interleavings
+
+For closed scalar async code the existing frontend expands supported Promise reactions in
+microtask order. Comparison checks matching counts of simple lowered suspension markers and
+settled scalar results. For an explicit `@schedule` with `drain()`, one symbolic rank per task
+is shared between versions. Source FIFO, parent registration and microtask priority restrict
+both executions. Every aligned dispatch compares the resulting heap and, for `@total`, the
+first settlement. A failure can show `job[0].turn` and `job[1].turn` in its model. Swapping
+independent schedules on just one side cannot create a witness.
+
+See [finite task queues](../../crates/tsrs_proof/tests/fixtures/schedules.ts) and
+[settlement examples](../../crates/tsrs_proof/tests/fixtures/progress.ts). Extract a single
+matching pair and the interface declarations when exploring a particular race. Different task
+topologies, recurring sources, arbitrary host thenables and unbounded asynchronous contexts
+are outside this relational check. Normal verification can still check individual contracts
+for some of these cases. No implementation is run by the comparison command.
 
 ## Advanced inference
 
