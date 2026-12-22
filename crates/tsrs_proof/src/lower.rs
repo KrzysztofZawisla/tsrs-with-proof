@@ -1685,7 +1685,12 @@ fn header_impl(
                     arithmetic = crate::ir::Arithmetic::Collections;
                     verified = true;
                 }
-                AnnotationKind::Requires
+                AnnotationKind::Schedule
+                | AnnotationKind::Pure
+                | AnnotationKind::Reads
+                | AnnotationKind::Modifies
+                | AnnotationKind::Preserves
+                | AnnotationKind::Requires
                 | AnnotationKind::Ensures
                 | AnnotationKind::Decreases
                 | AnnotationKind::Signals => {}
@@ -1694,6 +1699,13 @@ fn header_impl(
             continue;
         }
         match annotation.kind {
+            AnnotationKind::Schedule
+            | AnnotationKind::Pure
+            | AnnotationKind::Reads
+            | AnnotationKind::Modifies
+            | AnnotationKind::Preserves => {
+                return Err("effect contracts require @collections".into());
+            }
             AnnotationKind::Collections => unreachable!(),
             AnnotationKind::Requires => {
                 requires.push(attach_bool_formula(
@@ -3029,7 +3041,10 @@ fn lower_stmt_inner(
     let predicates = &types.predicates;
     for annotation in anns {
         match annotation.kind {
-            AnnotationKind::Collections | AnnotationKind::Finite | AnnotationKind::Predicate => {
+            AnnotationKind::Schedule
+            | AnnotationKind::Collections
+            | AnnotationKind::Finite
+            | AnnotationKind::Predicate => {
                 return Err("function annotation inside body".to_owned());
             }
             AnnotationKind::Ghost => prefix.push(ghost_statement(&annotation.text, types)?),

@@ -108,6 +108,16 @@ pub fn trusted_base_report(program: &Program, report: &ProgramReport) -> Trusted
             }
         }
         if function.arithmetic == crate::ir::Arithmetic::Collections {
+            if function.is_async {
+                assumptions.push("partial correctness at async completion, external jobs may mutate shared storage but preserve modeled object kinds and standard builtins, no liveness guarantee".into());
+            }
+            if function
+                .collection_query
+                .as_ref()
+                .is_some_and(|queries| queries.iter().any(|q| q.contains(";@schedule ")))
+            {
+                assumptions.push("fresh isolated task queue with ready task sources and registered event names, synchronous callbacks, FIFO per source with microtask priority or invariant induction over arbitrary event traces".into());
+            }
             assumptions.push("ordinary mutable collections, input records with writable configurable data properties and Object.prototype unless an ordinary extensible prototype graph is declared, standard builtins, opaqueCode assumes synchronous return or throw with standard builtins preserved, opaque synchronous calls preserve modeled object kinds and input representation and satisfy external @requires premises, no resource exhaustion".to_owned());
         }
         if function.finite {

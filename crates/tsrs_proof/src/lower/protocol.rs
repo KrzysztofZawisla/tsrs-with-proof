@@ -1,5 +1,7 @@
 //! Local protocol objects. A binding owns a handle, while its immutable
 //! payload and mutable cursor are ordinary IR variables shared by aliases.
+mod jobs;
+
 use super::{
     BTreeMap, BoolExpr, CmpOp, Expr, Kind, ModifierFlags, Node, NumExpr, P, StaticOperand, Stmt,
     Type, Types, expr_type, generator_values, lower_expr, lower_num_expr, promise_argument,
@@ -68,6 +70,7 @@ impl Microtasks {
 
 #[derive(Clone)]
 pub(super) enum Handle {
+    Thenable { member: P<Node>, scope: usize },
     Custom { methods: BTreeMap<String, P<Node>>, asynchronous: bool, iterable: bool, scope: usize },
     Iterator { cursor: String, items: String, count: i128, asynchronous: bool, generator: bool },
     Step { done: BoolExpr, value: Option<NumExpr> },
@@ -686,6 +689,12 @@ pub(super) fn declaration(
         return Ok(true);
     }
     if awaits == 0
+        && let Some(handle) = jobs::thenable(node, types)
+    {
+        bind(types, name, handle);
+        return Ok(true);
+    }
+    if awaits == 0
         && let Some(handle) =
             lookup(types, node).or(iterator(node, types, out)?).or(custom(node, types)?)
     {
@@ -739,32 +748,44 @@ pub(super) fn statement(node: P<Node>, types: &Types<'_>) -> Result<Option<Vec<S
 // Recognize jobs whose entire observable state is in this block. A direct
 // await of an immediate value enqueues a continuation behind current jobs.
 // Jobs queued by a callback run after that continuation, on the next drain.
-fn callback(expr: P<Node>, types: &Types<'_>) -> Result<Option<P<Node>>, String> {
-    if expr.kind() != Kind::CallExpression {
-        return Ok(None);
+// A forwarding reaction still consumes a turn. An async terminal callback
+// may suspend on immediate values. No observer can see its returned promise.
+type Reactions = std::collections::VecDeque<Vec<P<Node>>>;
+
+fn immediate_await(expr: P<Node>, types: &Types<'_>) -> bool {
+    let (inner, awaits) = skip_awaits(expr);
+    awaits == 1
+        && (super::scalar_constant(inner)
+            || promise_argument(inner, "resolve", types).is_some_and(super::scalar_constant))
+}
+
+fn reaction_body(arrow: P<Node>, types: &Types<'_>, terminal: bool) -> Option<Reactions> {
+    if arrow.kind() != Kind::ArrowFunction || !arrow.parameters().is_empty() {
+        return None;
     }
-    let call = expr.as_call_expression();
-    let callee = call.expression();
-    let direct = callee.kind() == Kind::Identifier
-        && callee.as_identifier().text() == "queueMicrotask"
-        && super::builtin("queueMicrotask", types);
-    if !direct
-        && !member_call(expr).is_some_and(|(owner, method, _)| {
-            method == "then"
-                && promise_argument(owner, "resolve", types).is_some_and(super::scalar_constant)
-        })
-    {
-        return Ok(None);
+    let asynchronous = super::is_async_function(arrow);
+    if asynchronous && !terminal || !asynchronous && arrow.modifiers().is_some() {
+        return None;
     }
-    let [arrow] = call.arguments().nodes() else { return Ok(None) };
-    if arrow.kind() != Kind::ArrowFunction
-        || !arrow.parameters().is_empty()
-        || arrow.modifiers().is_some()
-    {
-        return Ok(None);
+    let body = arrow.as_arrow_function().body()?;
+    if body.kind() != Kind::Block {
+        return None;
     }
-    let body = arrow.as_arrow_function().body().ok_or("missing microtask callback body")?;
-    Ok((body.kind() == Kind::Block).then_some(body))
+    let mut jobs = Reactions::new();
+    let mut steps = Vec::new();
+    for &stmt in body.as_block().statements().nodes() {
+        if asynchronous
+            && stmt.kind() == Kind::ExpressionStatement
+            && types.annotations(stmt).is_empty()
+            && immediate_await(stmt.as_expression_statement().expression(), types)
+        {
+            jobs.push_back(std::mem::take(&mut steps));
+        } else {
+            steps.push(stmt);
+        }
+    }
+    jobs.push_back(steps);
+    Some(jobs)
 }
 
 fn update(expr: P<Node>, types: &Types<'_>) -> bool {
@@ -804,14 +825,19 @@ pub(super) fn schedule(
     types: &Types<'_>,
     out: &mut Vec<Stmt>,
 ) -> Result<usize, String> {
-    let mut jobs = std::collections::VecDeque::new();
+    let mut jobs = jobs::Queue::default();
     for (index, &stmt) in nodes.iter().enumerate() {
         if stmt.kind() != Kind::ExpressionStatement || !types.annotations(stmt).is_empty() {
             break;
         }
         let expr = stmt.as_expression_statement().expression();
-        if let Some(job) = callback(expr, types)? {
-            jobs.push_back(job);
+        if jobs.register(expr, types, out)? {
+            continue;
+        }
+        if jobs.wait_for(expr, types, out)? {
+            if jobs.is_empty() {
+                return Ok(index + 1);
+            }
             continue;
         }
         if jobs.is_empty() {
@@ -821,31 +847,11 @@ pub(super) fn schedule(
             out.extend(super::lower_expression_node(expr, types)?);
             continue;
         }
-        let (inner, awaits) = skip_awaits(expr);
-        if awaits != 1
-            || !(super::scalar_constant(inner)
-                || promise_argument(inner, "resolve", types).is_some_and(super::scalar_constant))
-        {
+        if !immediate_await(expr, types) {
             break;
         }
         out.extend(super::lower_stmt(stmt, types)?);
-        for _ in 0..jobs.len() {
-            let job = jobs.pop_front().ok_or("missing queued reaction")?;
-            for &step in job.as_block().statements().nodes() {
-                if step.kind() != Kind::ExpressionStatement || !types.annotations(step).is_empty() {
-                    return Err("unsupported microtask statement".to_owned());
-                }
-                let action = step.as_expression_statement().expression();
-                if let Some(nested) = callback(action, types)? {
-                    jobs.push_back(nested);
-                } else if update(action, types) {
-                    out.extend(super::lower_expression_node(action, types)?);
-                } else {
-                    return Err("only numeric updates and scheduling are supported in microtasks"
-                        .to_owned());
-                }
-            }
-        }
+        jobs.checkpoint(types, out)?;
         if jobs.is_empty() {
             return Ok(index + 1);
         }

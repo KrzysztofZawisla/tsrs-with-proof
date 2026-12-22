@@ -1,5 +1,7 @@
 //! Optional external decision procedure for functions with inductive loop invariants.
 //! Only generated identifiers reach SMT-LIB. Rechecking always invokes Z3.
+mod relation;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -9,10 +11,40 @@ use std::time::{Duration, Instant};
 use crate::ir::{Arithmetic, BoolExpr, CmpOp, Expr, Function, NumExpr, Stmt, Type};
 use crate::vc::{FunctionReport, FunctionStatus, ObligationReport};
 
+// Both scalar and boxed collection numbers use binary64 round-to-nearest,
+// ties-to-even. Never apply this to mathematical reals or integer indices.
+#[derive(Clone, Copy)]
+pub enum Binary64 {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+}
+impl Binary64 {
+    pub fn apply(self, a: &str, b: &str) -> String {
+        let op = match self {
+            Self::Add => "add RNE",
+            Self::Sub => "sub RNE",
+            Self::Mul => "mul RNE",
+            Self::Div => "div RNE",
+            Self::Lt => "lt",
+            Self::Le => "leq",
+            Self::Gt => "gt",
+            Self::Ge => "geq",
+            Self::Eq => "eq",
+        };
+        format!("(fp.{op} {a} {b})")
+    }
+}
 type Env = BTreeMap<String, (Type, String)>;
 type Result<T> = std::result::Result<T, String>;
 
-fn solve(query: &str) -> Result<()> {
+fn run_z3(query: &str) -> Result<String> {
     let path = std::env::var_os("TSRS_PROOF_Z3")
         .map(std::path::PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -32,6 +64,13 @@ fn solve(query: &str) -> Result<()> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("cannot start Z3: {e}"))?;
+    let mut pipe = child.stdout.take().ok_or("missing Z3 output")?;
+    let reader = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        pipe.by_ref().take(2_000_000).read_to_end(&mut bytes)?;
+        Ok::<_, std::io::Error>(bytes)
+    });
     let start = Instant::now();
     let mut input = child.stdin.take().ok_or("missing Z3 input")?;
     let bytes = query.as_bytes().to_vec();
@@ -53,12 +92,173 @@ fn solve(query: &str) -> Result<()> {
     if !output.status.success() || !matches!(writer.join(), Ok(Ok(()))) {
         return Err("Z3 failed to process the verification condition".to_owned());
     }
-    match String::from_utf8_lossy(&output.stdout).trim() {
-        "unsat" => Ok(()),
-        "sat" => Err("Z3 found a counterexample".to_owned()),
-        "unknown" => Err("Z3 returned unknown".to_owned()),
-        _ => Err("invalid Z3 response".to_owned()),
+    let bytes = reader.join().map_err(|_| "Z3 output reader failed")?.map_err(|e| e.to_string())?;
+    String::from_utf8(bytes).map(|s| s.trim().to_owned()).map_err(|_| "invalid Z3 response".into())
+}
+
+// Labels never become SMT identifiers. Only lowerer-generated terms are queried.
+pub fn watch(script: &mut String, label: &str, term: &str) {
+    if label.chars().all(|c| c.is_alphanumeric() || "_$.[]".contains(c)) {
+        let _ = writeln!(script, ";@watch {label} {term}");
     }
+}
+
+fn display_value(raw: &str) -> String {
+    let raw = raw.trim();
+    if let Some(id) = raw.strip_prefix("(obj ").and_then(|v| v.strip_suffix(')')) {
+        return format!("object#{id}");
+    }
+    let value = raw.strip_prefix("(num ").and_then(|v| v.strip_suffix(')')).unwrap_or(raw);
+    match value {
+        _ if value.starts_with("(- ")
+            && value.ends_with(')')
+            && value[3..value.len() - 1].bytes().all(|b| b.is_ascii_digit() || b == b'.') =>
+        {
+            format!("-{}", &value[3..value.len() - 1])
+        }
+        "undef" => "undefined".into(),
+        "nil" => "null".into(),
+        "hole" => "<absent>".into(),
+        "(bit true)" => "true".into(),
+        "(bit false)" => "false".into(),
+        "(_ +zero 11 53)" => "0".into(),
+        "(_ -zero 11 53)" => "-0".into(),
+        "(_ +oo 11 53)" => "Infinity".into(),
+        "(_ -oo 11 53)" => "-Infinity".into(),
+        "(_ NaN 11 53)" => "NaN".into(),
+        _ => {
+            if let Some(bits) = value.strip_prefix("(fp ").and_then(|s| s.strip_suffix(')')) {
+                let mut words = bits.split_whitespace();
+                let mut next = || {
+                    let w = words.next()?;
+                    if let Some(h) = w.strip_prefix("#x") {
+                        u64::from_str_radix(h, 16).ok()
+                    } else {
+                        u64::from_str_radix(w.strip_prefix("#b")?, 2).ok()
+                    }
+                };
+                if let (Some(sign), Some(exp), Some(frac)) = (next(), next(), next()) {
+                    return f64::from_bits((sign << 63) | (exp << 52) | frac).to_string();
+                }
+            }
+            if let Some(text) = value.strip_prefix("(txt \"").and_then(|s| s.strip_suffix("\")"))
+                && let Ok(units) = text
+                    .as_bytes()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|u| u16::from_str_radix(std::str::from_utf8(u).unwrap_or(""), 16))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                && text.len() == units.len() * 4
+                && let Ok(s) = String::from_utf16(&units)
+            {
+                return format!("{s:?}");
+            }
+            value.to_owned()
+        }
+    }
+}
+
+pub fn full_heap() -> bool {
+    std::env::var("TSRS_PROOF_HEAP").as_deref() == Ok("full")
+}
+
+fn witness(query: &str) -> Option<String> {
+    let mut request =
+        query.replace("(set-option :produce-models false)", "(set-option :produce-models true)");
+    // The preprocessing tactic used for validity can make model conversion
+    // stall on nested conditional stores. Ask the standard solver for the
+    // same assertion, and report values only after a fresh sat response.
+    if query.contains(";@schedule ") {
+        request = request.replace(
+            "(check-sat-using (then simplify solve-eqs elim-term-ite simplify smt))",
+            "(check-sat)",
+        );
+    }
+    let full = full_heap() && query.contains("(declare-const h0 Heap)");
+    let mut labels = Vec::new();
+    for line in query.lines().filter_map(|s| s.strip_prefix(";@watch ")).take(if full {
+        usize::MAX
+    } else {
+        64
+    }) {
+        let (label, term) = line.split_once(' ')?;
+        let _ = writeln!(request, "\n(echo \"@value\")\n(get-value ({term}))");
+        labels.push((label, term));
+    }
+    if full {
+        // Preserve the model's total array defaults, stores and auxiliary
+        // interpretations. A projection alone cannot express an open heap.
+        request.push_str("\n(echo \"@heap\")\n(get-value (h0 s0 links0 order0))\n(get-model)\n");
+    } else if labels.is_empty() {
+        return None;
+    }
+    let response = run_z3(&request).ok()?;
+    let (observations, model) =
+        if full { response.split_once("@heap")? } else { (response.as_str(), "") };
+    let mut parts = observations.split("@value");
+    if parts.next()?.trim() != "sat" {
+        return None;
+    }
+    let mut values = Vec::new();
+    for (label, term) in labels {
+        let pair = parts.next()?.trim().strip_prefix("((")?.strip_suffix("))")?;
+        let value = if let Some(v) = pair.strip_prefix(term) {
+            v
+        } else {
+            // Z3 can pretty-print a complex selector over multiple lines.
+            let mut depth = 0;
+            let end = pair.char_indices().find_map(|(i, c)| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                (depth == 0 && c.is_whitespace()).then_some(i)
+            })?;
+            &pair[end..]
+        };
+        if label == "result" && value.trim() == "hole" {
+            continue;
+        }
+        values.push(format!("{label} = {}", display_value(value)));
+    }
+    if full {
+        values.push(format!("SMT heap and interpretations\n{}", model.trim()));
+    }
+    Some(values.join(", "))
+}
+
+fn solve(query: &str, warnings: &mut Vec<String>) -> Result<()> {
+    // A reset separates the two obligations while sharing process startup.
+    // The second query includes only the declarations and entry premises.
+    let combined = query.split_once(";@entry ").map(|(prefix, rest)| {
+        let path = rest.lines().next().unwrap_or("false");
+        format!("{query}\n(reset)\n{prefix}(assert {path})\n(check-sat)")
+    });
+    let response = run_z3(combined.as_deref().unwrap_or(query))?;
+    let mut results = response.split_whitespace();
+    match results.next().unwrap_or("") {
+        "unsat" => {}
+        "sat" => {
+            let model = witness(query).map_or_else(String::new, |v| format!(" (SMT model: {v})"));
+            return Err(format!("Z3 found a counterexample{model}"));
+        }
+        "unknown" => return Err("Z3 returned unknown".into()),
+        _ => return Err("invalid Z3 response".into()),
+    }
+    if combined.is_some() {
+        match results.next().unwrap_or("") {
+            "unsat" => return Err("vacuous proof: inconsistent entry assumptions".into()),
+            "sat" => {}
+            "unknown" => warnings.push("Z3 could not establish entry feasibility".into()),
+            _ => return Err("invalid Z3 entry response".into()),
+        }
+    }
+    if results.next().is_some() {
+        return Err("unexpected extra Z3 response".into());
+    }
+    Ok(())
 }
 
 type Path = (Env, String);
@@ -69,6 +269,12 @@ struct Transfers {
     back_edges: Vec<Path>,
 }
 
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+enum Candidate {
+    Relation(String),
+    Projection(String),
+}
+
 struct Query<'a> {
     function: &'a Function,
     fp: bool,
@@ -77,6 +283,10 @@ struct Query<'a> {
     symbols: usize,
     loops: Vec<Transfers>,
     guard: String,
+    inferred: Vec<String>,
+    candidates: BTreeMap<Candidate, Vec<String>>,
+    assertions: BTreeMap<(u32, u32), Vec<String>>,
+    returns: Vec<(String, String)>,
 }
 
 impl Query<'_> {
@@ -148,17 +358,16 @@ impl Query<'_> {
             | NumExpr::Sub(a, b)
             | NumExpr::Mul(a, b)
             | NumExpr::Div { left: a, right: b, .. } => {
-                let op = match (self.fp, expr) {
-                    (true, NumExpr::Add(..)) => "fp.add RNE",
-                    (true, NumExpr::Sub(..)) => "fp.sub RNE",
-                    (true, NumExpr::Mul(..)) => "fp.mul RNE",
-                    (true, _) => "fp.div RNE",
-                    (false, NumExpr::Add(..)) => "+",
-                    (false, NumExpr::Sub(..)) => "-",
-                    (false, NumExpr::Mul(..)) => "*",
-                    (false, _) => return Err("real polynomial mode excludes division".to_owned()),
+                let x = self.number(a, env)?;
+                let y = self.number(b, env)?;
+                let (fp, real) = match expr {
+                    NumExpr::Add(..) => (Binary64::Add, "+"),
+                    NumExpr::Sub(..) => (Binary64::Sub, "-"),
+                    NumExpr::Mul(..) => (Binary64::Mul, "*"),
+                    _ if self.fp => (Binary64::Div, "/"),
+                    _ => return Err("real polynomial mode excludes division".into()),
                 };
-                format!("({op} {} {})", self.number(a, env)?, self.number(b, env)?)
+                if self.fp { fp.apply(&x, &y) } else { format!("({real} {x} {y})") }
             }
             NumExpr::Ite { cond, then_value, else_value } => format!(
                 "(ite {} {} {})",
@@ -210,17 +419,26 @@ impl Query<'_> {
                 format!("({op} {} {})", self.boolean(a, env)?, self.boolean(b, env)?)
             }
             BoolExpr::Compare(op, a, b) => {
-                let rel = match (self.fp, op) {
-                    (true, CmpOp::Eq | CmpOp::Ne) => "fp.eq",
-                    (true, CmpOp::Lt) => "fp.lt",
-                    (true, CmpOp::Le) => "fp.leq",
-                    (true, CmpOp::Gt) => "fp.gt",
-                    (true, CmpOp::Ge) => "fp.geq",
-                    (false, CmpOp::Eq | CmpOp::Ne) => "=",
-                    (false, CmpOp::Lt) => "<",
-                    (false, CmpOp::Le) => "<=",
-                    (false, CmpOp::Gt) => ">",
-                    (false, CmpOp::Ge) => ">=",
+                if self.fp {
+                    let rel = match op {
+                        CmpOp::Eq | CmpOp::Ne => Binary64::Eq,
+                        CmpOp::Lt => Binary64::Lt,
+                        CmpOp::Le => Binary64::Le,
+                        CmpOp::Gt => Binary64::Gt,
+                        CmpOp::Ge => Binary64::Ge,
+                    };
+                    let test = rel.apply(&self.number(a, env)?, &self.number(b, env)?);
+                    return self.define(
+                        Type::Boolean,
+                        Some(&if *op == CmpOp::Ne { format!("(not {test})") } else { test }),
+                    );
+                }
+                let rel = match op {
+                    CmpOp::Eq | CmpOp::Ne => "=",
+                    CmpOp::Lt => "<",
+                    CmpOp::Le => "<=",
+                    CmpOp::Gt => ">",
+                    CmpOp::Ge => ">=",
                 };
                 let test = format!("({rel} {} {})", self.number(a, env)?, self.number(b, env)?);
                 if *op == CmpOp::Ne { format!("(not {test})") } else { test }
@@ -248,11 +466,60 @@ impl Query<'_> {
     // Prove initiation in the incoming state, then forget exactly the variables
     // written in the loop. A fresh head covers every reachable iteration.
     fn induction(&mut self, stmt: &Stmt, mut head: Env, guard: &str) -> Result<Vec<Path>> {
-        let Stmt::While { cond, invariant_clauses, decreases, body, first_var, .. } = stmt else {
+        let Stmt::While { cond, invariant_clauses, decreases, body, first_var, span, .. } = stmt
+        else {
             return Err("expected loop".to_owned());
         };
+        // A candidate is just another obligation, including on continue and break.
+        let mut inferred = Vec::new();
+        let mut rank = None;
+        let assigned = crate::vc::assigned_vars(body);
+        if first_var.is_none()
+            && let BoolExpr::Compare(op, left, right) = cond
+            && matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge)
+        {
+            let (lo, hi) =
+                if matches!(op, CmpOp::Lt | CmpOp::Le) { (left, right) } else { (right, left) };
+            // Freeze each modified endpoint in the incoming environment.
+            // These names cannot be constructed by a source-level binding.
+            let mut labels = Vec::new();
+            for (endpoint, up) in [(lo, true), (hi, false)] {
+                match &**endpoint {
+                    NumExpr::Var(name) => {
+                        labels.push(name.clone());
+                        if invariant_clauses.is_empty() && assigned.contains(name) {
+                            let before = lookup(&head, name, Type::Number)?;
+                            let saved = format!("#entry:{}:{name}", self.symbols);
+                            head.insert(saved.clone(), (Type::Number, before));
+                            let (cmp, sign) =
+                                if up { (CmpOp::Ge, ">=") } else { (CmpOp::Le, "<=") };
+                            inferred.push((
+                                BoolExpr::Compare(
+                                    cmp,
+                                    endpoint.clone(),
+                                    Box::new(NumExpr::Var(saved)),
+                                ),
+                                *span,
+                            ));
+                            self.inferred.push(format!(
+                                "inferred and checked @invariant {name} {sign} loop-entry({name})"
+                            ));
+                        }
+                    }
+                    NumExpr::Const(n) => labels.push(n.to_string()),
+                    _ => {}
+                }
+            }
+            if self.function.total && decreases.is_none() && labels.len() == 2 {
+                rank = Some(Box::new(NumExpr::Sub(hi.clone(), lo.clone())));
+                self.inferred
+                    .push(format!("inferred and checked @decreases {} - {}", labels[1], labels[0]));
+            }
+        }
+        let decreases = if rank.is_some() { &rank } else { decreases };
+        let invariant_clauses = if inferred.is_empty() { invariant_clauses } else { &inferred };
         if invariant_clauses.is_empty() {
-            return Err("SMT loops require @invariant".to_owned());
+            return Err("SMT loops require @invariant".into());
         }
         if self.function.total && decreases.is_none() {
             return Err("@total SMT loops require @decreases".to_owned());
@@ -261,7 +528,7 @@ impl Query<'_> {
             let init = self.boolean(clause, &head)?;
             self.failures.push(format!("(and {guard} (not {init}))"));
         }
-        for name in crate::vc::assigned_vars(body) {
+        for name in assigned {
             if let Some((ty, symbol)) = head.get_mut(&name) {
                 *symbol = self.define(*ty, None)?;
                 if matches!(ty, Type::NumberArray | Type::BooleanArray) {
@@ -431,7 +698,11 @@ impl Query<'_> {
                         }
                         env.insert(name.clone(), value);
                     }
-                    Stmt::Assert(clause, _) => {
+                    Stmt::Assert(clause, span) => {
+                        self.assertions
+                            .entry((span.line, span.column))
+                            .or_default()
+                            .push(guard.clone());
                         let goal = self.boolean(clause, &env)?;
                         self.failures.push(format!("(and {guard} (not {goal}))"));
                     }
@@ -439,6 +710,13 @@ impl Query<'_> {
                         let result = self.value(value, &env)?;
                         if result.0 != self.function.return_type {
                             return Err("SMT return type mismatch".to_owned());
+                        }
+                        if guard == "true" {
+                            watch(&mut self.script, "result", &result.1);
+                        }
+                        if self.function.ensures.is_empty() {
+                            self.returns.push((guard.clone(), result.1.clone()));
+                            self.observe_return(&env, &guard, &result.1)?;
                         }
                         env.insert("result".to_owned(), result);
                         for clause in &self.function.ensures {
@@ -461,9 +739,158 @@ impl Query<'_> {
         Ok(paths)
     }
 
-    fn run(&mut self) -> Result<()> {
+    // One violation query per template, disjoining all return paths.
+    // Candidate goals are never added as assumptions, even for later goals.
+    fn observe_return(&mut self, env: &Env, guard: &str, result: &str) -> Result<()> {
+        let ty = self.function.return_type;
+        let mut candidates = Vec::new();
+        if ty == Type::Number {
+            candidates
+                .push(("0".to_owned(), if self.fp { "(_ +zero 11 53)" } else { "0" }.to_owned()));
+        } else if ty == Type::Boolean {
+            candidates.extend([("true".into(), "true".into()), ("false".into(), "false".into())]);
+        } else {
+            return Err("expected scalar result for inference".into());
+        }
+        for p in &self.function.params {
+            if p.ty == ty {
+                let name = format!("old({})", p.name);
+                let value = lookup(env, &name, ty)?;
+                candidates.push((name, value));
+            }
+        }
+        for (name, v) in candidates {
+            let forms = if ty == Type::Boolean {
+                &[("==", "=")][..]
+            } else if self.fp {
+                &[("==", "fp.eq"), (">=", "fp.geq"), ("<=", "fp.leq")]
+            } else {
+                &[("==", "="), (">=", ">="), ("<=", "<=")]
+            };
+            for &(label, op) in forms {
+                self.candidates
+                    .entry(Candidate::Projection(format!("result {label} {name}")))
+                    .or_default()
+                    .push(format!("(and {guard} (not ({op} {result} {v})))"));
+            }
+        }
+        Ok(())
+    }
+
+    // Test the derived contract against the union of all exits. The fresh
+    // result appears only in the violation query, never as an assumption.
+    fn infer_relation(&mut self, mut entry: Env) -> Result<()> {
+        let Some((label, formula)) = relation::derive(self.function) else {
+            return Ok(());
+        };
+        let ty = self.function.return_type;
+        let result = self.define(ty, None)?;
+        entry.insert("result".into(), (ty, result.clone()));
+        let relation = self.boolean(&formula, &entry)?;
+        let exits = self
+            .returns
+            .iter()
+            .map(|(guard, value)| format!("(and {guard} (= {result} {value}))"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.candidates.insert(
+            Candidate::Relation(label),
+            vec![format!("(and (or {exits}) (not {relation}))")],
+        );
+        Ok(())
+    }
+
+    fn check_command(&self) -> &'static str {
+        // Eliminate local SSA equalities before expanding binary64 operations.
+        // A replayed relation can contain several copies of the same division.
+        if self.fp {
+            "(check-sat-using (then simplify solve-eqs simplify smt))"
+        } else {
+            "(check-sat)"
+        }
+    }
+
+    fn check_paths(&mut self, warnings: &mut Vec<String>) -> Result<()> {
+        let infer = self.function.ensures.is_empty();
+        if infer && self.candidates.is_empty() {
+            return Err("no return paths for inference".into());
+        }
+        let mut batch = self.script.clone();
+        let check = self.check_command();
+        if infer {
+            let _ = writeln!(
+                batch,
+                "(push 1)\n(assert (or {}))\n{check}\n(pop 1)",
+                self.returns.iter().map(|(guard, _)| guard.as_str()).collect::<Vec<_>>().join(" ")
+            );
+        }
+        let has_relation = self.candidates.keys().any(|c| matches!(c, Candidate::Relation(_)));
+        let probes = self.assertions.values().map(|paths| (false, paths)).chain(
+            self.candidates.iter().map(|(c, paths)| (matches!(c, Candidate::Projection(_)), paths)),
+        );
+        for (projection, paths) in probes {
+            // Avoid exhausting the process timeout looking for weaker facts
+            // about an arbitrary floating-point operation. A timeout only
+            // drops that suggestion. Final proofs always use the full budget.
+            let check = if projection && has_relation && self.fp {
+                "(check-sat-using (then simplify solve-eqs simplify (try-for smt 120)))"
+            } else {
+                check
+            };
+            let _ =
+                writeln!(batch, "(push 1)\n(assert (or {}))\n{check}\n(pop 1)", paths.join(" "));
+            if batch.len() > 2_000_000 {
+                return Err("inference query too large".into());
+            }
+        }
+        let response = run_z3(&batch)?;
+        let mut lines = response.split_whitespace();
+        if infer {
+            match lines.next() {
+                Some("sat") => {}
+                Some("unsat") => {
+                    return Err(
+                        "vacuous inference: no reachable return under the entry assumptions".into(),
+                    );
+                }
+                _ => return Err("could not establish a reachable return for inference".into()),
+            }
+        }
+        for (line, column) in self.assertions.keys() {
+            match lines.next() {
+                Some("unsat") => warnings
+                    .push(format!("vacuous assertion on an unreachable path at {line}:{column}")),
+                Some("sat") => {}
+                Some("unknown") => {
+                    warnings.push(format!("unknown assertion reachability at {line}:{column}"));
+                }
+                _ => return Err("invalid reachability response".into()),
+            }
+        }
+        let mut selected = !infer;
+        for (Candidate::Relation(label) | Candidate::Projection(label), paths) in &self.candidates {
+            match lines.next() {
+                Some("unsat") => {
+                    self.inferred.push(format!("inferred and checked @ensures {label}"));
+                    self.failures.extend(paths.iter().cloned());
+                    selected = true;
+                }
+                Some("sat" | "unknown") => {}
+                _ => return Err("invalid Z3 inference response".into()),
+            }
+        }
+        if lines.next().is_some() {
+            return Err("unexpected extra inference response".into());
+        }
+        if !selected {
+            return Err("no provable scalar postcondition, supply @ensures".into());
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, warnings: &mut Vec<String>) -> Result<()> {
         let f = self.function;
-        if f.is_async || !f.signals.is_empty() || f.decreases.is_some() || f.ensures.is_empty() {
+        if f.is_async || !f.signals.is_empty() || f.decreases.is_some() {
             return Err("SMT mode requires synchronous scalar functions with @ensures".to_owned());
         }
         let mut env = Env::new();
@@ -472,6 +899,7 @@ impl Query<'_> {
                 return Err("SMT parameters must be scalar".to_owned());
             }
             let symbol = self.define(p.ty, None)?;
+            watch(&mut self.script, &p.name, &symbol);
             env.insert(p.name.clone(), (p.ty, symbol.clone()));
             env.insert(format!("old({})", p.name), (p.ty, symbol));
         }
@@ -479,13 +907,24 @@ impl Query<'_> {
             let condition = self.boolean(clause, &env)?;
             let _ = writeln!(self.script, "(assert {condition})");
         }
+        if !f.requires.is_empty() {
+            self.script.push_str(";@entry true\n");
+        }
+        let entry = f.ensures.is_empty().then(|| env.clone());
         if !self.execute(&f.body, vec![(env, "true".to_owned())])?.is_empty()
-            || self.failures.is_empty()
+            || (self.failures.is_empty() && self.candidates.is_empty())
         {
             return Err("SMT paths must all return a scalar".to_owned());
         }
-        let _ = writeln!(self.script, "(assert (or {}))\n(check-sat)", self.failures.join(" "));
-        solve(&self.script)
+        if let Some(entry) = entry {
+            self.infer_relation(entry)?;
+        }
+        if f.ensures.is_empty() || !self.assertions.is_empty() {
+            self.check_paths(warnings)?;
+        }
+        let check = self.check_command();
+        let _ = writeln!(self.script, "(assert (or {}))\n{check}", self.failures.join(" "));
+        solve(&self.script, warnings)
     }
 }
 
@@ -515,7 +954,12 @@ pub fn verify(function: &Function) -> FunctionReport {
         symbols: 0,
         loops: Vec::new(),
         guard: "true".to_owned(),
+        inferred: Vec::new(),
+        candidates: BTreeMap::new(),
+        assertions: BTreeMap::new(),
+        returns: Vec::new(),
     };
+    let mut warnings = Vec::new();
     let error = if function.arithmetic == Arithmetic::Collections {
         function
             .collection_query
@@ -525,12 +969,15 @@ pub fn verify(function: &Function) -> FunctionReport {
                 if queries.is_empty() {
                     return Err("empty collection proof".to_owned());
                 }
-                queries.iter().try_for_each(|q| solve(q))
+                queries.iter().try_for_each(|q| solve(q, &mut warnings))
             })
             .err()
     } else {
-        query.run().err()
+        query.run(&mut warnings).err()
     };
+    if error.is_none() {
+        warnings.extend(query.inferred);
+    }
     let span = function.span;
     FunctionReport {
         name: function.name.clone(),
@@ -552,7 +999,7 @@ pub fn verify(function: &Function) -> FunctionReport {
             error: error.clone(),
         }],
         axioms: vec![format!("external Z3 decision procedure for {logic}")],
-        warnings: Vec::new(),
+        warnings,
         errors: error.into_iter().collect(),
     }
 }

@@ -3,14 +3,17 @@
 mod chain;
 mod completion;
 mod external;
+mod frame;
 mod generated;
 mod objects;
 mod proxy;
+mod schedule;
 use super::{
     Annotation, AnnotationKind, ExternalModuleIndicatorOptions, Kind, Node, P, Path, ScriptKind,
     SourceFile, SourceFileParseOptions, Type, annotations_for_node, is_async_function,
     parse_source_file, skip_type_parentheses, string_literal_value,
 };
+use crate::smt::Binary64;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -195,6 +198,8 @@ struct Iteration {
 }
 pub(super) type Sources = BTreeMap<String, (P<SourceFile>, P<Node>)>;
 struct Builder {
+    async_root: bool,
+    frame: frame::Frame,
     // Candidates are hints only. Calling through a symbolic field always
     // requires an SMT proof of the loaded function's identity.
     field_candidates: BTreeMap<(String, String), usize>,
@@ -489,6 +494,13 @@ impl Builder {
                     "field"
                 };
                 let x = self.receiver(st, p.expression(), op)?;
+                if !self.spec && self.frame.restricts_reads() {
+                    if x.0 == Ty::Record {
+                        self.access_frame(st, &x, &field(p.name())?, false);
+                    } else {
+                        self.access_frame(st, &x, "", false);
+                    }
+                }
                 match (x.0, ident(p.name())?.as_str()) {
                     (Ty::Handle, key) => self.handle_part(&x, key),
                     (Ty::External, _) => Ok(Term(
@@ -522,6 +534,7 @@ impl Builder {
                 }
                 if x.0 == Ty::Record {
                     let k = self.property_key(st, a.argument_expression())?;
+                    self.access_frame(st, &x, &k.1, false);
                     return Ok(Term(
                         Ty::Js,
                         format!("(readCell (select {} {}))", st.cells(&x), k.1),
@@ -532,6 +545,7 @@ impl Builder {
                 }
                 let value = self.expr(st, a.argument_expression())?;
                 let i = self.index(st, &value)?;
+                self.access_frame(st, &x, &format!("(idx {i})"), false);
                 Ok(Term(Ty::Js, format!("(readCell {})", st.slot(&x, &i))))
             }
             Kind::BinaryExpression => self.binary(st, n),
@@ -639,6 +653,7 @@ impl Builder {
         }
         if op == Kind::InKeyword && right.0 == Ty::Array {
             let i = self.index(st, left)?;
+            self.access_frame(st, right, &format!("(idx {i})"), false);
             return Ok(Term(Ty::Bool, format!("(distinct {} hole)", st.slot(right, &i))));
         }
         let a = left.js()?;
@@ -660,21 +675,22 @@ impl Builder {
             return Ok(Term(Ty::Bool, equal));
         }
         let oper = match op {
-            Lt => "lt",
-            Le => "leq",
-            Gt => "gt",
-            Ge => "geq",
-            Add => "add",
-            Sub => "sub",
-            Mul => "mul",
-            Div => "div",
+            Lt => Binary64::Lt,
+            Le => Binary64::Le,
+            Gt => Binary64::Gt,
+            Ge => Binary64::Ge,
+            Add => Binary64::Add,
+            Sub => Binary64::Sub,
+            Mul => Binary64::Mul,
+            Div => Binary64::Div,
             _ => return Err(format!("unsupported symbolic operator {op:?}")),
         };
         self.check(st, &format!("(and ((_ is num) {a}) ((_ is num) {b}))"));
+        let value = oper.apply(&format!("(fpv {a})"), &format!("(fpv {b})"));
         if matches!(op, Add | Sub | Mul | Div) {
-            Ok(Term(Ty::Js, format!("(num (fp.{oper} RNE (fpv {a}) (fpv {b})))")))
+            Ok(Term(Ty::Js, format!("(num {value})")))
         } else {
-            Ok(Term(Ty::Bool, format!("(fp.{oper} (fpv {a}) (fpv {b}))")))
+            Ok(Term(Ty::Bool, value))
         }
     }
     fn call(&mut self, st: &State, n: P<Node>) -> Result<Term> {
@@ -911,6 +927,7 @@ impl Builder {
             }
         }
         let r = self.receiver(st, p.expression(), &method)?;
+        self.access_frame(st, &r, "", false);
         match (r.0, method.as_str(), args) {
             (Ty::Set | Ty::Map, "has", [arg]) | (Ty::Map, "get", [arg]) => {
                 let k = self.expr(st, *arg)?.js()?;
@@ -1413,6 +1430,7 @@ impl Builder {
         let r = self.receiver(st, p.expression(), "index")?;
         if r.0 == Ty::Record {
             let k = self.property_key(st, p.argument_expression())?;
+            self.access_frame(st, &r, &k.1, true);
             let (v, out) = if let Some(rhs) = value {
                 let x = self.effect(st, rhs)?;
                 (x.js()?, x)
@@ -1427,7 +1445,13 @@ impl Builder {
         }
         let index = self.expr(st, p.argument_expression())?;
         let i = self.index(st, &index)?;
+        self.access_frame(st, &r, &format!("(idx {i})"), true);
         let size = st.size(&r);
+        if value.is_some() && self.frame.active() {
+            let mut grows = st.clone();
+            grows.path = format!("(and {} (>= {i} {size}))", st.path);
+            self.access_frame(&grows, &r, "", true);
+        }
         let cells = st.cells(&r);
         if let Some(rhs) = value {
             let val = self.expr(st, rhs)?;
@@ -1455,6 +1479,7 @@ impl Builder {
         if ident(p.name())? == "length" {
             let r = self.expr(st, p.expression())?;
             if r.0 == Ty::Array {
+                self.access_frame(st, &r, "", true);
                 let v = self.expr(st, rhs.ok_or("array length is not configurable")?)?;
                 let size = match v.0 {
                     Ty::Count | Ty::Literal => v.1.clone(),
@@ -1480,6 +1505,7 @@ impl Builder {
             return Err("expected plain record write".into());
         }
         let key = field(p.name())?;
+        self.access_frame(st, &receiver, &key, true);
         // Resolve the location before the RHS, but store into the updated heap.
         let (value, result) = if let Some(rhs) = rhs {
             let v = self.effect(st, rhs)?;
@@ -1676,6 +1702,9 @@ impl Builder {
             return Err("callee must use @collections".into());
         }
         let f = node.as_function_declaration();
+        if anns.iter().any(|a| a.kind == AnnotationKind::Schedule) {
+            return Err("scheduled functions require a separate entry proof".into());
+        }
         if is_async_function(node) || f.asterisk_token().is_some() {
             return Err("expected synchronous collection function".into());
         }
@@ -1696,6 +1725,9 @@ impl Builder {
             local.env.insert(id, self.expr(caller, arg)?);
         }
         if let Some(a) = anns.iter().find(|a| a.kind == AnnotationKind::Decreases) {
+            if self.frame.active() {
+                return Err("recursive effect summaries require explicit frame proof".into());
+            }
             if self.file != self.root_file {
                 return Err("cross-module recursive helper requires a local proof".into());
             }
@@ -1710,8 +1742,9 @@ impl Builder {
         external::external_inputs(&mut local, &anns)?;
         let outer = std::mem::replace(&mut self.entry, local.clone());
         let post = std::mem::take(&mut self.post);
+        let outer_frame = std::mem::take(&mut self.frame);
         self.spec = true;
-        for a in anns {
+        for a in &anns {
             match a.kind {
                 AnnotationKind::Requires => {
                     let goal = self.cond(&local, formula(&a.text)?)?;
@@ -1722,6 +1755,12 @@ impl Builder {
                 _ => {}
             }
         }
+        self.configure_frame(
+            &local,
+            f.body().ok_or("callee has no body")?,
+            &anns,
+            Some(&outer_frame),
+        )?;
         self.spec = false;
         let mark = self.errors.len();
         self.calls.push(name);
@@ -1733,6 +1772,7 @@ impl Builder {
         self.calls.pop();
         self.unwind(mark, caller);
         self.entry = outer;
+        self.frame = outer_frame;
         self.post = post;
         self.join(caller, exits)
     }
@@ -1802,6 +1842,9 @@ impl Builder {
         Ok(value)
     }
     fn effect(&mut self, st: &mut State, n: P<Node>) -> Result<Term> {
+        if n.kind() == Kind::AwaitExpression {
+            return self.await_input(st, n);
+        }
         if n.kind() == Kind::CallExpression
             && ident(n.as_call_expression().expression()).as_deref() == Ok("eval")
         {
@@ -1922,6 +1965,12 @@ impl Builder {
             return self.expr(st, n);
         }
         let r = self.receiver(st, p.expression(), &method)?;
+        if matches!(method.as_str(), "set" | "add" | "delete" | "clear" | "push" | "pop") {
+            self.access_frame(st, &r, "", true);
+            if method == "pop" {
+                self.access_frame(st, &r, "", false);
+            }
+        }
         let cells = st.cells(&r);
         let size = st.size(&r);
         let args = c.arguments().nodes();
@@ -2178,11 +2227,40 @@ impl Builder {
         if let Some(frame) = self.exits.last_mut() {
             frame.push((st.clone(), value.clone()));
         }
+        if self.async_root && self.calls.len() == 1 && self.exits.is_empty() {
+            // Returning an object would itself perform another then lookup.
+            self.check(&st, &format!("(not ((_ is obj) {}))", value.js()?));
+        }
+        self.preserve_frame(&st);
+        if self.exits.is_empty() && self.calls.len() == 1 && crate::smt::full_heap() {
+            let id = self.next;
+            for (name, term) in [
+                ("active", &st.path),
+                ("cells", &st.heap),
+                ("size", &st.sizes),
+                ("links", &st.links),
+                ("order", &st.order),
+                ("baseOrder", &st.base_order),
+            ] {
+                crate::smt::watch(&mut self.script, &format!("exit{id}.{name}"), term);
+            }
+        }
         st.env.insert("result".into(), value);
         self.spec = true;
         for i in 0..self.post.len() {
             let goal = self.cond(&st, self.post[i])?;
             self.check(&st, &goal);
+            if self.exits.is_empty()
+                && self.calls.len() == 1
+                && let Ok(v) = st.env["result"].js()
+                && v.len() + goal.len() < 2048
+            {
+                crate::smt::watch(
+                    &mut self.script,
+                    "result",
+                    &format!("(ite (and {} (not {goal})) {v} hole)", st.path),
+                );
+            }
         }
         self.spec = false;
         Ok(())
@@ -2319,11 +2397,14 @@ fn obligations(
     pending: &mut Vec<P<Node>>,
     imports: &Sources,
 ) -> Result<String> {
-    if is_async_function(node) || node.as_function_declaration().asterisk_token().is_some() {
-        return Err("symbolic collections require synchronous functions".into());
+    if node.as_function_declaration().asterisk_token().is_some() {
+        return Err("symbolic collections exclude generators".into());
     }
     let f = node.as_function_declaration();
+    let schedule = schedule::parameter(node, anns)?;
     let mut b = Builder {
+        async_root: is_async_function(node),
+        frame: frame::Frame::default(),
         field_candidates: BTreeMap::new(),
         loaded_candidates: BTreeMap::new(),
         opaque_code: std::collections::BTreeSet::new(),
@@ -2376,9 +2457,15 @@ fn obligations(
         fuel: 20000,
     };
     for &p in f.parameters().ok_or("missing parameters")?.nodes() {
+        if schedule.is_some_and(|q| ident(p.as_parameter_declaration().name()).as_deref() == Ok(q))
+        {
+            continue;
+        }
         b.param(p)?;
     }
     external::external_inputs(&mut b.entry, anns)?;
+    let body = f.body().ok_or("missing collection function body")?;
+    b.watch_inputs(body);
     let mut st = b.entry.clone();
     for a in anns {
         match a.kind {
@@ -2405,6 +2492,13 @@ fn obligations(
             _ => {}
         }
     }
+    if anns.iter().any(|a| a.kind == AnnotationKind::Requires) {
+        let _ = writeln!(b.script, ";@entry {}", st.path);
+    }
+    let framed = b.configure_frame(&st, body, anns, None)?;
+    if framed && b.post.is_empty() {
+        b.post.push(formula("true")?);
+    }
     if b.post.is_empty() {
         return Err("@collections requires an @ensures clause".into());
     }
@@ -2426,7 +2520,9 @@ fn obligations(
             *value = Term(Ty::Binding, id);
         }
     }
-    for exit in b.block(st, f.body().ok_or("expected function body")?)? {
+    let exits =
+        if let Some(queue) = schedule { b.scheduled(st, body, queue)? } else { b.block(st, body)? };
+    for exit in exits {
         b.finish(exit, Term(Ty::Js, "undef".into()))?;
     }
     b.check_signals(0, anns)?;

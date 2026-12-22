@@ -51,6 +51,14 @@ The verifier checks a restricted model of TypeScript. It does not prove the corr
 JavaScript, the compiler or the runtime. See the [proof guide](docs/PROOF.md) for supported constructs,
 trusted assumptions, multi-file projects, certificate replay, caching and runtime checks.
 
+The [effect contracts and diagnostics guide](docs/PROOF.md#effect-contracts-and-proof-diagnostics)
+shows how to check writes through aliases, interpret Z3 counterexamples and try
+checked inference with the [examples](crates/tsrs_proof/tests/fixtures/proof-quality.ts).
+
+[Graph and scheduling examples](crates/tsrs_proof/tests/fixtures/graph-effects.ts) cover
+nested effect contracts and thenable adoption. For [concrete observations](docs/PROOF.md#concrete-graphs-and-schedules),
+run `node --test tools/proof-runtime.test.mjs`.
+
 ## Fast mode
 
 `--fast` enables adaptive checker counts and extra caches. It can change diagnostics and exit status.

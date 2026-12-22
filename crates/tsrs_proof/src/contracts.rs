@@ -17,7 +17,12 @@ use crate::ir::{BoolExpr, CmpOp, Expr, NumExpr, SourceSpan, StringExpr};
 /// The kind of a contract annotation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnnotationKind {
+    Pure,
+    Reads,
+    Modifies,
+    Preserves,
     Collections,
+    Schedule,
     Finite,
     Predicate,
     Ghost,
@@ -112,6 +117,24 @@ pub(crate) fn annotations_for_node(file: P<SourceFile>, node: P<Node>) -> Vec<An
             _ => {}
         }
     }
+    // A boundary invariant is both an entry premise and an exit obligation.
+    // Expand here so callers, summaries and the implementation agree.
+    if node.kind() == Kind::FunctionDeclaration
+        && annotations.iter().any(|a| a.kind == AnnotationKind::Collections)
+    {
+        let exceptional = annotations.iter().any(|a| a.kind == AnnotationKind::Signals);
+        let mut posts = Vec::new();
+        for a in &mut annotations {
+            if a.kind == AnnotationKind::Invariant {
+                a.kind = AnnotationKind::Requires;
+                posts.push(Annotation { kind: AnnotationKind::Ensures, ..a.clone() });
+                if exceptional {
+                    posts.push(Annotation { kind: AnnotationKind::Signals, ..a.clone() });
+                }
+            }
+        }
+        annotations.extend(posts);
+    }
     annotations
 }
 
@@ -191,7 +214,12 @@ fn parse_annotation(rest: &str) -> Option<Annotation> {
     let tag = parts.next().unwrap_or("");
     let text = parts.next().unwrap_or("").trim();
     let kind = match tag {
+        "pure" => AnnotationKind::Pure,
+        "reads" => AnnotationKind::Reads,
+        "modifies" => AnnotationKind::Modifies,
+        "preserves" => AnnotationKind::Preserves,
         "collections" => AnnotationKind::Collections,
+        "schedule" => AnnotationKind::Schedule,
         "finite" => AnnotationKind::Finite,
         "predicate" => AnnotationKind::Predicate,
         "ghost" => AnnotationKind::Ghost,

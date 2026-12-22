@@ -15,7 +15,7 @@ function generate(rng, index) {
     const which = rng.choice(["a", "b", "chosen"]);
     const op = rng.choice(["+", "-", "*"]);
     const head = `export function ${name}(flag: boolean): number`;
-    const mode = index % 5;
+    const mode = index % 7;
     let source;
     if (mode === 0) {
         source = `// @finite
@@ -54,6 +54,34 @@ ${head} {
   if (cell.value != null) alias.value = ${rng.choice(["null", "undefined", String(m)])};
   return cell.value === undefined ? 1 : cell.value === null ? 2 : cell.value;
 }`;
+    } else if (mode === 6) {
+        const [first, second] = rng.shuffle(["resolve", "reject"]);
+        source = `export async function ${name}(flag: boolean): Promise<number> {
+  let trace = flag ? 1 : 0;
+  Promise.resolve({
+    then(resolve: any, reject: any) {
+      trace = trace * 10 + 1;
+      ${first}(0);
+      ${second}(1);
+      throw 2;
+    }
+  } as any).then(() => { trace = trace * 10 + 3; }, () => { trace = trace * 10 + 4; });
+  await 0;
+  trace = trace * 10 + 2;
+  await 0;
+  return trace;
+}`;
+    } else if (mode === 5) {
+        const [first, second, third] = rng.shuffle([1, 2, 3]);
+        source = `export async function ${name}(flag: boolean): Promise<number> {
+  let trace = flag ? 1 : 0;
+  Promise.reject(0).catch(() => { trace = trace * 10 + ${first}; })
+    .then(() => { trace = trace * 10 + ${third}; });
+  Promise.resolve(0).then(() => { trace = trace * 10 + ${second}; });
+  await 0;
+  await 0;
+  return trace;
+}`;
     } else {
         const order = rng.shuffle(["a", "b", "c"]).join(", ");
         source = `export async function ${name}(flag: boolean): Promise<number> {
@@ -72,7 +100,7 @@ interface Cell { value?: number | null }
 
 main(async () => {
     const options = args("Fuzz proof lowering against the host JS engine.", {
-        seed: 20261222, cases: 50, bin: path.join(ROOT, "target/debug/tsrs"),
+        seed: 20261222, cases: 50, mutate: false, bin: path.join(ROOT, "target/debug/tsrs"),
     });
     requireValue(Number.isInteger(options.cases) && options.cases > 0 && options.cases <= 500, "expected 1..500 cases");
     const rng = random(options.seed);
@@ -108,6 +136,25 @@ main(async () => {
                 throw Error(`${p.name}(${flag}), seed ${options.seed}, ${error.message}. See ${dir}`);
             }
         }
+    }
+    if (options.mutate) {
+        // Use a wrong but well-typed return. Check every verdict individually,
+        // so an unrelated syntax error cannot count as a killed mutant.
+        const mutants = probes.map(p => {
+            const wrong = Math.max(...p.expected) + 1;
+            const source = p.annotated.replace(/^(  return )[^\n]+;$/m, (_, prefix) => prefix + wrong + ";");
+            requireValue(source !== p.annotated, "missing mutation site for " + p.name);
+            return source;
+        });
+        const mutantInput = path.join(dir, "mutants.ts");
+        write(mutantInput, declarations + mutants.join("\n"));
+        const verdict = run([options.bin, "--proof", "--proof-mode", "strict", "--proof-json", mutantInput], { check: false });
+        write(path.join(dir, "mutants.json"), verdict.stdout);
+        const results = JSON.parse(verdict.stdout).report.functions;
+        const missed = probes.filter(p => !results.some(f => f.name === p.name && f.status === "Failed" &&
+            f.obligations.some(o => !o.proved && o.name.includes("ensures"))));
+        requireValue(!missed.length, "Mutations without a rejected postcondition: " + missed.map(p => p.name).join(", ") + ". See " + dir);
+        console.log(`Rejected ${probes.length} return mutations.`);
     }
     console.log(`Matched ${2 * probes.length} calls for seed ${options.seed}. Inputs and witnesses in ${dir}`);
 });

@@ -1171,3 +1171,155 @@ fn dynamic_calls_and_cycle_obligations() {
         "cyclic predecessor requires @decreases",
     );
 }
+
+#[test]
+fn proof_quality_frames_and_jobs() {
+    let source = include_str!("../fixtures/proof-quality.ts");
+    let js = tsrs_proof::compiler::emit_js("quality.ts", source).unwrap();
+    run_effects_js(
+        &js,
+        r"
+        const a={value:null,owner:null};
+        a.owner=a;
+        if(store(a,a)!==a || a.value!==a || owner(a)!==a) throw Error('identity');
+        if(await reactions()!==123456 || await propagation()!==12) throw Error('order');
+        if(await lostUpdate()!==1) throw Error('lost update');
+        if(count(7)!==7 || square(-4)!==16) throw Error('number');
+    ",
+    );
+    let jobs = source.split_once("// @ensures result == 123456").unwrap().1;
+    rejected(&format!("// @ensures result == 123546{jobs}"), "ensures");
+    let lost = jobs.rsplit_once("// @ensures result == 1").unwrap().1;
+    rejected(&format!("// @ensures result == 2{lost}"), "ensures");
+    let impossible = "// @requires x > 0 && x < 0\n// @ensures result == 123\nfunction f(x: number):number{return x;}";
+    let report = verify_source("test.ts", impossible, Mode::Strict).unwrap();
+    assert!(report.has_failures());
+    assert!(report.functions[0].warnings.iter().any(|w| w.contains("vacuous")), "{report:?}");
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    let report = verify_source("quality.ts", source, Mode::Strict).unwrap();
+    assert!(!report.has_failures(), "{report:?}");
+    let count = report.functions.iter().find(|f| f.name == "count").unwrap();
+    for clause in ["@invariant", "@decreases", "@ensures"] {
+        assert!(count.warnings.iter().any(|w| w.contains(clause)), "{count:?}");
+    }
+    let frame = source.split("// @nonlinear").next().unwrap();
+    for (from, to) in [
+        ("// @requires a === alias", "// @requires a !== alias"),
+        ("@reads a.value", "@reads a.owner"),
+        ("@modifies a.value", "@modifies a.owner"),
+        ("@preserves a.owner", "@preserves a.value"),
+        ("return a.owner;", "a.owner = a; return a.owner;"),
+        ("@invariant a.owner === a", "@invariant a.value !== a"),
+    ] {
+        rejected(&frame.replace(from, to), "counterexample");
+    }
+    let bad = frame
+        .replace("return a.owner;", "return a.value;")
+        .replace("@reads a.owner", "@reads a.value");
+    rejected(&bad, "a.value = ");
+    rejected(&frame.replace("a === alias", "a !== a"), "vacuous proof");
+    rejected(&format!("// @nonlinear\n{impossible}"), "vacuous proof");
+    rejected(
+        "// @nonlinear\n// @ensures result > 0\nfunction f(x:number):number{return x;}",
+        "x = ",
+    );
+    rejected(
+        &source.split("// @ensures result == 123456").next().unwrap().replace("i + 1", "i - 1"),
+        "counterexample",
+    );
+}
+
+#[test]
+fn graph_effects_inference_and_assimilation() {
+    let source = include_str!("../fixtures/graph-effects.ts");
+    let js = tsrs_proof::compiler::emit_js("graph-effects.ts", source).unwrap();
+    run_effects_js(
+        &js,
+        r"
+        const root = {}, link = {}, map = new Map(), set = new Set(), a = [null];
+        root.next = link;
+        link.next = root;
+        if(nested(root)!==link || link.payload!==link || root.next!==link) throw Error('nested');
+        if(element(a,0)!==a || a[0]!==a || keyed(root, Symbol())!==root) throw Error('slots');
+        if(!collections(map,set,link) || !set.has(link) || map.get(link)!==set) throw Error('collections');
+        if(maximum(-3,4)!==4 || down(3)!==0 || flag(false)) throw Error('inference');
+        if(await assimilate()!==1234 || await rejectedThenable()!==12) throw Error('thenable');
+    ",
+    );
+    let jobs = source
+        .split_once("// @ensures result == 1234")
+        .unwrap()
+        .1
+        .split("// @nonlinear")
+        .next()
+        .unwrap();
+    rejected(&format!("// @ensures result == 1324{jobs}"), "ensures");
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    let report = verify_source("graph-effects.ts", source, Mode::Strict).unwrap();
+    assert!(!report.has_failures(), "{report:?}");
+    assert_eq!(report.functions.len(), 10);
+    for (name, clause) in [
+        ("maximum", "result >= old(a)"),
+        ("maximum", "result >= old(b)"),
+        ("down", "result <= 0"),
+        ("flag", "result == old(a)"),
+    ] {
+        assert!(
+            report
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap()
+                .warnings
+                .iter()
+                .any(|w| w.contains(clause)),
+            "{report:?}"
+        );
+    }
+    let normalized = source.replace("\r\n", "\n");
+    let (nested, rest) = normalized.split_once("// @collections\n// @requires isIndex").unwrap();
+    rejected(
+        &nested.replace("@modifies root.next.payload", "@modifies root.payload"),
+        "counterexample",
+    );
+    let element = rest.split("// @collections").next().unwrap();
+    rejected(
+        &format!(
+            "// @collections\n// @requires isIndex{}",
+            element.replace("@modifies a[i]", "@modifies a[0]")
+        ),
+        "counterexample",
+    );
+    let collections =
+        source.split_once("// @modifies m, s").unwrap().1.split("// @nonlinear").next().unwrap();
+    rejected(&format!("// @collections\n// @modifies m{collections}"), "counterexample");
+    rejected(&format!("// @collections\n// @pure{collections}"), "counterexample");
+    rejected(&format!("// @collections\n// @preserves s{collections}"), "counterexample");
+}
+
+#[test]
+fn scalar_reachability_during_inference() {
+    if std::env::var_os("TSRS_PROOF_Z3").is_none() {
+        return;
+    }
+    let source = r"// @nonlinear
+// @requires a >= 0
+function unreachableBranch(a:number):number{
+    if(a<0){
+        // @assert a > 0
+        return 0;
+    }
+    return a;
+}";
+    let report = verify_source("unreachable.ts", source, Mode::Strict).unwrap();
+    assert!(!report.has_failures(), "{report:?}");
+    assert!(
+        report.functions[0].warnings.iter().any(|w| w.contains("unreachable path")),
+        "{report:?}"
+    );
+    rejected(&source.replace("a >= 0", "a >= 0 && a < 0"), "vacuous inference");
+}

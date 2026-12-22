@@ -24,7 +24,7 @@ from the repository root.
 | Classes and interfaces | Private classes with literal field initializers or an empty constructor with required scalar parameter properties. Local records can use a same-file interface with a matching scalar shape, including explicit scalar type arguments. | No methods, subclassing, getters, merged interface model or polymorphic dispatch. Class instances are flattened in the emitted code. |
 | Types | Scalar-constrained function type parameters, same-kind literal unions including named aliases, and private numeric or string enum types and member reads. | Types are erased to their scalar representation. The proof does not infer a disjunction from union types. No mixed representations or general generic instantiation. |
 | Labels | Loop and switch labels, including jumps across nested `while`, `do` and classic `for` loops. | No labeled blocks or jumps across an intervening `switch`, `for-in` or `for-of` target. |
-| Iteration and promises | Finite generators, local iterator handles, direct async steps, scalar Promise outcomes and selected combinators. See [protocol objects](#local-heap-and-protocol-objects). | Static scheduling covers local FIFO jobs. Use [runtime checks](#runtime-checks-for-native-protocols) for arbitrary native implementations. |
+| Iteration and promises | Finite generators, local iterator handles, direct async steps, scalar Promise outcomes and selected combinators. See [protocol objects](#local-heap-and-protocol-objects). | [Static scheduling](#static-scheduling-and-unknown-thenables) covers local jobs, explicit queues, recurring event invariants and unknown await outcomes. Use [runtime checks](#runtime-checks-for-native-protocols) for arbitrary native implementations. |
 | Exceptions (default) | Numeric `@signals` clauses, exceptional call paths, scalar throws and flat object literal throws with scalar fields. A catch can read a field such as `e.code`. | For object identity, arbitrary thrown values and nested handlers, see [exceptional exits in `@collections`](#recursive-traps-and-exceptional-exits). |
 | Strings | Equality and inequality on variables and unescaped quoted literals, plus UTF-16 `.length` in contracts. | Unknown string equalities become propositional atoms. No general string solver or automatic inference of length from equality. |
 | Products (kernel) | Checked polynomial expansion cancels matching terms and proves nonnegativity of sums of even monomials. | Degree at most 16, at most 256 terms, and a 4096-step expansion budget. Remaining nonlinear comparisons fail verification. |
@@ -645,13 +645,224 @@ bound is exclusive and the range has at most 256 elements. Empty ranges
 give true for forall and false for exists. Expansion has a nesting limit
 of 16 and a token budget of 8192. Normal solver and certificate limits apply.
 
+### Effect contracts and proof diagnostics
+
+The [proof quality examples](../crates/tsrs_proof/tests/fixtures/proof-quality.ts)
+combine record permissions, counter inference and scheduled reactions. Set
+`TSRS_PROOF_Z3` as described under [optional Z3 arithmetic](#optional-z3-arithmetic).
+
+```ts
+interface Cell { value: unknown; owner: unknown }
+
+// @collections
+// @requires a === alias
+// @invariant a.owner === a
+// @reads a.value
+// @modifies a.value
+// @preserves a.owner
+// @ensures result === a && a.value === a
+export function store(a: Cell, alias: Cell): unknown {
+  alias.value = a;
+  return alias.value;
+}
+```
+
+| Annotation on a top-level `@collections` function | Checked property |
+| --- | --- |
+| `@pure` | No modeled writes to record or collection storage, even if a later write restores the value. Incompatible with `@modifies`. |
+| `@reads a.x, b.y` | Executable reads must be within these locations. Specification reads are exempt. |
+| `@modifies a.x, b.y` | Every write or deletion must target an allowed location. |
+| `@preserves a.x` | The entry cell must match the final cell, including presence, reference identity, NaN and signed zero. This permits temporary changes. |
+| `@invariant a.owner === a` | Require the condition at entry and prove it on normal and declared exceptional exits. Loop invariants retain their existing meaning. |
+
+Locations use the entry object's identity. In the
+[graph examples](../crates/tsrs_proof/tests/fixtures/graph-effects.ts),
+`@modifies root.next.payload` follows a proved record link at entry.
+An indexed location such as `a[i]` or `r[k]` freezes the index or property
+key, including a symbol. An alias must be proved equal on the current path.
+Grant the whole object to allow all its own locations, for example
+`@reads m, s` and `@modifies m, s` for a Map and a Set. This permission
+does not extend transitively to objects stored inside. Array growth, length
+changes, push/pop and collection method mutations need whole-object write
+permission. A pop also reads its element. Read lists constrain explicit
+reads, not the implementation's internal bookkeeping.
+
+Inline same-file helpers must meet the caller's permissions as well as
+their own. Omitting a list leaves that direction unrestricted. The frame
+subset rejects recursive summaries, constructors, callbacks, loops, explicit
+throws, Proxy traps and unrecognized indirect effects. Whole-collection
+preservation compares modeled stores, sizes and insertion stamps. This
+conservative check can reject a sequence that restores observable contents
+but changes internal order metadata. A function boundary invariant alone
+does not impose frame restrictions.
+
+A failed SMT obligation can include a **partial model**. Repeated
+`object#3` labels identify the same object within that model. The projection
+includes parameters, up to 16 directly named fields per input record, sizes
+and the first four array slots, with at most 64 values overall. Missing cells
+are distinct from `undefined`. A model can describe an abstract loop head or
+an unconstrained effect. It need not be a reproducible TypeScript input.
+Model retrieval is best effort and cannot turn a failed proof into a success.
+
+For a failing collection proof, set `$env:TSRS_PROOF_HEAP = "full"`
+in PowerShell to request the underlying SMT model, including input cells,
+sizes, prototype links, insertion order, auxiliary interpretations and
+normal exit stores with path guards. The output retains array default
+values and store expressions, even for cells outside the small projection.
+Remove the environment variable to return to the compact report. The Z3
+timeout and output budget still apply. Model identities are local to a
+single counterexample. An open symbolic heap can have infinitely many
+entries and need not correspond to a concrete JS program state.
+
+In strict mode inconsistent entry premises detected by the kernel or Z3
+fail verification. The kernel also warns on an assertion path it can prove
+unreachable. The solver checks entry feasibility separately from the body
+when there are preconditions. An unknown feasibility result produces a
+warning. An unknown result for a proof obligation never counts as a proof.
+
+### Checked inference
+
+In `@nonlinear` and `@ieee754` functions without an explicit postcondition,
+the checker can [derive a relation](../crates/tsrs_proof/tests/fixtures/inference-relations.ts)
+directly from the scalar body. It substitutes local bindings and assignments,
+accumulates branch guards, and combines returning paths in terms of `old(...)`
+and `result`. For example, the real model can recover
+`result == ((old(x) + ((old(y) * 3) - 7)) * 2)` after a local computation
+and a reassignment of `x`. No predefined comparison is needed. The binary64
+relation accounts for NaN and distinguishes signed zeros using reciprocals.
+The checker reparses the suggested formula as a contract and asks Z3 for a
+violating return before reporting it.
+
+This projection covers straight-line and branching scalar expressions.
+Loops, heap mutation and recursion need separate reasoning. Projection
+stops at 64 paths, 8192 bytes of formula text or 32 levels of parentheses.
+The checker also tries weaker comparisons with zero, Boolean constants
+and same-typed entry parameters, such as `result >= old(a)` for a maximum.
+Each suggestion requires a reachable return and a successful validity check.
+Unreachable scalar assertions produce a warning. Supply `@ensures` when no
+candidate succeeds.
+
+For ordered scalar loop guards the checker freezes modified endpoints
+at loop entry. It tries a nondecreasing lower endpoint or nonincreasing
+upper endpoint, and the difference between the upper and lower endpoints
+as an integer-step or binary64 rank for `@total`. Initiation, preservation
+and progress are all obligations. An unsuccessful heuristic may need a
+different explicit annotation. Successful inferences appear in the report's
+warnings. They never modify source or become trusted premises.
+The real polynomial model still excludes binary64 rounding and overflow.
+Scalar IEEE-754 and symbolic collection arithmetic share binary64 operators.
+They preserve the distinction between JS equality and SameValue.
+
+### Concrete graphs and schedules
+
+[Node observation helpers](../tools/proof-runtime.mjs) work on original
+references. Both the [heap API](../tools/proof-runtime.d.mts) and the
+[queue API](../tools/proof-queue.d.mts) include TypeScript declarations.
+Run `node --test tools/proof-runtime.test.mjs` to exercise the heap helpers.
+
+```js
+import { heapSession, schedules } from "./tools/proof-runtime.mjs";
+
+const session = heapSession();
+const a = { count: 0 };
+a.self = a;
+const graph = session.snapshot([a, a]);
+const [copy, alias] = session.restore(graph);
+console.assert(copy === alias && copy.self === copy && copy !== a);
+
+const observed = await session.observe([a], () => ({
+    then(done) { a.count++; done(a); }
+}), { modifies: [[a, "count"]], preserves: [[a, "self"]] });
+console.assert(observed.result === a && observed.violations.length === 0);
+
+for await (const run of schedules(post => {
+    let count = 0;
+    post("first", () => { count++; });
+    post("second", () => { count *= 2; });
+    return { finish: () => count };
+})) console.log(run.order, run.result);
+```
+
+Snapshots use an iterative walk of own descriptors and prototypes.
+They preserve aliasing, cycles, symbol keys, sparse arrays, Map and Set
+order, and shared backing buffers of ordinary fixed-size typed views.
+Restore uses the original session's in-memory snapshot. It allocates
+fresh data objects and shares symbols, intrinsic prototypes, registered
+class prototypes and ordinary untracked functions. IDs retain references,
+so keep sessions short-lived. Use the same session for construction,
+snapshot and restore.
+
+```js
+class Cell {
+    #next;
+    static {
+        session.registerPrivate(Cell, {
+            allocate: () => new Cell(),
+            has: x => #next in x,
+            read: x => [x.#next],
+            write: (x, [value]) => { x.#next = value; }
+        });
+    }
+    link(x) { this.#next = x; }
+    next() { return this.#next; }
+}
+const cell = new Cell();
+const pair = session.revocable(cell, {});
+cell.link(pair.proxy);
+const frame = { count: 0 };
+const inc = session.closure(frame, f => () => ++f.count);
+const get = session.closure(frame, f => () => f.count);
+const [c, p, i, g] = session.restore(session.snapshot([cell, pair, inc, get]));
+console.assert(c !== cell && c.next() === p.proxy && p.proxy !== pair.proxy);
+i();
+console.assert(g() === 1 && get() === 0);
+p.revoke(); // the original pair remains live
+```
+
+* Construct proxies through `session.proxy(target, handler)` or
+  `session.revocable(target, handler)`. The session reconstructs the target,
+  handler, callable shape, revocation state and matching revoker without
+  invoking traps. Untracked proxies are opaque.
+* Register each private instance brand from its class scope. Supply a
+  side-effect-free allocator for a fresh branded instance, a dense array
+  of slot values and a writer that assigns those slots after relinking.
+  Use the optional `has` test when prototypes can change. Otherwise the
+  session relies on the prototype chain. Static private state is shared.
+* Use one explicit environment per activation. The factory must return a
+  fresh function of the same callable and constructor shape and defer
+  reading the environment until invocation. `trackClosure(fn, frame, factory)`
+  also registers an existing function that already uses this frame.
+
+Adapters are trusted code. JS reflection cannot discover arbitrary private
+slots or lexical environments. Unregistered state can stay shared or be
+lost on restore. Restoration rejects known opaque objects and unsupported
+internal slots. Use ordinary data graphs with standard builtins.
+
+`observe` awaits the returned value using native thenable assimilation.
+It records the actual fulfillment or rejection, including changes to
+detached input nodes. A rule `[object]` covers all own changes and
+`[object, key]` covers a field. Inspect `violations` and `opaque` separately.
+Private slot changes and revocation require whole-object permissions.
+The observation compares boundary states only. It cannot detect reads,
+temporary writes or work that occurs after settlement. A pending promise
+can keep it waiting indefinitely.
+
+`schedules` replays fresh deterministic finite scenarios and enumerates
+interleavings preserving FIFO within each named source. Jobs can enqueue
+more work. They are called synchronously and return values are ignored.
+Supply an async `checkpoint` alongside `finish` to drain host work between
+jobs. The helper does not control timers, I/O or the native event loop.
+Neither helper issues a static proof verdict.
+
 ### Checking semantics and changes in trust
 
 Build the CLI first. With Node supporting stripTypeScriptTypes, run
 `node tools/fuzz/proof.mjs --seed 41 --cases 100`. The generator executes
 closed TypeScript examples in Node, uses the observed results as strict
 postconditions and compares instrumented JS with Object.is. Inputs and
-witnesses are saved under `target/proof-fuzz`.
+witnesses are saved under `target/proof-fuzz`. Add `--mutate` to replace each
+generated return with a deliberately wrong constant and require a failed
+postcondition for every mutant. A compilation failure does not count.
 
 Save unfiltered `--proof-json` output before and after a change as UTF-8.
 Run `node tools/proof-trust.mjs before.json after.json`. The diff includes
@@ -719,15 +930,86 @@ and rejected `all` inputs.
 
 [Explicit microtasks](../crates/tsrs_proof/tests/fixtures/microtasks.ts) support
 `queueMicrotask` and standalone `Promise.resolve(literal).then` with parameterless
-block callbacks. Use numeric assignments and nested scheduling, followed by standalone
-`await 0` or `await Promise.resolve(literal)` checkpoints. A nested job runs after
-the continuation already in the queue. The block must drain its pending jobs.
-The static model checks local outcomes. It does not preserve externally observable
-timing, model arbitrary thenables, or predict host event delivery.
+block callbacks. Chains can use `then`, two-handler `then` and `catch` on
+immediately fulfilled or rejected scalar promises. The
+[thenable examples](../crates/tsrs_proof/tests/fixtures/thenables.ts) use local
+single-member objects and aliases. The model reads `then` synchronously,
+including a getter that returns a supported callable or a scalar, or throws.
+Callable methods, function properties and arrows run in an adoption job.
+The first resolve or reject call locks settlement even while a nested
+thenable is pending. Deferred settlers can use `queueMicrotask` or a
+reaction to an immediately fulfilled scalar promise. Async methods can
+suspend on immediate values. A standalone `await` can discard the adopted
+result. A missing reaction handler still costs a job. Passing an object
+through `catch` on a fulfilled chain reads its `then` getter again. Terminal async
+callbacks can suspend on immediate values.
+
+The exact local model rejects unfinished queues, cyclic adoption and
+unsupported bodies, including an escaping throw from an async method.
+The [lost update example](../crates/tsrs_proof/tests/fixtures/proof-quality.ts)
+checks two continuations writing a shared counter. A nested job runs after
+a continuation already in the queue. Use standalone `await 0` or
+`await Promise.resolve(literal)` checkpoints to drain pending jobs.
 
 ```powershell
 target/debug/tsrs --proof --proof-mode strict --proof-lib esnext,dom crates/tsrs_proof/tests/fixtures/microtasks.ts
 ```
+
+### Static scheduling and unknown thenables
+
+[Schedule examples](../crates/tsrs_proof/tests/fixtures/schedules.ts) use
+`@collections` with Z3. In an async entry, `await input` on a parameter
+can represent an unknown thenable. At each suspension the checker allows
+both an arbitrary fulfillment and an arbitrary rejection. It forgets
+shared heap contents, links, collection sizes and captured mutable cells.
+A saved local reference keeps its identity. This covers a throwing getter,
+reentrant writes and any number of intervening jobs within the modeled
+heap. The proof concerns the state at completion of the function body.
+It assumes unchanged object kinds and standard builtins. It cannot prove
+eventual settlement or constrain later host effects. Return a primitive
+to avoid another implicit thenable lookup. Active effect frames, nested
+calls, iteration and dynamic handlers across suspension are unsupported.
+For example, the `normalize` fixture catches any rejection and throws a
+known marker. The checker proves `@signals exception === marker` and
+rejects a version that rethrows the unknown rejection reason.
+
+For explicit scheduling, pass a fresh, isolated
+[`taskQueue()`](../tools/proof-queue.mjs) as the named parameter of a
+synchronous entry. Its implementation and valid choices of ready sources
+are assumptions of the proof. The following example uses the
+`Tasks` and `Cell` interfaces from the schedule fixture.
+
+```ts
+// @collections
+// @schedule tasks
+// @ensures result === first || result === second
+function race(tasks: Tasks, cell: Cell, first: object, second: object): unknown {
+    tasks.post("left", () => { cell.current = first; });
+    tasks.post("right", () => { cell.current = second; });
+    tasks.drain();
+    return cell.current;
+}
+```
+
+* `post(source, callback)` and `microtask(callback)` followed by `drain()`
+  give each job a distinct symbolic turn. The solver checks every order
+  respecting creation, FIFO within a source and microtask priority.
+  Nested posts enter a source in the order their parents execute.
+  Jobs share one heap and captured cells. A counterexample can include
+  zero-based `job[i].turn` positions in registration tree order. Use
+  `taskQueue({ order: ["right", "left"] })` to replay ordinary task choices.
+* `on(source, callback)` followed by an `@invariant` immediately before
+  `run()` checks arbitrary finite streams, including zero events. The
+  invariant must hold initially and after any single registered handler
+  from any state satisfying it. Use `taskQueue({ events: ["a", "b", "a"] })`
+  for a concrete stream of registered sources.
+
+Use one phase per function, literal source names and synchronous,
+parameterless block arrows over entry bindings. Only posted jobs may
+register further jobs unconditionally. Local declarations inside callbacks,
+direct eval, dynamic registration and mixing the two modes are unsupported. A throw
+aborts dispatch. These rules describe this explicit queue. Native timers,
+I/O fairness and arbitrary host schedulers are outside the model.
 
 ### Runtime checks for native protocols
 
@@ -751,7 +1033,8 @@ There is no static proof, certificate or check of internal assertions in this mo
 
 ### Optional Z3 arithmetic
 
-Select one arithmetic mode per synchronous function with an `@ensures` contract.
+Select one arithmetic mode per synchronous function. Supply `@ensures` unless
+[checked inference](#checked-inference) can propose a postcondition.
 The [solver examples](../crates/tsrs_proof/tests/fixtures/solver.ts) show both modes.
 
 - `@ieee754` uses binary64 arguments and round-to-nearest, ties-to-even for addition,
@@ -766,7 +1049,7 @@ Both modes support numeric and boolean bindings, assignments, branches, assertio
 and scalar returns on every path. Use `@invariant` on `while`, `do` and classic `for` loops. The solver checks
 initialization, preservation on normal and continue paths, and the invariant on break.
 It checks postconditions on returns inside loops and on the symbolic exit state.
-Each loop in an `@total` function needs `@decreases`. The rank must be nonnegative
+Each loop in an `@total` function needs an explicit or inferred `@decreases`. The rank must be nonnegative
 when entering the body and decrease by at least one over reals or strictly over finite
 binary64 values. Without a termination obligation the result is partial correctness.
 General calls and exception contracts are unsupported. Queries are bounded by 8192 symbols and 256 live paths. Only an

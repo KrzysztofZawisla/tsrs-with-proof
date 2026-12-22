@@ -1,7 +1,10 @@
 mod compiler;
 mod core;
 mod extended;
+mod inference_relations;
 mod js;
 mod kernel;
 mod robustness;
+mod schedules;
+mod thenables;
 mod verify;

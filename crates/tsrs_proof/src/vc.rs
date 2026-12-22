@@ -845,6 +845,14 @@ fn verify_function_inner(
             }
         }
     }
+    if !function.requires.is_empty() && crate::kernel::prove_checked(&cond, &Formula::False).is_ok()
+    {
+        let msg = "vacuous proof: inconsistent entry assumptions".to_owned();
+        if mode == Mode::Strict {
+            ctx.errors.push(msg.clone());
+        }
+        ctx.add_warning(msg);
+    }
     if let Some(decreases) = function.decreases.clone() {
         match eval_num(&decreases, &state, &mut cond, &mut ctx) {
             Ok(entry) => match entry.to_lin() {
@@ -3341,6 +3349,12 @@ fn process_stmt(
         Stmt::Assert(formula, span) => {
             let state = path.state.clone();
             let formula = eval_bool(formula, &state, &mut path.cond, ctx)?.to_formula()?;
+            if crate::kernel::prove_checked(&path.cond, &Formula::False).is_ok() {
+                ctx.add_warning(format!(
+                    "vacuous assertion on an unreachable path at line {}",
+                    span.line
+                ));
+            }
             ctx.add_obligation("assert", &path.cond, formula.clone(), *span);
             path.cond.push(formula);
             out.push(path);
