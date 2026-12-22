@@ -1,0 +1,4 @@
+interface:
+  display_name: "tsrs • TypeScript compiler"
+  short_description: "Build projects, diagnose errors and use LSP or Node.js"
+  default_prompt: "Use $tsrs-compiler to type-check this project without emitting files and explain the diagnostics."

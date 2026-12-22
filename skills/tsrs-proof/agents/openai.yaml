@@ -1,0 +1,4 @@
+interface:
+  display_name: "tsrs • Proofs"
+  short_description: "Check contracts, proof quality and refactors"
+  default_prompt: "Use $tsrs-proof to verify this project’s contracts and identify the assumptions behind each proof."
