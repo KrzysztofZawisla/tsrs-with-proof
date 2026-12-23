@@ -262,6 +262,15 @@ jobs:
       - name: Build tsrs API server
         run: cargo build --profile dev --locked -p tsrs_cli
 
+      - name: Verify the proof workspace library
+        env:
+          TSRS_BINARY: ${{ github.workspace }}/target/debug/tsrs
+        run: |
+          pnpm --filter tsrs-tooling --filter tsrs-proof-workspace-build install --frozen-lockfile --ignore-scripts
+          pnpm --filter tsrs-proof-workspace-build run build
+          pnpm --filter tsrs-proof-workspace-build run test
+          pnpm --filter tsrs-proof-workspace-build run verify
+
       - name: tsrs client and parity suites
         run: node tools/node-api/run-upstream.mjs --binary target/debug/tsrs --label tsrs --suite all --no-trace
 

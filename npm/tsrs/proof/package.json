@@ -1,0 +1,14 @@
+{
+    "name": "tsrs-proof-workspace-build",
+    "private": true,
+    "type": "commonjs",
+    "scripts": {
+        "build": "tsc -p tsconfig.json",
+        "test": "vp test run --maxWorkers=1",
+        "verify": "node verify.mjs"
+    },
+    "devDependencies": {
+        "@types/node": "24.19.2",
+        "typescript": "6.0.3"
+    }
+}

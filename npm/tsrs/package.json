@@ -26,6 +26,8 @@
         "lib",
         "schemas",
         "dist",
+        "proof/dist",
+        "proof/LICENSE",
         "enums",
         "vendor",
         "UPSTREAM.json",
@@ -35,6 +37,12 @@
         "tsrs": "./bin/tsrs",
         "tsrs-lint": "./bin/tsrs-lint"
     },
+    "peerDependencies": {
+        "typescript": ">=6.0.3 <7"
+    },
+    "peerDependenciesMeta": {
+        "typescript": { "optional": true }
+    },
     "exports": {
         "./package.json": "./package.json",
         "./schemas/tsconfig.schema.json": "./schemas/tsconfig.schema.json",
@@ -43,6 +51,10 @@
         ".": {
             "types": "./lib/version.d.cts",
             "default": "./lib/version.cjs"
+        },
+        "./proof": {
+            "types": "./proof/dist/index.d.ts",
+            "default": "./proof/dist/index.js"
         },
         "./vscode": {
             "@typescript/source": "./src/vscode/extensionApi.ts",

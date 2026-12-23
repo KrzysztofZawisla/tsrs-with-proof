@@ -41,6 +41,12 @@ The gradual run accepts the fixture with one verified and one unverified functio
 - For external code, document the boundary, assumed guarantee, consumer, justification and removal condition. Use an explicit trusted contract only when the project authorizes that dependency. Track inherited trust in callers. Keep unsupported framework glue covered by its existing tests.
 - Run the pilot again after each step. Check that callers can establish preconditions and that the same negative example still fails for the intended reason. Run the consumer's ordinary tests and build. Inspect declarations or published artifacts if comments or compiler settings affect them.
 
+## Verify selected properties in a mixed workspace
+
+For projects using a local package with `tsrs/proof`, read [the workspace guide](../../docs/proof/workspace.md). The optional TypeScript 6 peer resolves symbols in the selected file set. Keep globs, classification, sample boundaries and reviewed rules in the consumer. Reuse the published library for projection, proof checking and reporting. Treat `analyzeProofWorkspace` and `proposeProofContracts` as discovery only.
+
+Use `checkProofs` in verification mode for CI. Keep initialization and candidate output separate from accepted baselines. Compare exact policy signatures, caller fingerprints and lexical function identities when migrating older runners. Report scalar body proofs, local transfers and sampled runtime comparisons separately. Only enable replay on trusted code.
+
 ## Raise enforcement in stages
 
 Use the same project arguments at each step. Select enforcement according to the agreed policy and measured baseline.

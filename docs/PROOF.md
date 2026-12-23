@@ -19,6 +19,7 @@ tool.
   [finite and recurring Promise schedules](proof/quality.md#promise-interleavings) and automation. See the [report reference](proof/quality.md#report-reference).
 - [Git refactor checks](proof/quality.md#checking-refactors-against-git) compare changed standalone TypeScript functions against a revision.
 - [Project verification](#project-verification-and-proof-coverage) covers linking, incremental checks and budgets.
+- [Workspace proofs in Node](proof/workspace.md) explains the `tsrs/proof` API, reviewed local rules, integration checks and runtime comparisons.
 - [Executable counterexamples](#executable-counterexamples) and [independent checks](#independent-checks-and-mutation-campaigns)
   cover reproduction, certificates and differential testing.
 - Run `tsrs --proof --proof-help` to see the flags supported by your build.
