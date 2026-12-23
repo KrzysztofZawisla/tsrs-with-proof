@@ -62,6 +62,7 @@ mod parse_command_line_file_names_not_rooted;
 mod peer_dependencies_node_modules_prefix;
 mod process_ending_index_directory;
 mod program_path_case_sensitivity;
+mod proof;
 mod recycle_checkers;
 mod reference_path_resolve_file;
 mod rewrite_import_cross_drive_reference;

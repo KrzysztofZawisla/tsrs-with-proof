@@ -1,5 +1,6 @@
 packages:
   - npm
+  - npm/tsrs/proof
   - playground
 # Keep plugins and tests on the Vite+ toolchain's bundled versions.
 overrides:

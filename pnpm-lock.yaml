@@ -198,6 +198,15 @@ importers:
         specifier: 7.1.2
         version: 7.1.2
 
+  npm/tsrs/proof:
+    devDependencies:
+      '@types/node':
+        specifier: 24.19.2
+        version: 24.19.2
+      typescript:
+        specifier: 6.0.3
+        version: 6.0.3
+
   playground:
     dependencies:
       '@tsrs/wasm':

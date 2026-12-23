@@ -6,6 +6,7 @@
 //   cargo build --release -p tsrs_cli --features noembed  # npm binary; standalone builds omit the feature
 //   node npm/build.mjs --binary aarch64-apple-darwin=target/release/tsrs --pack
 //   node npm/build.mjs --artifacts dir/ --pack      # dir/<target triple>/tsrs[.exe], as the release workflow lays out
+//   node npm/build.mjs --artifacts dir/ --proof-version a8af017e.2 --pack  # local Verdaccio build
 //   node npm/build.mjs --wasm npm/tsrs-wasm/tsrs.wasm --pack   # the WebAssembly package (tools/wasm/build.sh)
 //   node npm/build.mjs --print-version          # also --print-crate-version, --print-typescript-commit, --print-typescript-nightly, --check-tag <tag>
 //   node npm/build.mjs --sdk-only               # just compile the JS API (npm/tsrs/src -> npm/tsrs/dist)
@@ -45,7 +46,7 @@ function usage(message) {
     if (message) console.error(`error: ${message}\n`);
     console.error(
         "usage: node npm/build.mjs [--binary <triple>=<path>]... [--artifacts <dir>] [--out <dir>] [--pack] [--tsc <path>]\n" +
-            "                          [--wasm <tsrs.wasm>] [--sdk-only]\n" +
+            "                          [--wasm <tsrs.wasm>] [--sdk-only] [--proof-version <revision>.<build>]\n" +
             "                          [--check-tag <git tag>] [--print-version | --print-crate-version | --print-typescript-commit | --print-typescript-nightly]\n" +
             `triples: ${Object.keys(TARGETS).join(", ")}`,
     );
@@ -86,6 +87,12 @@ function parseArgs(argv) {
                 break;
             case "--sdk-only":
                 opts.sdkOnly = true;
+                break;
+            case "--proof-version":
+                opts.proofVersion = value();
+                if (!/^[0-9a-f]{8,40}\.[1-9][0-9]*$/.test(opts.proofVersion)) {
+                    usage("--proof-version needs a hexadecimal revision and a positive build number, e.g. a8af017e.2");
+                }
                 break;
             case "--tsc":
                 opts.tsc = path.resolve(value());
@@ -168,6 +175,14 @@ function buildSdk(tscPath) {
     };
     walk(path.join(pkgDir, "dist"));
     if (errors.length) throw new Error(`external imports in the JS API declarations:\n  ${errors.join("\n  ")}`);
+
+    // The workspace verifier uses the optional TypeScript 6 compiler API.
+    // Keep it separate from upstream's synchronized TS7 SDK and its declarations.
+    const proof = path.join(pkgDir, "proof");
+    const compiler = path.join(proof, "node_modules", "typescript", "bin", "tsc");
+    fs.rmSync(path.join(proof, "dist"), { recursive: true, force: true });
+    execFileSync(process.execPath, [compiler, "-p", path.join(proof, "tsconfig.json")], { stdio: "inherit" });
+    writeJson(path.join(proof, "dist", "package.json"), { type: "commonjs" });
 }
 
 // The `@typescript/source` export/import conditions point at .ts sources, which are not published.
@@ -227,6 +242,10 @@ function pnpmPack(dir, out) {
 function main() {
     const opts = parseArgs(process.argv.slice(2));
     const versions = readVersions(repoRoot);
+    if (opts.proofVersion) {
+        if (opts.checkTag || opts.wasm) usage("--proof-version applies only to local native packages");
+        versions.version += `-proof.${opts.proofVersion}`;
+    }
     const { version } = versions;
 
     if (opts.checkTag !== undefined) {
@@ -261,7 +280,7 @@ function main() {
         license: template.license,
         repository: template.repository,
         engines: template.engines,
-        publishConfig: { ...template.publishConfig, tag: distTag(version) },
+        publishConfig: { ...template.publishConfig, tag: opts.proofVersion ? "proof" : distTag(version) },
         tsrs: { typescriptVersion: versions.typescriptVersion, typescriptCommit: versions.typescriptCommit },
     };
 

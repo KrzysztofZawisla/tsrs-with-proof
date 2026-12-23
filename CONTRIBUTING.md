@@ -1,15 +1,18 @@
-# Contributing to tsrs
+# Contributing to tsrs-with-proof
 
-tsrs is a Rust port of the TypeScript 7 type checker (the Go code in microsoft/TypeScript, `tsc/internal`).
+This independent fork adds experimental [contract verification](docs/PROOF.md) to tsrs, a Rust port of
+the TypeScript 7 type checker (the Go code in microsoft/TypeScript, `tsc/internal`).
 
-Bug reports are welcome in the [issue tracker](https://github.com/oxc-project/tsrs/issues). Include a minimal
+Bug reports are welcome in the [issue tracker](https://github.com/KrzysztofZawisla/tsrs-with-proof/issues). Include a minimal
 reproduction, the tsrs and reference compiler versions, the command you ran, and the expected and actual output.
 
-Pull requests remain closed because we don't have the bandwidth to review them. This guide covers building from
-source, reproducing bugs and the checks required for changes.
+This guide covers building from source, reproducing bugs and the checks required for changes.
 
-The port was written largely by AI coding agents, directed and reviewed by Max Schwenk. Its correctness rests on
+The upstream port was written largely by AI coding agents, directed and reviewed by Max Schwenk. Its correctness rests on
 the [conformance results](docs/COMPATIBILITY.md#conformance) rather than on review alone.
+
+The fidelity rule below applies to TypeScript compatibility. For fork-specific proof behavior,
+see the [proof guide](docs/PROOF.md) and [fixtures](crates/tsrs_proof/tests/fixtures).
 
 ## The fidelity rule: Go is the spec
 
@@ -31,7 +34,7 @@ configurations alone do not establish varying diagnostics on repeated identical 
 ## Build
 
 Requirements: rustup (it installs the Rust version `rust-toolchain.toml` pins), [Vite+](https://viteplus.dev/guide/global-cli)
-(it manages Node.js 24 from `.node-version` and pnpm 12.15.0 from `package.json`) and git.
+(it manages the Node.js version from `.node-version` and pnpm 12.15.0 from `package.json`) and git.
 The Fourslash suite also needs Node.js 24+ and Go with `GOTOOLCHAIN=auto` to select the pinned reference's version.
 Run `vp install --frozen-lockfile` from the repository root to install the npm workspace tooling.
 

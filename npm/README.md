@@ -1,16 +1,74 @@
-# npm packaging
+# Local npm packages for tsrs-with-proof
 
-Install tsrs and enable its opt-in fast preset:
+This fork is distributed as source. Use the [standalone build](../README.md#build-and-run) for the CLI
+or package your own build for a private registry. The package names match upstream.
 
-```sh
-pnpm add -D tsrs
-pnpm exec tsrs --noEmit --fast
+## Local registry with Verdaccio
+
+Use a fresh, dedicated [Verdaccio](https://www.verdaccio.org/) instance. In its existing
+[`packages` section](https://www.verdaccio.org/docs/packages/), put these rules **before** the wildcard
+rules. Leave out `proxy` for both names so a missing build cannot fall back to public npm.
+Keep the other rules for unrelated dependencies.
+
+```yaml
+packages:
+  'tsrs':
+    access: $authenticated
+    publish: $authenticated
+  '@tsrs/*':
+    access: $authenticated
+    publish: $authenticated
 ```
 
-`--fast` enables adaptive checker counts, lazy members and additional caches. It can change diagnostics and
-exit status in known cases; see [fast mode](#compiler-defaults-and-fast-mode) for details.
+Start or restart Verdaccio. The examples assume a local server at `http://localhost:4873` and an
+existing account with publish access. [Sign in](https://www.verdaccio.org/docs/setup-npm/) with
+`npm login --auth-type=legacy --registry=http://localhost:4873`. Use `npm adduser` with the same flags
+to create an account if registration is enabled. Keep credentials out of the repository.
 
-tsrs ships on npm the way TypeScript 7 ships its native compiler (`typescript@7` / `@typescript/typescript-<os>-<arch>`):
+## Building packages locally
+
+From the repository root, use rustup and [Vite+](https://viteplus.dev/guide/global-cli) for the
+toolchain versions pinned in `rust-toolchain.toml`, `.node-version` and `package.json`.
+This example builds for **Windows x64**.
+
+```sh
+vp install --frozen-lockfile
+cargo build --profile dev -p tsrs_cli --features noembed
+node npm/build.mjs --binary x86_64-pc-windows-msvc=target/debug/tsrs.exe --pack
+node npm/build.mjs --print-version
+```
+
+The `noembed` binary needs the libraries staged alongside it. The packager rebuilds `npm/dist` and
+writes tarball names to `npm/dist/packages.json`. On other hosts use the matching target from
+[`TARGETS`](build.mjs), for example `x86_64-unknown-linux-gnu=target/debug/tsrs` on Linux x64
+with glibc or `aarch64-apple-darwin=target/debug/tsrs` on Apple Silicon. Repeat `--binary` with
+each prebuilt target in one run to support multiple platforms.
+
+## Releasing
+
+Publish only to your own registry. Publish each native package before the launcher, which lists
+the supplied platforms as exact optional dependencies. Replace `7.1.0` with the printed version
+and use the actual filenames from the build. Always specify the registry explicitly.
+
+```sh
+npm publish ./npm/dist/tsrs-win32-x64-7.1.0.tgz --registry=http://localhost:4873
+npm publish ./npm/dist/tsrs-7.1.0.tgz --registry=http://localhost:4873
+```
+
+In the consuming project, use the same registry and keep optional dependencies enabled.
+
+```sh
+npm install --save-dev --save-exact tsrs@7.1.0 --registry=http://localhost:4873
+npm exec --offline -- tsrs --version
+npm exec --offline -- tsrs --proof increment.ts
+```
+
+Use the [sample contract](../README.md#try-a-contract) for `increment.ts`. If the project previously used
+upstream, check the lockfile for public tarball URLs and ensure `TSRS_BINARY` is unset.
+The version alone does not distinguish the fork. Use a fresh registry or a new coordinated version
+for a different build of the same packages. Record the Git commit alongside each build.
+
+## Package layout
 
 | package | contents |
 | --- | --- |
@@ -62,58 +120,6 @@ clients load Node's modules through `process.getBuiltinModule`, so starting or c
 
 `require("tsrs")` returns `{ version, typescriptVersion, typescriptCommit }` (TypeScript's
 `lib/version.cjs` pattern).
-
-## Versions
-
-Cargo and all ten npm packages share one version. tsrs takes its major and minor from the pinned TypeScript release
-and keeps the patch number for itself: `7.1.0-rc.1` on TypeScript's RC `7.1.1-rc`, `7.1.0` on its first stable
-`7.1.2`, then `7.1.1` for the next tsrs fix or TypeScript patch. Releases publish under npm's `latest` tag.
-
-`cargo-release-oxc` manages the explicit published crate versions and their workspace dependency versions in
-`Cargo.toml`, along with the private root `package.json`. `npm/build.mjs` copies the same version into the main,
-native platform and WebAssembly package manifests; their checked-in npm manifests hold placeholders.
-`[workspace.package] version` supplies the default for unpublished support crates.
-
-The exact reference remains in `[workspace.metadata.typescript]`: `version` identifies the supported TypeScript
-release, `commit` pins its source and `nightly` identifies the matching npm compiler package. Generated npm
-manifests expose the version and commit as `tsrs.typescriptVersion` and `tsrs.typescriptCommit`.
-`tsrs --version` and `tsrs-wasm --version` report both the compiler compatibility version and the tsrs package version:
-
-```
-Version 7.1.0-beta (tsrs 7.1.0-beta.tsrs9, microsoft/TypeScript@3e9236361fa9)
-```
-
-See [versioning and releases](../docs/RELEASING_CRATES.md#versioning) for the full rules and earlier formats.
-
-Source builds default to `7.1.1-rc` unless `TSRS_TS_VERSION` is set. Release builds stamp the matching TypeScript
-npm package version so `.tsbuildinfo` files and `typesVersions` agree with the reference compiler.
-
-## Building packages locally
-
-Use Vite+ from the repository root to select the pinned Node.js and pnpm versions. Build a dev binary for local
-package checks; the release workflow builds optimized binaries separately.
-
-```sh
-vp install --frozen-lockfile
-cargo build --profile dev -p tsrs_cli --features noembed
-vp run npm:build --binary aarch64-apple-darwin=target/debug/tsrs --pack
-# -> npm/dist/tsrs-darwin-arm64-<version>.tgz, npm/dist/tsrs-<version>.tgz, npm/dist/packages.json
-```
-
-`--binary <triple>=<path>` can repeat; `--artifacts <dir>` picks up `<dir>/<triple>/tsrs[.exe]` (the release
-workflow's layout). The main package lists exactly the platforms that were given, so a release never depends on a
-platform package that was not published. `node npm/build.mjs --print-version` prints the version.
-
-To try local tarballs in a pnpm project, the simplest route is to depend on both directly:
-
-```sh
-pnpm add -D tsrs@file:/abs/npm/dist/tsrs-<version>.tgz \
-            @tsrs/darwin-arm64@file:/abs/npm/dist/tsrs-darwin-arm64-<version>.tgz
-```
-
-(The launcher then finds the platform package at the project root. A pnpm `overrides` entry pointing
-`@tsrs/darwin-arm64` at the tarball reproduces the registry layout exactly, but changing `overrides` makes
-pnpm re-resolve the whole lockfile.)
 
 ## JS API (`sync`, `async`, `ast`, and related exports)
 
@@ -182,99 +188,6 @@ Wire contract the server has to speak (from the pinned `tsc/cmd/tsc/api.go`, `ts
 - handshake: the first request is `initialize` with params `null`; the result is
   `{"caseSensitivity": <0 or 1>, "currentDirectory": "<cwd>"}` (`0` is insensitive, `1` is sensitive).
   There is no version negotiation: client and server must come from the same commit.
-
-## Releasing
-
-Run [Prepare Release](../.github/workflows/prepare_release.yml) from `main` with the next version, such as
-`7.1.0-rc.1`. It uses `cargo release-oxc update` to bump Cargo and npm together, updates `Cargo.lock`,
-validates crate archives and opens a PR with release notes in `docs/releases/<version>.md`.
-Merging the coordinated version bump triggers crate and npm publishing. For local commands and publisher setup,
-see [the release guide](../docs/RELEASING_CRATES.md).
-
-The [npm release workflow](../.github/workflows/release.yml):
-
-1. checks the root package version against `Cargo.toml`, requires release notes, and runs `cargo check`;
-2. builds PGO release binaries (`release` profile, trained by `.github/scripts/pgo-train.sh`) for macOS arm64 (`macos-latest`),
-   macOS x64 (`macos-26-intel`, with native PGO training and installed-package smoke tests), and Linux x64 and arm64 GNU
-   (`ubuntu-22.04`), and Windows x64 (`windows-latest`) and ARM64 (`windows-11-arm`, linked with `rust-lld`) PGO
-   binaries trained on the conformance suite, a CLI project and the lint fixtures;
-   on GNU, BOLT-optimizes them and runs the conformance and fourslash gates on the
-   BOLT-optimized binaries (`.github/scripts/bolt.sh`); smoke-runs the native ones (`--version`, exit code 2 on a type
-   error) and the installed package (`npm/sdk/smoke-consumer.mjs`);
-   musl x64/arm64 uses static release builds with Zig 0.13.0 and cargo-zigbuild 0.24.0;
-3. builds the WebAssembly module (`tools/wasm/build.sh`, binaryen 133), runs `pnpm test` in `npm/tsrs-wasm`, packs
-   `@tsrs/wasm` with `npm/build.mjs --wasm`, installs that tarball and runs it (`--version` must name the
-   release version, exit code 2 on a type error), and uploads it as the `npm-wasm` artifact;
-4. assembles and packs the native packages with `npm/build.mjs`, uploads the tarballs as the `npm-packages` artifact,
-   and publishes the platform packages, then the main package, then `@tsrs/wasm`, with
-   `--access public --tag next` using npm trusted publishing (skipping versions already published or staged, so a
-   failed run can be re-run). The publish job allows 90 minutes. Before publishing the main package, waits up to
-   30 minutes for every optional dependency's exact version metadata and tarball to be available on npm, including
-   platform packages skipped on a re-run.
-   Dry runs skip this check. Releases publish directly, without a staged approval step.
-5. waits for all published packages and their `next` tags to be available on npm, creates a GitHub prerelease
-   tagged `v<version>` with the version alone as its title and `docs/releases/<version>.md` as its notes,
-   then deploys the browser playground.
-
-The conformance and Go fourslash gates run on the GNU Linux release runners (`bolt.sh`), with Fourslash driving
-the BOLT-optimized `fourslash_server` task binary. Unix PGO training uses the same Go harness. The macOS binaries get only the
-smoke tests; Windows gets CLI smoke tests in the release job. The broader WebAssembly differential gate (`tools/wasm/gate.sh`) is
-available locally; the release's WebAssembly package checks remain active.
-
-`workflow_dispatch` runs the same with `pnpm publish --dry-run` by default.
-
-What maintainers must configure before the first release:
-
-- The `@tsrs` npm org and each package must exist. Configure a GitHub Actions trusted publisher for `tsrs`,
-  `@tsrs/wasm` and each platform package, including `@tsrs/darwin-x64` and `@tsrs/win32-x64`: owner `oxc-project`,
-  repository `tsrs`, workflow filename `release.yml`, no environment name, with direct publishing allowed.
-- The publish job uses pnpm 12.15.0 and `id-token: write` to authenticate through GitHub Actions OIDC. No registry publish
-  token or repository secret is required. See [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/)
-  for configuration and first-publish validation requirements.
-- Provenance: npm only accepts `--provenance` from public repositories. The workflow adds `--provenance` automatically
-  when the repository is public and omits it while it is private.
-- GNU binaries are built on Ubuntu 22.04, so they need glibc >= 2.35 at most (a build on Debian 12 needed 2.34).
-  Musl binaries are statically linked for Alpine/musl.
-
-`.github/workflows/ci.yml` runs on pushes to main, pull requests into main, merge groups and manual dispatch.
-Its Linux jobs run Clippy/source checks and workspace integration checks, build the compiler and conformance
-runner with the `ci` profile, and compare compiler conformance in both checker modes plus regression cases.
-Separate jobs cover determinism, ThreadSanitizer, Node API clients, Windows checks and the Go Fourslash suite.
-See [contributing](../CONTRIBUTING.md#landing-changes) for the gate details.
-
-Auxiliary workflows saved as `.github/workflows/*.yml.bak` are disabled; their local tools remain available.
-
-## Adopting it in a pnpm workspace
-
-After a release is on npm:
-
-```sh
-# 1. Add it next to the TypeScript compiler. If the workspace sets pnpm's minimumReleaseAge, either wait or list
-#    the main package and the platform packages in minimumReleaseAgeExclude.
-pnpm add -D tsrs
-#    Review the pnpm-lock.yaml diff: a non-frozen install can re-resolve unrelated entries.
-
-# 2. Run it.
-pnpm exec tsrs --version
-pnpm exec tsrs -p path/to/project --noEmit --extendedDiagnostics
-
-# 3. Switch a tsc script to tsrs: the flags are the same. Like tsc, tsrs emits unless the options say otherwise
-#    (`--noEmit` for a typecheck-only script).
-```
-
-Without `--checkers`, tsrs 0.20.0 and later use four checkers, as tsgo does, capped by file count. With `--fast`
-or `TSRS_FAST=1`, the count adapts to the machine: every core up to 16, then the greater of 16 and half the cores,
-clamped to 4–32; a program with fewer than 32 type-checked files per checker gets fewer, down to 4, and never more
-checkers than files. `--build` uses 4 per project in both modes; `--singleThreaded` uses one.
-`GOMEMLIMIT` has no effect on tsrs.
-`--extendedDiagnostics` uses tsgo's counter labels; `Memory used` is the process RSS and `Memory allocs` is always 0.
-Compilation timings are collected only when `--diagnostics` or `--extendedDiagnostics` is enabled. Pass the flag on
-the command line to include config-read timing.
-
-## TODO
-
-- Gate the macOS release binary on the conformance suite too (the Linux builds already run it in `bolt.sh`).
-- Optionally target an older glibc for Linux (e.g. `cargo zigbuild --target x86_64-unknown-linux-gnu.2.17`).
 
 ## Type-aware linting
 

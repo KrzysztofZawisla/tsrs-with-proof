@@ -1,5 +1,7 @@
 # Release notes
 
+> This document describes upstream releases. For tsrs-with-proof, see the [local registry guide](../npm/README.md).
+
 Release entries describe changes and evidence recorded for that version. Measurements from an individual
 change are identified separately from measurements of the packaged release. For current support and known gaps,
 see the [compatibility table](COMPATIBILITY.md); detailed investigations are indexed in the

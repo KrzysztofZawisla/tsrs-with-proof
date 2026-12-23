@@ -1139,6 +1139,7 @@ dependencies = [
  "tsrs_incremental",
  "tsrs_lint",
  "tsrs_lsp",
+ "tsrs_proof",
  "tsrs_vfs",
  "windows-sys 0.61.2",
 ]
@@ -1390,6 +1391,7 @@ dependencies = [
  "tsrs_parser",
  "tsrs_printer",
  "tsrs_projectutil",
+ "tsrs_proof",
  "tsrs_scanner",
  "tsrs_sourcemap",
  "tsrs_spanmap",
@@ -1510,6 +1512,23 @@ version = "7.1.0"
 dependencies = [
  "rustc-hash",
  "tsrs_core",
+]
+
+[[package]]
+name = "tsrs_proof"
+version = "7.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tsrs_ast",
+ "tsrs_compiler",
+ "tsrs_core",
+ "tsrs_parser",
+ "tsrs_printer",
+ "tsrs_scanner",
+ "tsrs_tsoptions",
+ "tsrs_vfs",
 ]
 
 [[package]]

@@ -1,0 +1,4 @@
+interface:
+  display_name: "tsrs • Repository development"
+  short_description: "Port Go to Rust and check compiler regressions"
+  default_prompt: "Use $tsrs-repo to find the cause of this regression and verify the fix."

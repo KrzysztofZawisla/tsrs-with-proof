@@ -8,62 +8,42 @@ groups pass and the other 408 are upstream's own skips; see [known gaps](#known-
 ## Editor setup
 
 `tsrs --lsp -stdio` speaks the same protocol as `tsgo --lsp -stdio` (Go's flag parsing: `-stdio` and `--stdio` both
-work; only stdio is supported, like Go). Build it with `cargo build --profile dev -p tsrs_cli` (binary
-`target/debug/tsrs`) or install the npm package (`tsrs`, binary `tsrs`). The configurations below follow the
-editors' documented mechanisms.
+work; only stdio is supported, like Go). Use the [local build](../README.md#build-and-run). Files with proof annotations also receive
+[verification diagnostics](PROOF.md) from the current editor snapshot. The server checks a single buffer as `input.ts` in gradual mode.
+Use the [project CLI](proof/quality.md#project-gates) for linked imports, strict coverage, API baselines,
+mutation analysis and equivalence. A clean editor buffer is insufficient to pass those checks.
 
 **VS Code** — the TypeScript 7 extension (`TypeScriptTeam.native-preview`, source in
 `ts-ref/packages/vscode-typescript`) starts `<tsdk>/tsgo --lsp --stdio` (`tsgo.exe` on Windows) when
 `js/ts.tsdk.path` points at a directory that contains an executable named `tsgo` or `tsc` (`.exe` on Windows;
 `src/util.ts`: `tsdkConfigSources`, `packagedExeBaseNames`).
-Since 0.20.0, the package includes `tsdk/tsgo` for macOS and Linux. Install it with
-`pnpm add -D tsrs@7.1.0-beta.tsrs3` and commit this `.vscode/settings.json` so each teammate's editor uses the
-version in the project's lockfile:
+For a standalone build, create an SDK directory from the repository root.
+On Windows (PowerShell), copy the embedded binary again after each rebuild.
 
-```jsonc
-{
-  "js/ts.experimental.useTsgo": true,
-  "js/ts.tsdk.path": "./node_modules/tsrs/tsdk",
-  "js/ts.trace.server": "verbose"   // optional: protocol log in the "TypeScript 7" output channel
-}
+```powershell
+New-Item -ItemType Directory -Force "$HOME/.tsrs-tsdk"
+Copy-Item ./target/debug/tsrs.exe "$HOME/.tsrs-tsdk/tsgo.exe"
 ```
 
-The native `tsrs` (`tsrs.exe` on Windows) and default libraries ship together at each `@tsrs/<platform>`
-package root. The CLI and Node API resolve `tsrs[.exe]`. Version 0.20.1 adds an identical `tsgo.exe` to Windows
-packages for VS Code's native SDK discovery.
-
-On **Windows**, use the native platform package's root directory. The x64 example below uses
-`@tsrs/win32-x64` as a direct optional dependency at the same version as `tsrs`, so npm and pnpm both expose
-the project-local path. Keep both packages at the same version when upgrading:
-
-```sh
-pnpm add -O --save-exact @tsrs/win32-x64@7.1.0-beta.tsrs3
-```
-
-Use these VS Code settings on Windows:
-
-```jsonc
-{
-  "js/ts.experimental.useTsgo": true,
-  "js/ts.tsdk.path": "./node_modules/@tsrs/win32-x64"
-}
-```
-
-On Windows ARM64, use `@tsrs/win32-arm64` (0.25.0 and later) in both places.
-
-The extension asks for workspace trust and consent before running a workspace SDK. Its automatic workspace
-discovery looks only in `node_modules/typescript`, `node_modules/@typescript/native` and
-`node_modules/@typescript/native-preview` (since upstream `f1dfdaa8e`); pointing `js/ts.tsdk.path` at the native
-package directory uses its executable discovery instead. The macOS/Linux `tsrs/tsdk` launcher delegates to the same platform binary, just like
-`pnpm exec tsrs`. Neither layout adds a `tsgo` command to `node_modules/.bin`.
-
-For an older npm release or a local build on macOS/Linux, create a symlink instead:
+On macOS or Linux, link to the binary.
 
 ```sh
 mkdir -p ~/.tsrs-tsdk && ln -sf "$PWD/target/debug/tsrs" ~/.tsrs-tsdk/tsgo
 ```
 
-Then set `js/ts.tsdk.path` in user settings to that directory's absolute path, such as `/Users/<you>/.tsrs-tsdk`.
+Set the absolute SDK directory in your VS Code user settings, adjusting the example path.
+
+```json
+{
+  "js/ts.experimental.useTsgo": true,
+  "js/ts.tsdk.path": "C:/Users/you/.tsrs-tsdk"
+}
+```
+
+For [locally packaged builds](../npm/README.md), use `./node_modules/tsrs/tsdk` on macOS/Linux.
+On Windows, point to the installed native package directory containing `tsgo.exe` and the libraries,
+for example `./node_modules/@tsrs/win32-x64` when npm installs the package at the project root.
+
 Run "TypeScript 7: Restart Server" (or reload the window); the output channel names the executable it started.
 Content mappers (`js/ts.contentMappers.enabled`) run in trusted workspaces, as they do for `tsrs -p` and `tsrs -b`.
 The language server loads a mapper package only when its directory (before symlinks) is inside a workspace folder it

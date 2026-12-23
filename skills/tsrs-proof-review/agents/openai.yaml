@@ -1,0 +1,4 @@
+interface:
+  display_name: "tsrs • Proof review"
+  short_description: "Review proof assumptions, coverage and contract strength"
+  default_prompt: "Use $tsrs-proof-review to audit the exported guarantees and identify weak contracts and hidden trust dependencies."

@@ -98,6 +98,12 @@ fn main() -> std::process::ExitCode {
     // native API server (docs/NODE_API.md). Type checking recurses deeply, so each command runs on a thread with a
     // large stack (Go's goroutine stacks grow on demand).
     match args.first().map(String::as_str) {
+        Some("--proof" | "--proof-refactor") => {
+            let status = signals::run_with_signals(512 << 20, 1, move |_ctx| {
+                tsrs_proof::cli::run(if args[0] == "--proof" { &args[1..] } else { &args })
+            });
+            return std::process::ExitCode::from(status as u8);
+        }
         // A panic ends the language server with Rust's panic status, as when it ran on the main thread.
         Some("--lsp") => {
             let status =

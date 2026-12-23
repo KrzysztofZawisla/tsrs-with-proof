@@ -10,8 +10,11 @@ import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 const root = require("tsrs");
-// Release versions (tools/release/version.mjs): X.Y.P on a stable TypeScript pin, X.Y.0-beta.N or X.Y.0-rc.N otherwise.
-assert.match(root.version, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(?:0|[1-9]\d*|0-(?:beta|rc)\.[1-9]\d*)$/);
+// Local builds append a revision and a build counter to the compiler version.
+const version = require("tsrs/package.json").publishConfig?.tag === "proof"
+    ? root.version.replace(/-proof\.[0-9a-f]{8,40}\.[1-9]\d*$/, "")
+    : root.version;
+assert.match(version, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(?:0|[1-9]\d*|0-(?:beta|rc)\.[1-9]\d*)$/);
 assert.match(root.typescriptCommit, /^[0-9a-f]{40}$/);
 
 const sync = await import("tsrs/sync");
